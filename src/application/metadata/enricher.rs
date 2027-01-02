@@ -16,6 +16,7 @@ impl MetadataEnricher {
             database,
             people: None,
             local_nfo: None,
+            metadata_dir: None,
             resources: ResourceMetrics::new(),
             #[cfg(test)]
             scan_local_movie_nfo_concurrency_probe: None,
@@ -37,8 +38,61 @@ impl MetadataEnricher {
         self
     }
 
+    pub fn with_metadata_dir(mut self, metadata_dir: PathBuf) -> Self {
+        self.metadata_dir = Some(metadata_dir);
+        self
+    }
+
     pub fn with_movie_nfo_store(self, local_nfo: LocalNfoMetadataStore) -> Self {
         self.with_nfo_store(local_nfo)
+    }
+
+    pub(super) async fn resolve_metadata_only_nfo_overrides(
+        &self,
+        items: &[(&str, &str)],
+    ) -> HashMap<String, PathBuf> {
+        let Some(metadata_dir) = self.metadata_dir.as_deref() else {
+            return HashMap::new();
+        };
+        if items.is_empty() {
+            return HashMap::new();
+        }
+        let mut unique_ids = items
+            .iter()
+            .map(|(item_id, _)| (*item_id).to_owned())
+            .collect::<Vec<_>>();
+        unique_ids.sort_unstable();
+        unique_ids.dedup();
+        let Ok(targets) = crate::application::metadata_writeback::list_item_metadata_write_targets(
+            &self.database,
+            &unique_ids,
+        )
+        .await
+        else {
+            return HashMap::new();
+        };
+        let mut overrides = HashMap::new();
+        for (item_id, item_type) in items {
+            if !targets
+                .get(*item_id)
+                .is_some_and(|target| target.is_metadata_only())
+            {
+                continue;
+            }
+            if overrides.contains_key(*item_id) {
+                continue;
+            }
+            if let Some(path) = crate::application::nfo::existing_metadata_nfo_path(
+                metadata_dir,
+                item_id,
+                item_type,
+            )
+            .await
+            {
+                overrides.insert((*item_id).to_owned(), path);
+            }
+        }
+        overrides
     }
 
     pub async fn enrich_incremental_scan(

@@ -7,6 +7,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
 import { AdminLibrariesPage } from "../src/features/admin/AdminLibrariesPage";
+import { resolveMetadataWriteTarget } from "../src/features/admin/libraries/GlobalStrategyPanel";
 import { api } from "../src/lib/api/client";
 import type { AdminLibraryDeletionJob, AdminPlugin, AdminSettings } from "../src/lib/api/types";
 import { stylesheet as allStyles } from "./style-source.mjs";
@@ -1204,7 +1205,8 @@ describe("AdminLibrariesPage library cards", () => {
     });
 
     expect(container.textContent).toContain("全局策略");
-    expect(container.textContent).toContain("额外保存元数据到 metadata");
+    expect(container.textContent).toContain("元数据保存位置");
+    expect(container.textContent).toContain("仅元数据目录");
     expect(container.textContent).toContain("图像抓取");
     expect(container.textContent).toContain("光盘封面");
     expect(container.textContent).toContain("壁纸");
@@ -1334,11 +1336,10 @@ describe("AdminLibrariesPage library cards", () => {
     const artworkToggle = [...container.querySelectorAll<HTMLLabelElement>(".lux-library-strategy-toggle")]
       .find((label) => label.textContent?.includes("艺术图"))
       ?.querySelector<HTMLInputElement>("input");
-    const metadataToggle = [...container.querySelectorAll<HTMLLabelElement>(".lux-library-strategy-toggle")]
-      .find((label) => label.textContent?.includes("额外保存元数据到 metadata"))
-      ?.querySelector<HTMLInputElement>("input");
+    const metadataTargetGroup = container.querySelector<HTMLElement>("[role='radiogroup'][aria-label='元数据保存位置']");
+    const mirrorRadio = metadataTargetGroup?.querySelector<HTMLInputElement>("input[value='MEDIA_DIR_AND_METADATA']");
     await act(async () => artworkToggle?.click());
-    await act(async () => metadataToggle?.click());
+    await act(async () => mirrorRadio?.click());
     await act(async () => {
       [...container.querySelectorAll<HTMLButtonElement>("button")]
         .find((button) => button.textContent?.includes("保存全局策略"))
@@ -1347,9 +1348,107 @@ describe("AdminLibrariesPage library cards", () => {
 
     expect(updateSettings).toHaveBeenCalledWith(expect.objectContaining({
       mediaStrategy: expect.objectContaining({
+        metadataWriteTarget: "MEDIA_DIR_AND_METADATA",
         images: expect.objectContaining({ artwork: true, writeToMetadata: true }),
       }),
     }));
+  });
+
+  it("supports switching global and per-library metadata write target to METADATA_ONLY", async () => {
+    const updateSettings = vi.spyOn(api, "updateAdminSettings").mockResolvedValue({
+      resumePlayedPercent: 90,
+      resumeMinTicks: 1_200_000_000,
+      mediaStrategy: {
+        metadataLanguage: "zh-CN",
+        imageLanguage: "zh-CN",
+        region: "CN",
+        scraperId: null,
+        metadataWriteTarget: "METADATA_ONLY",
+        applyScope: "NEW_CONTENT",
+        images: { poster: true, artwork: false, banner: false, logo: true, thumbnail: true, thumbnailScrapingMode: "SCRAPER_FIRST", disc: false, wallpaper: false, writeToMetadata: false, maxBackdropCount: 1 },
+        subtitles: { autoDownload: false, languages: ["zh-CN"], forcedOnly: false, hearingImpaired: false },
+      },
+    });
+    const updateLibrary = vi.spyOn(api, "updateAdminLibrary").mockResolvedValue({ library });
+    await renderPage();
+
+    await act(async () => {
+      [...container.querySelectorAll<HTMLButtonElement>("[role='tab']")]
+        .find((button) => button.textContent?.includes("高级"))
+        ?.click();
+    });
+    const globalTargetGroup = container.querySelector<HTMLElement>("[role='radiogroup'][aria-label='元数据保存位置']");
+    expect(globalTargetGroup?.querySelector<HTMLInputElement>("input[value='MEDIA_DIR']")?.checked).toBe(true);
+    await act(async () => globalTargetGroup?.querySelector<HTMLInputElement>("input[value='METADATA_ONLY']")?.click());
+    expect(container.textContent).toContain("LUX_METADATA_DIR");
+    await act(async () => {
+      [...container.querySelectorAll<HTMLButtonElement>("button")]
+        .find((button) => button.textContent?.includes("保存全局策略"))
+        ?.click();
+    });
+    expect(updateSettings).toHaveBeenCalledWith(expect.objectContaining({
+      mediaStrategy: expect.objectContaining({
+        metadataWriteTarget: "METADATA_ONLY",
+        images: expect.objectContaining({ writeToMetadata: false }),
+      }),
+    }));
+
+    // Switch back to libraries tab and verify per-library override can also pick METADATA_ONLY.
+    await act(async () => {
+      [...container.querySelectorAll<HTMLButtonElement>("[role='tab']")]
+        .find((button) => button.textContent?.includes("媒体库"))
+        ?.click();
+    });
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>("[aria-label='打开 01每日更新 操作菜单']")?.click();
+    });
+    await act(async () => {
+      [...document.querySelectorAll<HTMLButtonElement>("[role='menu'] button")]
+        .find((button) => button.textContent?.includes("编辑"))
+        ?.click();
+    });
+    const dialog = document.querySelector('[role="dialog"]');
+    const customMode = dialog?.querySelectorAll<HTMLInputElement>(".lux-library-override-modes input")[1];
+    await act(async () => customMode?.click());
+    const libraryTargetGroup = dialog?.querySelector<HTMLElement>("[role='radiogroup'][aria-label='元数据保存位置']");
+    await act(async () => libraryTargetGroup?.querySelector<HTMLInputElement>("input[value='METADATA_ONLY']")?.click());
+    await act(async () => {
+      [...dialog?.querySelectorAll<HTMLButtonElement>("button") ?? []]
+        .find((button) => button.textContent?.includes("保存策略"))
+        ?.click();
+    });
+    expect(updateLibrary).toHaveBeenCalledWith("library-1", {
+      mediaStrategy: expect.objectContaining({
+        metadataWriteTarget: "METADATA_ONLY",
+        images: expect.objectContaining({ writeToMetadata: false }),
+      }),
+    });
+  });
+
+  it("maps legacy images.writeToMetadata payloads cleanly when metadataWriteTarget is omitted", () => {
+    const base = {
+      metadataLanguage: "zh-CN",
+      imageLanguage: "zh-CN",
+      region: "CN",
+      scraperId: null,
+      applyScope: "NEW_CONTENT",
+      images: {
+        poster: true,
+        artwork: false,
+        banner: false,
+        logo: true,
+        thumbnail: true,
+        thumbnailScrapingMode: "SCRAPER_FIRST" as const,
+        disc: false,
+        wallpaper: false,
+        writeToMetadata: false,
+        maxBackdropCount: 1,
+      },
+      subtitles: { autoDownload: false, languages: ["zh-CN"], forcedOnly: false, hearingImpaired: false },
+    };
+    expect(resolveMetadataWriteTarget(base)).toBe("MEDIA_DIR");
+    expect(resolveMetadataWriteTarget({ ...base, images: { ...base.images, writeToMetadata: true } })).toBe("MEDIA_DIR_AND_METADATA");
+    expect(resolveMetadataWriteTarget({ ...base, metadataWriteTarget: "METADATA_ONLY", images: { ...base.images, writeToMetadata: true } })).toBe("METADATA_ONLY");
   });
 
   it("lets a library switch from inherited to a custom image strategy", async () => {

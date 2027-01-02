@@ -1500,33 +1500,41 @@ pub struct OpenedResolvedImage {
 pub struct ImageService {
     database: Database,
     access: MediaAccessService,
-    config_dir: PathBuf,
+    metadata_dir: PathBuf,
     resolution: Arc<ImageResolutionState>,
 }
 
 impl ImageService {
     pub fn new(database: Database, access: MediaAccessService, config_dir: PathBuf) -> Self {
+        Self::new_with_metadata_dir(database, access, metadata_root(&config_dir))
+    }
+
+    pub fn new_with_metadata_dir(
+        database: Database,
+        access: MediaAccessService,
+        metadata_dir: PathBuf,
+    ) -> Self {
         Self {
             database,
             access,
-            config_dir,
+            metadata_dir,
             resolution: Arc::new(ImageResolutionState::default()),
         }
     }
 
     /// Canonical metadata root, canonicalized once per service instance and revalidated cheaply.
     ///
-    /// `config_dir` is fixed for the process (it comes from the environment at startup), so a
+    /// `metadata_dir` is fixed for the process (it comes from the environment at startup), so a
     /// successful canonicalization is reused instead of being repeated for every image request.
     /// The cached value carries the directory identity of the configured metadata root and is
     /// verified with one `stat` per resolution: when the directory is removed, recreated, or
     /// re-pointed through a symlink, it is canonicalized again. Failures are not cached either, so
     /// a metadata directory created after startup is still picked up.
     async fn canonical_metadata_root(&self) -> Option<PathBuf> {
-        let configured = metadata_root(&self.config_dir);
+        let configured = &self.metadata_dir;
         let cached = resolution_lock(&self.resolution.canonical_metadata_root).clone();
         if let Some(cached) = cached {
-            let current = fs::metadata(&configured).await.ok();
+            let current = fs::metadata(configured).await.ok();
             if current.is_some_and(|metadata| {
                 metadata.is_dir()
                     && metadata.dev() == cached.device
@@ -1540,8 +1548,8 @@ impl ImageService {
         self.resolution
             .metadata_root_canonicalizations
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let canonical = fs::canonicalize(&configured).await.ok()?;
-        let metadata = fs::metadata(&configured).await.ok()?;
+        let canonical = fs::canonicalize(configured).await.ok()?;
+        let metadata = fs::metadata(configured).await.ok()?;
         if !metadata.is_dir() {
             return None;
         }

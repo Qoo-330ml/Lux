@@ -14,6 +14,7 @@ impl ScanJobService {
             strm_probe: None,
             people: None,
             local_nfo: None,
+            metadata_dir: None,
             metadata_selection: None,
             metadata_reidentify: None,
             home: None,
@@ -103,6 +104,11 @@ impl ScanJobService {
 
     pub fn with_nfo_store(mut self, local_nfo: LocalNfoMetadataStore) -> Self {
         self.local_nfo = Some(local_nfo);
+        self
+    }
+
+    pub fn with_metadata_dir(mut self, metadata_dir: PathBuf) -> Self {
+        self.metadata_dir = Some(metadata_dir);
         self
     }
 

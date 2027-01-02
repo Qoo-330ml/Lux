@@ -1,7 +1,7 @@
 import { HardDrive, Image, Languages, RefreshCw, Save, Settings2, Sparkles } from "lucide-react";
 import { useEffect, useState } from "react";
 import { LuxRadio, LuxSelect, LuxSelectField, LuxTextField } from "../../../components/ui";
-import type { AdminPlugin, MediaImageVariantCacheSettings, MediaStrategySettings, MetadataRefreshMode } from "../../../lib/api/types";
+import type { AdminPlugin, MediaImageVariantCacheSettings, MediaStrategySettings, MetadataRefreshMode, MetadataWriteTarget } from "../../../lib/api/types";
 import { ImageLevelPolicyEditor } from "../ImageLevelPolicyEditor";
 import { flatCountOptions } from "../image-policy-presets";
 import { ScraperSelect } from "./ScraperListEditor";
@@ -125,7 +125,10 @@ export function GlobalStrategyPanel({
             <ScraperSelect id="global-strategy-scraper" value={strategy.scraperId ?? ""} plugins={plugins} onChange={(value) => onChange({ ...strategy, scraperId: value || null })} />
           </div>
           <p className="lux-library-strategy-help">仅补全只写入缺失内容；完整刮削会替换已有图片，但锁定的 NFO 字段不会被替换。</p>
-          <StrategyToggle label="额外保存元数据到 metadata" description="同时保存一份 NFO 和图片配置卷镜像" checked={strategy.images.writeToMetadata} onChange={(checked) => updateImages("writeToMetadata", checked)} />
+          <MetadataWriteTargetControl
+            value={resolveMetadataWriteTarget(strategy)}
+            onChange={(target) => onChange(withMetadataWriteTarget(strategy, target))}
+          />
         </section>
 
         <section className="lux-library-strategy-card lux-library-strategy-card-wide">
@@ -293,6 +296,87 @@ const thumbnailScrapingModes: Array<[ThumbnailScrapingMode, string, string]> = [
   ["SCREENSHOT_FIRST", "截图优先", "有截图时优先使用截图"],
   ["SCRAPER_FIRST", "刮削器优先", "刮削器图片优先，截图补缺"],
 ];
+
+const metadataWriteTargets: Array<[MetadataWriteTarget, string, string, string]> = [
+  [
+    "MEDIA_DIR",
+    "媒体目录",
+    "将 NFO、图片和截图写入媒体文件所在目录",
+    "默认写入媒体文件所在目录；若媒体目录为只读网盘挂载，请切换为“仅元数据目录”。",
+  ],
+  [
+    "MEDIA_DIR_AND_METADATA",
+    "媒体目录 + 元数据目录",
+    "写入媒体目录，同时在元数据目录保存镜像备份",
+    "同时写入媒体目录与 Lux 元数据目录，保留一份 NFO 与图片镜像备份。",
+  ],
+  [
+    "METADATA_ONLY",
+    "仅元数据目录",
+    "只写入 Lux 元数据目录，不修改媒体目录（适合网盘只读挂载）",
+    "仅写入 Lux 元数据目录（不向媒体目录写入任何 NFO、图片或截图），适合 rclone / 网盘只读挂载；可通过环境变量 LUX_METADATA_DIR 指定独立目录，请注意定期备份该目录。",
+  ],
+];
+
+export function resolveMetadataWriteTarget(strategy: MediaStrategySettings): MetadataWriteTarget {
+  if (
+    strategy.metadataWriteTarget === "MEDIA_DIR"
+    || strategy.metadataWriteTarget === "MEDIA_DIR_AND_METADATA"
+    || strategy.metadataWriteTarget === "METADATA_ONLY"
+  ) {
+    return strategy.metadataWriteTarget;
+  }
+  return strategy.images.writeToMetadata ? "MEDIA_DIR_AND_METADATA" : "MEDIA_DIR";
+}
+
+export function withMetadataWriteTarget(
+  strategy: MediaStrategySettings,
+  target: MetadataWriteTarget,
+): MediaStrategySettings {
+  return {
+    ...strategy,
+    metadataWriteTarget: target,
+    images: {
+      ...strategy.images,
+      writeToMetadata: target === "MEDIA_DIR_AND_METADATA",
+    },
+  };
+}
+
+export function metadataWriteTargetLabel(target: MetadataWriteTarget): string {
+  return metadataWriteTargets.find(([value]) => value === target)?.[1] ?? "媒体目录";
+}
+
+export function MetadataWriteTargetControl({
+  value,
+  onChange,
+  name = "metadata-write-target",
+}: {
+  value: MetadataWriteTarget;
+  onChange: (value: MetadataWriteTarget) => void;
+  name?: string;
+}) {
+  const activeOption = metadataWriteTargets.find(([target]) => target === value) ?? metadataWriteTargets[0];
+  const selected = activeOption[0];
+  return <div className="lux-thumbnail-scraping-mode-field">
+    <div><strong>元数据保存位置</strong><small>控制 NFO、刮削/上传图片与本地截图的写入位置。</small></div>
+    <div className="lux-thumbnail-scraping-mode" role="radiogroup" aria-label="元数据保存位置">
+      {metadataWriteTargets.map(([target, label, description]) => (
+        <LuxRadio
+          key={target}
+          className={selected === target ? "is-selected" : ""}
+          title={description}
+          name={name}
+          value={target}
+          checked={selected === target}
+          onChange={() => onChange(target)}
+          label={label}
+        />
+      ))}
+    </div>
+    <small>{activeOption[3]}</small>
+  </div>;
+}
 
 export function ThumbnailScrapingModeControl({ value, onChange }: { value: string; onChange: (value: ThumbnailScrapingMode) => void }) {
   const selected = thumbnailScrapingModes.some(([mode]) => mode === value) ? value as ThumbnailScrapingMode : "SCRAPER_FIRST";

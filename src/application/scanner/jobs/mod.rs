@@ -29,6 +29,7 @@ pub struct ScanJobService {
     pub(super) strm_probe: Option<StrmProbeService>,
     pub(super) people: Option<PeopleService>,
     pub(super) local_nfo: Option<LocalNfoMetadataStore>,
+    pub(super) metadata_dir: Option<PathBuf>,
     pub(super) metadata_selection: Option<MetadataSelectionService>,
     pub(super) metadata_reidentify: Option<MetadataReidentifyService>,
     pub(super) home: Option<HomeService>,

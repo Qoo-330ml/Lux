@@ -1375,6 +1375,7 @@ impl ScanJobService {
             &self.database,
             self.people.as_ref(),
             self.local_nfo.as_ref(),
+            self.metadata_dir.as_deref(),
             &self.resources,
         );
         let mut canonical_cache = SidecarCanonicalPathCache::default();
@@ -2580,6 +2581,7 @@ impl ScanJobService {
             &self.database,
             self.people.as_ref(),
             self.local_nfo.as_ref(),
+            self.metadata_dir.as_deref(),
             &self.resources,
         );
         let started = Instant::now();

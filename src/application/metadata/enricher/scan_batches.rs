@@ -432,6 +432,27 @@ impl MetadataEnricher {
         let mut nfo_snapshot =
             scan_local_metadata_nfo_paths_with_directory_cache(&sources, Some(&directory_cache))
                 .await;
+        if self.metadata_dir.is_some() {
+            let mut override_keys = Vec::with_capacity(sources.len() * 3);
+            for source in &sources {
+                override_keys.push((source.item_id.as_str(), source.item_type.as_str()));
+                if let Some(series_id) = source.series_id.as_deref() {
+                    override_keys.push((series_id, "SERIES"));
+                }
+                if let Some(season_id) = source.season_id.as_deref() {
+                    override_keys.push((season_id, "SEASON"));
+                }
+            }
+            for (item_id, path) in self
+                .resolve_metadata_only_nfo_overrides(&override_keys)
+                .await
+            {
+                nfo_snapshot.nfo_paths_by_item.insert(item_id.clone(), path);
+                nfo_snapshot
+                    .complementary_nfo_paths_by_item
+                    .insert(item_id, None);
+            }
+        }
         #[cfg(test)]
         if let Some(gate) = self
             .scan_local_movie_nfo_concurrency_probe

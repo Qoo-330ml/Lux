@@ -619,7 +619,7 @@ impl PeopleService {
         provider: &str,
         actors: &[ActorCredit],
     ) -> Result<usize, PeopleError> {
-        let new_path = library_item_directory(&self.config_dir, item_id)
+        let new_path = library_item_directory_at_root(&self.metadata_dir, item_id)
             .map_err(PeopleError::from)?
             .join("people.json");
         let legacy_path = self
@@ -695,7 +695,7 @@ impl PeopleService {
                 let actor_provider = actor_provider_from_stored_actor(actor)
                     .unwrap_or_else(|| provider.trim().to_ascii_lowercase());
                 self.persist_person_manifest_inner(
-                    &lux_person_directory(&self.config_dir, &actor.name, person_key)
+                    &lux_person_directory_at_root(&self.metadata_dir, &actor.name, person_key)
                         .map_err(PeopleError::from)?,
                     person_key,
                     &actor.name,
@@ -742,7 +742,7 @@ impl PeopleService {
         deferred_credits: Option<&DeferredNfoActorCredits>,
         online_profiles_checked: bool,
     ) -> Result<ActorPersistReport, PeopleError> {
-        let relation_path = library_item_directory(&self.config_dir, item_id)
+        let relation_path = library_item_directory_at_root(&self.metadata_dir, item_id)
             .map_err(PeopleError::from)?
             .join("people.json");
         let relation_dir = relation_path.parent().ok_or_else(|| {
@@ -1464,7 +1464,7 @@ impl PeopleService {
     ) -> PersonAssetResult {
         let lux_person_key = person_key.filter(|key| key.starts_with("lux-"));
         let lux_cache_key = if let Some(lux_key) = lux_person_key {
-            lux_person_directory(&self.config_dir, &actor.name, lux_key)
+            lux_person_directory_at_root(&self.metadata_dir, &actor.name, lux_key)
                 .ok()
                 .map(|person_dir| {
                     let fingerprint = person_asset_metadata_fingerprint(
@@ -1519,7 +1519,7 @@ impl PeopleService {
             .fetch_add(1, Ordering::SeqCst);
         let mut pending_assets = Vec::new();
         let person_dir = if let Some(person_key) = lux_person_key {
-            match lux_person_directory(&self.config_dir, &actor.name, person_key) {
+            match lux_person_directory_at_root(&self.metadata_dir, &actor.name, person_key) {
                 Ok(person_dir) => person_dir,
                 Err(error) => {
                     tracing::warn!(
@@ -1536,12 +1536,12 @@ impl PeopleService {
                 }
             }
         } else {
-            match people_directory(&self.config_dir, &actor.name, provider, provider_id) {
+            match people_directory_at_root(&self.metadata_dir, &actor.name, provider, provider_id) {
                 Ok(legacy_dir) => {
                     let path = if safe_metadata(&legacy_dir).await.ok().flatten().is_some() {
                         Ok(legacy_dir)
                     } else if let Some(person_key) = person_key {
-                        canonical_person_directory(&self.config_dir, person_key)
+                        canonical_person_directory_at_root(&self.metadata_dir, person_key)
                             .map_err(PeopleError::from)
                     } else {
                         Ok(legacy_dir)
@@ -1601,7 +1601,7 @@ impl PeopleService {
         }
 
         let nfo_path = person_dir.join(PERSON_NFO);
-        let index_dir = people_index_directory(&self.config_dir);
+        let index_dir = people_index_directory_at_root(&self.metadata_dir);
         if let Err(error) = create_private_dir(&index_dir).await {
             tracing::warn!(
                 person_id = %provider_id,
@@ -1689,11 +1689,11 @@ impl PeopleService {
             && !image_file.starts_with("legacy/")
         {
             let image_path = if image_file.starts_with("people/") {
-                metadata_root(&self.config_dir).join(image_file)
+                self.metadata_dir.join(image_file)
             } else {
                 person_dir.join(image_file)
             };
-            let index_result = match image_path.strip_prefix(metadata_root(&self.config_dir)) {
+            let index_result = match image_path.strip_prefix(&self.metadata_dir) {
                 Ok(relative) => {
                     let index = StoredPersonIndex {
                         image_path: relative.to_string_lossy().into_owned(),
@@ -1703,8 +1703,8 @@ impl PeopleService {
                         Ok(bytes) => {
                             let mut result = Ok(());
                             for identity in identities {
-                                let index_path = match people_index_path_for_provider(
-                                    &self.config_dir,
+                                let index_path = match people_index_path_for_provider_at_root(
+                                    &self.metadata_dir,
                                     &identity.provider,
                                     &identity.id,
                                 ) {
@@ -1739,11 +1739,11 @@ impl PeopleService {
                 pending_assets.push(PENDING_PERSON_INDEX.to_owned());
             }
             if let Some(person_key) = person_key.filter(|key| key.starts_with("lux-"))
-                && let Ok(index_path) = people_index_path(&self.config_dir, person_key)
+                && let Ok(index_path) = people_index_path_at_root(&self.metadata_dir, person_key)
             {
                 let index = StoredPersonIndex {
                     image_path: image_path
-                        .strip_prefix(metadata_root(&self.config_dir))
+                        .strip_prefix(&self.metadata_dir)
                         .ok()
                         .map(|relative| relative.to_string_lossy().into_owned())
                         .unwrap_or_default(),
@@ -1821,8 +1821,9 @@ impl PeopleService {
         provider_id: &str,
         person_dir: &Path,
     ) -> Result<(), PeopleError> {
-        let legacy_dir = people_directory(&self.config_dir, display_name, provider, provider_id)
-            .map_err(PeopleError::from)?;
+        let legacy_dir =
+            people_directory_at_root(&self.metadata_dir, display_name, provider, provider_id)
+                .map_err(PeopleError::from)?;
         self.migrate_person_assets_from_directory(&legacy_dir, person_dir)
             .await
     }
@@ -2208,7 +2209,7 @@ fn unix_now_seconds() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Config;
+    use crate::{application::metadata_paths::lux_person_directory, config::Config};
 
     #[tokio::test]
     async fn online_person_asset_persistence_marks_manifest_restore_once_and_deduplicates_keys()

@@ -1151,6 +1151,7 @@ pub struct MetadataEnricher {
     database: Database,
     people: Option<PeopleService>,
     local_nfo: Option<LocalNfoMetadataStore>,
+    metadata_dir: Option<PathBuf>,
     resources: ResourceMetrics,
     #[cfg(test)]
     scan_local_movie_nfo_concurrency_probe: Option<ScanLocalMovieNfoConcurrencyProbe>,

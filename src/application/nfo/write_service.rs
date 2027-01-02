@@ -3,29 +3,51 @@ use super::*;
 #[derive(Clone)]
 pub struct NfoWriteService {
     pub(super) database: Database,
-    pub(super) config_dir: Option<PathBuf>,
+    pub(super) metadata_dir: Option<PathBuf>,
 }
 
 impl NfoWriteService {
     pub fn new(database: Database) -> Self {
         Self {
             database,
-            config_dir: None,
+            metadata_dir: None,
         }
     }
 
     pub fn new_with_config_dir(database: Database, config_dir: PathBuf) -> Self {
+        Self::new_with_metadata_dir(database, metadata_root(&config_dir))
+    }
+
+    pub fn new_with_metadata_dir(database: Database, metadata_dir: PathBuf) -> Self {
         Self {
             database,
-            config_dir: Some(config_dir),
+            metadata_dir: Some(metadata_dir),
         }
+    }
+
+    pub fn with_metadata_dir(mut self, metadata_dir: PathBuf) -> Self {
+        self.metadata_dir = Some(metadata_dir);
+        self
     }
 
     pub async fn read_item_projection(
         &self,
         item_id: &str,
     ) -> Result<Option<LocalNfoProjection>, NfoWriteError> {
-        let target = match self.item_nfo_target(item_id).await {
+        let Some(kind) = self.database.find_media_item_kind(item_id).await? else {
+            return Ok(None);
+        };
+        if self.metadata_dir.is_some()
+            && item_metadata_write_target(&self.database, item_id)
+                .await?
+                .is_metadata_only()
+            && let Some(target) = self
+                .existing_metadata_nfo_target(item_id, &kind.item_type)
+                .await?
+        {
+            return self.read_item_projection_at_target(&target).await;
+        }
+        let target = match self.item_nfo_target_for_kind(item_id, &kind).await {
             Ok(target) => target,
             // A missing/merged source or a series whose episodes sit directly under the library
             // root has no sidecar NFO target to read.
@@ -48,6 +70,17 @@ impl NfoWriteService {
         if !matches!(kind.item_type.as_str(), "MOVIE" | "SERIES" | "EPISODE") {
             return Ok(false);
         }
+        if self.metadata_dir.is_some()
+            && item_metadata_write_target(&self.database, item_id)
+                .await?
+                .is_metadata_only()
+            && self
+                .existing_metadata_nfo_target(item_id, &kind.item_type)
+                .await?
+                .is_some()
+        {
+            return Ok(true);
+        }
         let target = match self.item_nfo_target_for_kind(item_id, &kind).await {
             Ok(target) => target,
             // A source that vanished (or was never indexed) is "no NFO", not a sync failure.
@@ -58,6 +91,31 @@ impl NfoWriteService {
             .await
             .map(|metadata| metadata.is_file())
             .unwrap_or(false))
+    }
+
+    pub(crate) fn has_metadata_dir(&self) -> bool {
+        self.metadata_dir.is_some()
+    }
+
+    pub(crate) async fn resolve_existing_ratings_nfo_target_with_policy(
+        &self,
+        item_id: &str,
+        write_target: MetadataWriteTarget,
+        context: &StoredMediaWritebackContext,
+        canonical_roots: &HashMap<String, PathBuf>,
+    ) -> Result<Option<(PathBuf, u64, u128)>, NfoWriteError> {
+        if !matches!(context.item_type.as_str(), "MOVIE" | "SERIES" | "EPISODE") {
+            return Ok(None);
+        }
+        if write_target.is_metadata_only()
+            && let Some(resolved) = self
+                .existing_metadata_nfo_target_with_stamp(item_id, &context.item_type)
+                .await?
+        {
+            return Ok(Some(resolved));
+        }
+        self.resolve_existing_ratings_nfo_target(context, canonical_roots)
+            .await
     }
 
     /// Resolves an existing regular sidecar NFO target for ratings sync without re-canonicalizing
@@ -141,6 +199,24 @@ impl NfoWriteService {
         }
     }
 
+    pub(crate) async fn read_item_projection_for_item_with_writeback_context_cached(
+        &self,
+        item_id: &str,
+        season_number: Option<i64>,
+        context: &StoredMediaWritebackContext,
+        cache: &LocalNfoProjectionCache,
+    ) -> Result<(Option<LocalNfoProjection>, bool), NfoWriteError> {
+        let Some(target) = self
+            .resolve_writeback_projection_target_for_item(item_id, season_number, context)
+            .await?
+        else {
+            return Ok((None, false));
+        };
+        self.read_item_projection_at_target_cached(target, cache)
+            .await
+    }
+
+    #[cfg(test)]
     pub(crate) async fn read_item_projection_with_writeback_context_cached(
         &self,
         season_number: Option<i64>,
@@ -153,6 +229,15 @@ impl NfoWriteService {
         else {
             return Ok((None, false));
         };
+        self.read_item_projection_at_target_cached(target, cache)
+            .await
+    }
+
+    async fn read_item_projection_at_target_cached(
+        &self,
+        target: PathBuf,
+        cache: &LocalNfoProjectionCache,
+    ) -> Result<(Option<LocalNfoProjection>, bool), NfoWriteError> {
         let cell = {
             let mut entries = cache.entries.lock().await;
             entries
@@ -175,6 +260,22 @@ impl NfoWriteService {
         Ok((projection, loaded))
     }
 
+    pub(crate) async fn read_item_projection_for_item_with_writeback_context(
+        &self,
+        item_id: &str,
+        season_number: Option<i64>,
+        context: &crate::storage::StoredMediaWritebackContext,
+    ) -> Result<Option<LocalNfoProjection>, NfoWriteError> {
+        let Some(target) = self
+            .resolve_writeback_projection_target_for_item(item_id, season_number, context)
+            .await?
+        else {
+            return Ok(None);
+        };
+        self.read_item_projection_at_target(&target).await
+    }
+
+    #[cfg(test)]
     pub(crate) async fn read_item_projection_with_writeback_context(
         &self,
         season_number: Option<i64>,
@@ -187,6 +288,26 @@ impl NfoWriteService {
             return Ok(None);
         };
         self.read_item_projection_at_target(&target).await
+    }
+
+    pub(super) async fn resolve_writeback_projection_target_for_item(
+        &self,
+        item_id: &str,
+        season_number: Option<i64>,
+        context: &StoredMediaWritebackContext,
+    ) -> Result<Option<PathBuf>, NfoWriteError> {
+        if self.metadata_dir.is_some()
+            && item_metadata_write_target(&self.database, item_id)
+                .await?
+                .is_metadata_only()
+            && let Some(target) = self
+                .existing_metadata_nfo_target(item_id, &context.item_type)
+                .await?
+        {
+            return Ok(Some(target));
+        }
+        self.resolve_writeback_projection_target(season_number, context)
+            .await
     }
 
     pub(super) async fn resolve_writeback_projection_target(
@@ -231,15 +352,31 @@ impl NfoWriteService {
             .find_media_item_kind(item_id)
             .await?
             .ok_or(NfoWriteError::ItemNotFound)?;
-        let target = self.item_nfo_target_for_kind(item_id, &kind).await?;
+        let write_target = item_metadata_write_target(&self.database, item_id).await?;
+        let (target, seed_base) = if write_target.is_metadata_only() {
+            let target = self
+                .prepare_metadata_nfo_target(item_id, &kind.item_type)
+                .await?;
+            let seed_base = if !fs::try_exists(&target).await.unwrap_or(false) {
+                self.read_optional_media_nfo_for_kind(item_id, &kind)
+                    .await?
+            } else {
+                None
+            };
+            (target, seed_base)
+        } else {
+            (self.item_nfo_target_for_kind(item_id, &kind).await?, None)
+        };
         let (root_tag, normalize_existing_root) = nfo_root_tag_for_item_type(&kind.item_type);
-        let write = write_nfo_atomically_with_rewriter(
+        let write = write_nfo_atomically_with_rewriter_and_seed(
             &target,
+            seed_base.as_deref(),
             |original| rewrite_nfo_with_root(original, patch, root_tag, normalize_existing_root),
             None,
         )
         .await?;
-        self.finish_item_write(item_id, target, write).await
+        self.finish_item_write_with_target(item_id, target, write, write_target)
+            .await
     }
 
     pub async fn write_item_movie_nfo(
@@ -267,21 +404,48 @@ impl NfoWriteService {
         patch: &MovieNfoMetadata,
         expected_identity: Option<&BTreeMap<String, String>>,
     ) -> Result<NfoWriteReport, NfoWriteError> {
-        let Some((item_type, season_number, sort_title, added_at, source)) = self
+        let Some((item_type, season_number, sort_title, added_at, source, library_strategy)) = self
             .database
             .find_movie_nfo_writeback_context(item_id)
             .await?
         else {
             return Err(NfoWriteError::ItemNotFound);
         };
-        let source = source.ok_or(NfoWriteError::ItemNotFound)?;
-        let target = self
-            .item_nfo_target_from_source(&item_type, season_number, &source)
-            .await?;
+        let write_target = if self.metadata_dir.is_some() {
+            resolve_metadata_write_target_with_library_json(
+                &self.database,
+                library_strategy.as_deref(),
+            )
+            .await?
+        } else {
+            MetadataWriteTarget::MediaDir
+        };
+        let (target, seed_base) = if write_target.is_metadata_only() {
+            let target = self
+                .prepare_metadata_nfo_target(item_id, &item_type)
+                .await?;
+            let seed_base = if !fs::try_exists(&target).await.unwrap_or(false)
+                && let Some(source) = source.as_ref()
+            {
+                self.read_optional_media_nfo_from_source(&item_type, season_number, source)
+                    .await?
+            } else {
+                None
+            };
+            (target, seed_base)
+        } else {
+            let source = source.ok_or(NfoWriteError::ItemNotFound)?;
+            (
+                self.item_nfo_target_from_source(&item_type, season_number, &source)
+                    .await?,
+                None,
+            )
+        };
         let sort_title = non_empty(sort_title.as_deref()).map(str::to_owned);
         let date_added = added_at.and_then(nfo_date_added);
-        let write = write_nfo_atomically_with_rewriter(
+        let write = write_nfo_atomically_with_rewriter_and_seed(
             &target,
+            seed_base.as_deref(),
             |original| {
                 let base = nfo_rewrite_base(original, expected_identity);
                 let rich = rewrite_movie_nfo(base, patch)?;
@@ -294,7 +458,8 @@ impl NfoWriteService {
             None,
         )
         .await?;
-        self.finish_item_write(item_id, target, write).await
+        self.finish_item_write_with_target(item_id, target, write, write_target)
+            .await
     }
 
     pub async fn write_item_probe_details(
@@ -303,7 +468,7 @@ impl NfoWriteService {
         source_id: &str,
         probe: &MediaProbeResult,
     ) -> Result<bool, NfoWriteError> {
-        let Some((item_type, _, sort_title, added_at, writeback_source)) = self
+        let Some((item_type, _, sort_title, added_at, writeback_source, library_strategy)) = self
             .database
             .find_movie_nfo_writeback_context(item_id)
             .await?
@@ -323,13 +488,36 @@ impl NfoWriteService {
         if writeback_source.source_id != source_id || is_strm {
             return Ok(false);
         }
-        let target = self
-            .item_nfo_target_from_source("MOVIE", None, &writeback_source)
-            .await?;
+        let write_target = if self.metadata_dir.is_some() {
+            resolve_metadata_write_target_with_library_json(
+                &self.database,
+                library_strategy.as_deref(),
+            )
+            .await?
+        } else {
+            MetadataWriteTarget::MediaDir
+        };
+        let (target, seed_base) = if write_target.is_metadata_only() {
+            let target = self.prepare_metadata_nfo_target(item_id, "MOVIE").await?;
+            let seed_base = if !fs::try_exists(&target).await.unwrap_or(false) {
+                self.read_optional_media_nfo_from_source("MOVIE", None, &writeback_source)
+                    .await?
+            } else {
+                None
+            };
+            (target, seed_base)
+        } else {
+            (
+                self.item_nfo_target_from_source("MOVIE", None, &writeback_source)
+                    .await?,
+                None,
+            )
+        };
         let sort_title = non_empty(sort_title.as_deref()).map(str::to_owned);
         let date_added = added_at.and_then(nfo_date_added);
-        let write = write_nfo_atomically_with_rewriter(
+        let write = write_nfo_atomically_with_rewriter_and_seed(
             &target,
+            seed_base.as_deref(),
             |original| {
                 let details = rewrite_nfo_probe_details(original, probe)?;
                 rewrite_movie_nfo_auxiliary_fields(
@@ -341,7 +529,8 @@ impl NfoWriteService {
             None,
         )
         .await?;
-        self.finish_item_write(item_id, target, write).await?;
+        self.finish_item_write_with_target(item_id, target, write, write_target)
+            .await?;
         Ok(true)
     }
 
@@ -370,21 +559,43 @@ impl NfoWriteService {
         patch: &MovieNfoMetadata,
         expected_identity: Option<&BTreeMap<String, String>>,
     ) -> Result<NfoWriteReport, NfoWriteError> {
-        let target = self.item_nfo_target(item_id).await?;
-        let write = write_nfo_atomically_with_rewriter(
+        let kind = self
+            .database
+            .find_media_item_kind(item_id)
+            .await?
+            .ok_or(NfoWriteError::ItemNotFound)?;
+        let write_target = item_metadata_write_target(&self.database, item_id).await?;
+        let (target, seed_base) = if write_target.is_metadata_only() {
+            let target = self
+                .prepare_metadata_nfo_target(item_id, &kind.item_type)
+                .await?;
+            let seed_base = if !fs::try_exists(&target).await.unwrap_or(false) {
+                self.read_optional_media_nfo_for_kind(item_id, &kind)
+                    .await?
+            } else {
+                None
+            };
+            (target, seed_base)
+        } else {
+            (self.item_nfo_target_for_kind(item_id, &kind).await?, None)
+        };
+        let write = write_nfo_atomically_with_rewriter_and_seed(
             &target,
+            seed_base.as_deref(),
             |original| rewrite_series_nfo(nfo_rewrite_base(original, expected_identity), patch),
             None,
         )
         .await?;
-        self.finish_item_write(item_id, target, write).await
+        self.finish_item_write_with_target(item_id, target, write, write_target)
+            .await
     }
 
-    pub(super) async fn finish_item_write(
+    pub(super) async fn finish_item_write_with_target(
         &self,
         item_id: &str,
         target: PathBuf,
         write: NfoFileWrite,
+        write_target: MetadataWriteTarget,
     ) -> Result<NfoWriteReport, NfoWriteError> {
         let NfoFileWrite {
             content_fingerprint,
@@ -406,8 +617,10 @@ impl NfoWriteService {
                 changed,
             });
         }
-        self.mirror_item_nfo_if_enabled(item_id, &target, &content)
-            .await?;
+        if write_target.mirrors_to_metadata_dir() {
+            self.mirror_item_nfo_to_metadata_dir(item_id, &target, &content)
+                .await?;
+        }
         let fingerprint = nfo_fingerprint(&target)
             .await
             .map_err(|error| io_error(&target, error))?;
@@ -422,29 +635,25 @@ impl NfoWriteService {
         })
     }
 
-    pub(super) async fn mirror_item_nfo_if_enabled(
+    pub(super) async fn mirror_item_nfo_to_metadata_dir(
         &self,
         item_id: &str,
         source: &Path,
         content: &[u8],
     ) -> Result<(), NfoWriteError> {
-        let Some(config_dir) = self.config_dir.as_deref() else {
+        let Some(metadata_root_path) = self.metadata_dir.as_deref() else {
             return Ok(());
         };
-        if !item_metadata_writeback_enabled(&self.database, item_id).await? {
-            return Ok(());
-        }
-        let metadata_root_path = metadata_root(config_dir);
-        reject_metadata_symlinks(&metadata_root_path).await?;
-        let metadata_directory = library_item_directory(config_dir, item_id)
+        reject_metadata_symlinks(metadata_root_path).await?;
+        let metadata_directory = library_item_directory_at_root(metadata_root_path, item_id)
             .map_err(|error| NfoWriteError::InvalidMetadata(error.to_string()))?;
         fs::create_dir_all(&metadata_directory)
             .await
             .map_err(|error| io_error(&metadata_directory, error))?;
         reject_metadata_symlinks(&metadata_directory).await?;
-        let canonical_root = fs::canonicalize(&metadata_root_path)
+        let canonical_root = fs::canonicalize(metadata_root_path)
             .await
-            .map_err(|error| io_error(&metadata_root_path, error))?;
+            .map_err(|error| io_error(metadata_root_path, error))?;
         let canonical_directory = fs::canonicalize(&metadata_directory)
             .await
             .map_err(|error| io_error(&metadata_directory, error))?;
@@ -459,13 +668,113 @@ impl NfoWriteService {
         Ok(())
     }
 
-    pub(super) async fn item_nfo_target(&self, item_id: &str) -> Result<PathBuf, NfoWriteError> {
-        let kind = self
-            .database
-            .find_media_item_kind(item_id)
+    pub(super) async fn prepare_metadata_nfo_target(
+        &self,
+        item_id: &str,
+        item_type: &str,
+    ) -> Result<PathBuf, NfoWriteError> {
+        let metadata_root_path = self.metadata_dir.as_deref().ok_or_else(|| {
+            NfoWriteError::InvalidMetadata(
+                "metadata directory is not configured for METADATA_ONLY write".to_owned(),
+            )
+        })?;
+        let file_name =
+            metadata_nfo_filename_for_item_type(item_type).ok_or(NfoWriteError::ItemNotFound)?;
+        reject_metadata_symlinks(metadata_root_path).await?;
+        let metadata_directory = library_item_directory_at_root(metadata_root_path, item_id)
+            .map_err(|error| NfoWriteError::InvalidMetadata(error.to_string()))?;
+        fs::create_dir_all(&metadata_directory)
+            .await
+            .map_err(|error| io_error(&metadata_directory, error))?;
+        reject_metadata_symlinks(&metadata_directory).await?;
+        let canonical_root = fs::canonicalize(metadata_root_path)
+            .await
+            .map_err(|error| io_error(metadata_root_path, error))?;
+        let canonical_directory = fs::canonicalize(&metadata_directory)
+            .await
+            .map_err(|error| io_error(&metadata_directory, error))?;
+        if !canonical_directory.starts_with(&canonical_root) {
+            return Err(NfoWriteError::PathOutsideRoot(canonical_directory));
+        }
+        Ok(canonical_directory.join(file_name))
+    }
+
+    pub(super) async fn existing_metadata_nfo_target(
+        &self,
+        item_id: &str,
+        item_type: &str,
+    ) -> Result<Option<PathBuf>, NfoWriteError> {
+        Ok(self
+            .existing_metadata_nfo_target_with_stamp(item_id, item_type)
             .await?
-            .ok_or(NfoWriteError::ItemNotFound)?;
-        self.item_nfo_target_for_kind(item_id, &kind).await
+            .map(|(path, _, _)| path))
+    }
+
+    pub(super) async fn existing_metadata_nfo_target_with_stamp(
+        &self,
+        item_id: &str,
+        item_type: &str,
+    ) -> Result<Option<(PathBuf, u64, u128)>, NfoWriteError> {
+        let Some(metadata_root_path) = self.metadata_dir.as_deref() else {
+            return Ok(None);
+        };
+        existing_metadata_nfo_path_with_stamp(metadata_root_path, item_id, item_type).await
+    }
+
+    pub(super) async fn is_path_inside_metadata_dir(&self, path: &Path) -> bool {
+        let Some(metadata_root_path) = self.metadata_dir.as_deref() else {
+            return false;
+        };
+        let Ok(canonical_root) = fs::canonicalize(metadata_root_path).await else {
+            return false;
+        };
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        let Ok(canonical_parent) = fs::canonicalize(parent).await else {
+            return false;
+        };
+        canonical_parent.starts_with(&canonical_root)
+    }
+
+    async fn read_optional_media_nfo_for_kind(
+        &self,
+        item_id: &str,
+        kind: &StoredMediaItemKind,
+    ) -> Result<Option<Vec<u8>>, NfoWriteError> {
+        let target = match self.item_nfo_target_for_kind(item_id, kind).await {
+            Ok(target) => target,
+            Err(NfoWriteError::ItemNotFound) => return Ok(None),
+            Err(NfoWriteError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        read_nfo_bounded(&target).await
+    }
+
+    async fn read_optional_media_nfo_from_source(
+        &self,
+        item_type: &str,
+        season_number: Option<i64>,
+        source: &StoredMediaSourcePath,
+    ) -> Result<Option<Vec<u8>>, NfoWriteError> {
+        let target = match self
+            .item_nfo_target_from_source(item_type, season_number, source)
+            .await
+        {
+            Ok(target) => target,
+            Err(NfoWriteError::ItemNotFound) => return Ok(None),
+            Err(NfoWriteError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        read_nfo_bounded(&target).await
     }
 
     pub(super) async fn item_nfo_target_for_kind(
@@ -586,6 +895,13 @@ impl MetadataWriteService {
     pub fn new_with_config_dir(database: Database, config_dir: PathBuf) -> Self {
         Self {
             nfo: NfoWriteService::new_with_config_dir(database.clone(), config_dir),
+            database,
+        }
+    }
+
+    pub fn new_with_metadata_dir(database: Database, metadata_dir: PathBuf) -> Self {
+        Self {
+            nfo: NfoWriteService::new_with_metadata_dir(database.clone(), metadata_dir),
             database,
         }
     }
@@ -949,8 +1265,84 @@ where
     Ok(ExistingNfoWrite::Written(write))
 }
 
+pub(crate) fn metadata_nfo_filename_for_item_type(item_type: &str) -> Option<&'static str> {
+    match item_type {
+        "MOVIE" => Some("movie.nfo"),
+        "SERIES" => Some("tvshow.nfo"),
+        "SEASON" => Some("season.nfo"),
+        "EPISODE" => Some("episode.nfo"),
+        "VIDEO" => Some("video.nfo"),
+        _ => None,
+    }
+}
+
+pub(crate) async fn existing_metadata_nfo_path(
+    metadata_root_path: &Path,
+    item_id: &str,
+    item_type: &str,
+) -> Option<PathBuf> {
+    existing_metadata_nfo_path_with_stamp(metadata_root_path, item_id, item_type)
+        .await
+        .ok()
+        .flatten()
+        .map(|(path, _, _)| path)
+}
+
+async fn existing_metadata_nfo_path_with_stamp(
+    metadata_root_path: &Path,
+    item_id: &str,
+    item_type: &str,
+) -> Result<Option<(PathBuf, u64, u128)>, NfoWriteError> {
+    let Some(file_name) = metadata_nfo_filename_for_item_type(item_type) else {
+        return Ok(None);
+    };
+    let Ok(metadata_directory) = library_item_directory_at_root(metadata_root_path, item_id) else {
+        return Ok(None);
+    };
+    let candidate = metadata_directory.join(file_name);
+    let metadata = match fs::symlink_metadata(&candidate).await {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(io_error(&candidate, source)),
+    };
+    if metadata.file_type().is_symlink() {
+        return Err(NfoWriteError::SymlinkTarget(candidate));
+    }
+    if !metadata.file_type().is_file() {
+        return Ok(None);
+    }
+    reject_metadata_symlinks(&metadata_directory).await?;
+    let canonical_root = fs::canonicalize(metadata_root_path)
+        .await
+        .map_err(|error| io_error(metadata_root_path, error))?;
+    let canonical_directory = fs::canonicalize(&metadata_directory)
+        .await
+        .map_err(|error| io_error(&metadata_directory, error))?;
+    if !canonical_directory.starts_with(&canonical_root) {
+        return Err(NfoWriteError::PathOutsideRoot(canonical_directory));
+    }
+    let stamp = file_stamp_from_metadata(&metadata);
+    Ok(Some((
+        canonical_directory.join(file_name),
+        stamp.size,
+        stamp.modified_at,
+    )))
+}
+
 pub(super) async fn write_nfo_atomically_with_rewriter<F>(
     target: &Path,
+    rewrite: F,
+    before_replace: Option<fn(&Path) -> std::io::Result<()>>,
+) -> Result<NfoFileWrite, NfoWriteError>
+where
+    F: Fn(&[u8]) -> Result<Vec<u8>, NfoWriteError>,
+{
+    write_nfo_atomically_with_rewriter_and_seed(target, None, rewrite, before_replace).await
+}
+
+pub(super) async fn write_nfo_atomically_with_rewriter_and_seed<F>(
+    target: &Path,
+    seed_base: Option<&[u8]>,
     rewrite: F,
     before_replace: Option<fn(&Path) -> std::io::Result<()>>,
 ) -> Result<NfoFileWrite, NfoWriteError>
@@ -969,12 +1361,19 @@ where
     let before = file_stamp(target).await?;
     let file_fingerprint =
         before.map(|stamp| nfo_fingerprint_from_stamp(target, stamp.size, stamp.modified_at));
-    let original = read_nfo_bounded(target).await?.unwrap_or_default();
-    let rewritten = rewrite(&original)?;
+    let existing = read_nfo_bounded(target).await?;
+    let target_existed = existing.is_some();
+    let original_on_target = existing.unwrap_or_default();
+    let rewrite_input = if target_existed {
+        original_on_target.as_slice()
+    } else {
+        seed_base.unwrap_or(&[])
+    };
+    let rewritten = rewrite(rewrite_input)?;
     let write = NfoFileWrite {
         content_fingerprint: nfo_content_fingerprint(&rewritten),
         content: rewritten.clone(),
-        changed: rewritten != original,
+        changed: !target_existed || rewritten != original_on_target,
         file_fingerprint,
     };
     if !write.changed {
@@ -984,7 +1383,7 @@ where
         target,
         parent,
         before,
-        &original,
+        &original_on_target,
         &rewritten,
         before_replace,
     )

@@ -280,7 +280,7 @@ impl PeopleService {
             };
             let page_len = item_ids.len();
             for item_id in item_ids {
-                let new_path = library_item_directory(&self.config_dir, &item_id)
+                let new_path = library_item_directory_at_root(&self.metadata_dir, &item_id)
                     .map_err(PeopleError::from)?
                     .join("people.json");
                 let legacy_path = self
@@ -393,15 +393,16 @@ impl PeopleService {
             .as_deref()
             .filter(|person_key| person_key.starts_with("lux-"))
         {
-            lux_person_directory(&self.config_dir, &actor.name, person_key)
+            lux_person_directory_at_root(&self.metadata_dir, &actor.name, person_key)
                 .map_err(PeopleError::from)?
         } else {
-            let legacy_dir = people_directory(&self.config_dir, &actor.name, provider, &person_id)
-                .map_err(PeopleError::from)?;
+            let legacy_dir =
+                people_directory_at_root(&self.metadata_dir, &actor.name, provider, &person_id)
+                    .map_err(PeopleError::from)?;
             if safe_metadata(&legacy_dir).await.ok().flatten().is_some() {
                 legacy_dir
             } else if let Some(person_key) = actor.person_key.as_deref() {
-                canonical_person_directory(&self.config_dir, person_key)
+                canonical_person_directory_at_root(&self.metadata_dir, person_key)
                     .map_err(PeopleError::from)?
             } else {
                 legacy_dir
@@ -541,7 +542,7 @@ impl PeopleService {
     }
 
     async fn read_actor_view_relation(&self, item_id: &str) -> Option<StoredPeopleRelation> {
-        let path = library_item_directory(&self.config_dir, item_id)
+        let path = library_item_directory_at_root(&self.metadata_dir, item_id)
             .ok()?
             .join("people.json");
         let legacy_path = self

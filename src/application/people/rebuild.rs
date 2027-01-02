@@ -46,7 +46,7 @@ impl PeopleService {
         {
             return Ok(path);
         }
-        lux_person_directory(&self.config_dir, display_name, person_id)
+        lux_person_directory_at_root(&self.metadata_dir, display_name, person_id)
             .map_err(PeopleError::from)
             .map(|path| path.join(PERSON_MANIFEST))
     }
@@ -132,9 +132,7 @@ impl PeopleService {
         &self,
     ) -> Result<HashMap<String, PathBuf>, PeopleError> {
         let mut discovered = HashMap::new();
-        let root = metadata_root(&self.config_dir)
-            .join(LEGACY_PEOPLE_DIR)
-            .join("person");
+        let root = self.metadata_dir.join(LEGACY_PEOPLE_DIR).join("person");
         let mut initials = match fs::read_dir(&root).await {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(discovered),
@@ -206,9 +204,8 @@ impl PeopleService {
         {
             return None;
         }
-        let metadata_dir = metadata_root(&self.config_dir);
-        let full_image_path = metadata_dir.join(relative);
-        if !full_image_path.starts_with(&metadata_dir) {
+        let full_image_path = self.metadata_dir.join(relative);
+        if !full_image_path.starts_with(&self.metadata_dir) {
             return None;
         }
         full_image_path
@@ -245,7 +242,7 @@ impl PeopleService {
         else {
             return Ok(None);
         };
-        let path = lux_person_directory(&self.config_dir, display_name, person_key)
+        let path = lux_person_directory_at_root(&self.metadata_dir, display_name, person_key)
             .map(|path| path.join(PERSON_MANIFEST))
             .map_err(PeopleError::from)?;
         let exists = manifest_matches_person_id(&path, person_key).await?;
@@ -266,7 +263,8 @@ impl PeopleService {
 
         if person_id.starts_with("lux-")
             && !display_name.trim().is_empty()
-            && let Ok(direct_dir) = lux_person_directory(&self.config_dir, display_name, person_id)
+            && let Ok(direct_dir) =
+                lux_person_directory_at_root(&self.metadata_dir, display_name, person_id)
         {
             let direct_path = direct_dir.join(PERSON_MANIFEST);
             if manifest_matches_person_id(&direct_path, person_id).await? {
@@ -276,7 +274,7 @@ impl PeopleService {
             }
         }
 
-        if let Ok(direct_index_path) = people_index_path(&self.config_dir, person_id)
+        if let Ok(direct_index_path) = people_index_path_at_root(&self.metadata_dir, person_id)
             && let Some((candidate_path, true)) = self
                 .read_person_index_manifest_candidate(&direct_index_path, person_id, display_name)
                 .await?
@@ -287,7 +285,7 @@ impl PeopleService {
         }
         if person_id.starts_with("lux-")
             && let Ok(lux_index_path) =
-                people_index_path_for_provider(&self.config_dir, "lux", person_id)
+                people_index_path_for_provider_at_root(&self.metadata_dir, "lux", person_id)
             && let Some((candidate_path, true)) = self
                 .read_person_index_manifest_candidate(&lux_index_path, person_id, display_name)
                 .await?
@@ -314,7 +312,7 @@ impl PeopleService {
         person_id: &str,
         display_name: &str,
     ) -> Result<Option<PathBuf>, PeopleError> {
-        if let Ok(direct_index_path) = people_index_path(&self.config_dir, person_id)
+        if let Ok(direct_index_path) = people_index_path_at_root(&self.metadata_dir, person_id)
             && let Some((candidate_path, _)) = self
                 .read_person_index_manifest_candidate(&direct_index_path, person_id, display_name)
                 .await?
@@ -323,7 +321,7 @@ impl PeopleService {
         }
         if person_id.starts_with("lux-") {
             if let Ok(lux_index_path) =
-                people_index_path_for_provider(&self.config_dir, "lux", person_id)
+                people_index_path_for_provider_at_root(&self.metadata_dir, "lux", person_id)
                 && let Some((candidate_path, _)) = self
                     .read_person_index_manifest_candidate(&lux_index_path, person_id, display_name)
                     .await?
@@ -334,7 +332,7 @@ impl PeopleService {
         }
         for provider in ["tmdb", "imdb", "douban", "tvdb", "bgmtv"] {
             if let Ok(provider_index_path) =
-                people_index_path_for_provider(&self.config_dir, provider, person_id)
+                people_index_path_for_provider_at_root(&self.metadata_dir, provider, person_id)
                 && let Some((candidate_path, _)) = self
                     .read_person_index_manifest_candidate(
                         &provider_index_path,
@@ -347,7 +345,7 @@ impl PeopleService {
             }
         }
 
-        let index_root = people_index_directory(&self.config_dir);
+        let index_root = people_index_directory_at_root(&self.metadata_dir);
         let mut entries = match fs::read_dir(&index_root).await {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -494,7 +492,7 @@ impl PeopleService {
                 .await
                 .map_err(|error| PeopleError::Storage(error.to_string()))?;
         }
-        let library_metadata_root = metadata_root(&self.config_dir).join("library");
+        let library_metadata_root = self.metadata_dir.join("library");
         match fs::metadata(&library_metadata_root).await {
             Ok(metadata) if metadata.is_dir() => {}
             Ok(_) => {
@@ -1027,7 +1025,7 @@ impl PeopleService {
         &self,
         database: &Database,
     ) -> Result<usize, PeopleError> {
-        let people_root = metadata_root(&self.config_dir).join(LEGACY_PEOPLE_DIR);
+        let people_root = self.metadata_dir.join(LEGACY_PEOPLE_DIR);
         let roots = [people_root.clone(), people_root.join("person")];
         let mut restored = 0;
         for root in roots {
@@ -1168,8 +1166,8 @@ impl PeopleService {
                 if !identities_attached {
                     continue;
                 }
-                let target_dir = match lux_person_directory(
-                    &self.config_dir,
+                let target_dir = match lux_person_directory_at_root(
+                    &self.metadata_dir,
                     display_name,
                     &person.id,
                 ) {
@@ -1231,9 +1229,7 @@ impl PeopleService {
         &self,
         database: &Database,
     ) -> Result<PersonManifestRestoreReport, PeopleError> {
-        let root = metadata_root(&self.config_dir)
-            .join(LEGACY_PEOPLE_DIR)
-            .join("person");
+        let root = self.metadata_dir.join(LEGACY_PEOPLE_DIR).join("person");
         let mut initials = match fs::read_dir(&root).await {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -1366,7 +1362,8 @@ impl PeopleService {
         {
             return Ok(false);
         }
-        let quarantine_root = metadata_root(&self.config_dir)
+        let quarantine_root = self
+            .metadata_dir
             .join("quarantine")
             .join(PEOPLE_RELATION_QUARANTINE_DIR);
         create_private_dir(&quarantine_root).await?;
@@ -1385,7 +1382,8 @@ impl PeopleService {
         &self,
         database: &Database,
     ) -> Result<usize, PeopleError> {
-        let quarantine_root = metadata_root(&self.config_dir)
+        let quarantine_root = self
+            .metadata_dir
             .join("quarantine")
             .join(PEOPLE_RELATION_QUARANTINE_DIR);
         let mut entries = match fs::read_dir(&quarantine_root).await {
@@ -1451,7 +1449,7 @@ impl PeopleService {
 
         let mut recovered = 0usize;
         for (item_id, (quarantine_path, relation)) in best_by_item {
-            let Ok(item_dir) = library_item_directory(&self.config_dir, &item_id) else {
+            let Ok(item_dir) = library_item_directory_at_root(&self.metadata_dir, &item_id) else {
                 continue;
             };
             let target_path = item_dir.join("people.json");
@@ -1549,7 +1547,7 @@ impl PeopleService {
         let legacy_dir = self.legacy_people_dir().join(LEGACY_ITEMS_DIR);
         let mut paths = Vec::with_capacity(item_ids.len());
         for item_id in item_ids {
-            let new_path = library_item_directory(&self.config_dir, item_id)
+            let new_path = library_item_directory_at_root(&self.metadata_dir, item_id)
                 .map_err(PeopleError::from)?
                 .join("people.json");
             let legacy_path = legacy_dir.join(format!("{item_id}.json"));
@@ -1558,7 +1556,7 @@ impl PeopleService {
         let error_path = paths
             .first()
             .map(|(path, _)| path.clone())
-            .unwrap_or_else(|| self.config_dir.clone());
+            .unwrap_or_else(|| self.metadata_dir.clone());
         tokio::task::spawn_blocking(move || {
             paths
                 .into_iter()
@@ -1677,7 +1675,7 @@ impl PeopleService {
         &self,
         migrations: &[(String, String, String)],
     ) -> Result<(), PeopleError> {
-        let index_dir = people_index_directory(&self.config_dir);
+        let index_dir = people_index_directory_at_root(&self.metadata_dir);
         let index_exists = safe_metadata(&index_dir)
             .await?
             .is_some_and(|metadata| metadata.is_dir());
@@ -1685,7 +1683,7 @@ impl PeopleService {
         let legacy_profiles_exists = safe_metadata(&legacy_profiles_dir)
             .await?
             .is_some_and(|metadata| metadata.is_dir());
-        let metadata_dir = metadata_root(&self.config_dir);
+        let metadata_dir = self.metadata_dir.clone();
 
         for (old_id, new_id, actor_name) in migrations {
             if !is_valid_person_id(old_id) || !is_valid_person_id(new_id) {
@@ -1703,10 +1701,12 @@ impl PeopleService {
                 ];
                 for provider in providers {
                     let old_index_path = match provider {
-                        Some(provider) => {
-                            people_index_path_for_provider(&self.config_dir, provider, old_id)?
-                        }
-                        None => people_index_path(&self.config_dir, old_id)?,
+                        Some(provider) => people_index_path_for_provider_at_root(
+                            &self.metadata_dir,
+                            provider,
+                            old_id,
+                        )?,
+                        None => people_index_path_at_root(&self.metadata_dir, old_id)?,
                     };
                     let Some(bytes) = read_people_file(&old_index_path).await? else {
                         continue;
@@ -1731,10 +1731,12 @@ impl PeopleService {
                         continue;
                     }
                     let new_index_path = match provider {
-                        Some(provider) => {
-                            people_index_path_for_provider(&self.config_dir, provider, new_id)?
-                        }
-                        None => people_index_path(&self.config_dir, new_id)?,
+                        Some(provider) => people_index_path_for_provider_at_root(
+                            &self.metadata_dir,
+                            provider,
+                            new_id,
+                        )?,
+                        None => people_index_path_at_root(&self.metadata_dir, new_id)?,
                     };
                     if safe_metadata(&new_index_path).await?.is_none() {
                         write_atomically_if_changed(&new_index_path, &bytes).await?;
@@ -1748,9 +1750,12 @@ impl PeopleService {
                 let mut found_image_path = None;
                 if is_valid_person_lookup(actor_name) {
                     'outer: for provider in ["tmdb", "local", "nfo"] {
-                        let Ok(old_dir) =
-                            people_directory(&self.config_dir, actor_name, provider, old_id)
-                        else {
+                        let Ok(old_dir) = people_directory_at_root(
+                            &self.metadata_dir,
+                            actor_name,
+                            provider,
+                            old_id,
+                        ) else {
                             continue;
                         };
                         for ext in PROFILE_EXTENSIONS {
@@ -1784,7 +1789,8 @@ impl PeopleService {
                             id: new_id.clone(),
                         }])
                         .ok_or_else(|| PeopleError::InvalidComponent(new_id.clone()))?;
-                        let asset_dir = canonical_person_directory(&self.config_dir, &person_key)?;
+                        let asset_dir =
+                            canonical_person_directory_at_root(&self.metadata_dir, &person_key)?;
                         create_private_dir(&asset_dir).await?;
                         let dest = asset_dir.join(format!("{PERSON_IMAGE}.{ext}"));
                         let image_bytes =
@@ -1819,8 +1825,12 @@ impl PeopleService {
                                 .map_err(|source| PeopleError::Serialization(source.to_string()))?;
                             create_private_dir(&index_dir).await?;
                             for target_path in [
-                                people_index_path(&self.config_dir, new_id)?,
-                                people_index_path_for_provider(&self.config_dir, "tmdb", new_id)?,
+                                people_index_path_at_root(&self.metadata_dir, new_id)?,
+                                people_index_path_for_provider_at_root(
+                                    &self.metadata_dir,
+                                    "tmdb",
+                                    new_id,
+                                )?,
                             ] {
                                 if safe_metadata(&target_path).await?.is_none() {
                                     write_atomically_if_changed(&target_path, &index_bytes).await?;
@@ -1843,7 +1853,9 @@ impl PeopleService {
 mod tests {
     use super::*;
     use crate::{
-        application::libraries::LibraryService, config::Config, library::LibraryKind,
+        application::{libraries::LibraryService, metadata_paths::library_item_directory},
+        config::Config,
+        library::LibraryKind,
         storage::Database,
     };
 

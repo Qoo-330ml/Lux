@@ -37,7 +37,15 @@ import type {
 import { DirectoryPicker } from "../DirectoryPicker";
 import { ImageLevelPolicyEditor } from "../ImageLevelPolicyEditor";
 import { flatCountOptions } from "../image-policy-presets";
-import { StrategySelect, StrategyToggle, ThumbnailScrapingModeControl } from "./GlobalStrategyPanel";
+import {
+  MetadataWriteTargetControl,
+  metadataWriteTargetLabel,
+  resolveMetadataWriteTarget,
+  StrategySelect,
+  StrategyToggle,
+  ThumbnailScrapingModeControl,
+  withMetadataWriteTarget,
+} from "./GlobalStrategyPanel";
 import {
   ChapterSourceSelect,
   libraryKindLabel,
@@ -476,8 +484,16 @@ function LibraryStrategyOverride({ library, globalStrategy, saving, onSave }: { 
         <StrategyToggle label="徽标" checked={draft.images.logo} onChange={(checked) => updateImages("logo", checked)} />
         <StrategyToggle label="光盘封面" checked={draft.images.disc} onChange={(checked) => updateImages("disc", checked)} />
         <StrategyToggle label="壁纸" checked={draft.images.wallpaper} onChange={(checked) => updateImages("wallpaper", checked)} />
-        <StrategyToggle label="额外保存元数据到 metadata" checked={draft.images.writeToMetadata} onChange={(checked) => updateImages("writeToMetadata", checked)} />
       </div>
+      <MetadataWriteTargetControl
+        name={`metadata-write-target-${library.id}`}
+        value={resolveMetadataWriteTarget(draft)}
+        onChange={(target) => {
+          setSaved(false);
+          setError("");
+          setDraft((current) => withMetadataWriteTarget(current, target));
+        }}
+      />
       <ThumbnailScrapingModeControl
         value={draft.images.thumbnailScrapingMode ?? "SCRAPER_FIRST"}
         onChange={(thumbnailScrapingMode) => updateImages("thumbnailScrapingMode", thumbnailScrapingMode)}
@@ -492,7 +508,7 @@ function LibraryStrategyOverride({ library, globalStrategy, saving, onSave }: { 
         emptySummary="全部跟随本库"
         onChange={(images) => { setSaved(false); setError(""); setDraft((current) => ({ ...current, images })); }}
       />
-    </> : <p className="lux-admin-muted lux-library-override-inherit-copy">当前使用全局默认：{globalStrategy.metadataLanguage} · {globalStrategy.images.maxBackdropCount} 张背景图。</p>}
+    </> : <p className="lux-admin-muted lux-library-override-inherit-copy">当前使用全局默认：{globalStrategy.metadataLanguage} · {globalStrategy.images.maxBackdropCount} 张背景图 · {metadataWriteTargetLabel(resolveMetadataWriteTarget(globalStrategy))}。</p>}
     {error ? <p className="lux-error-copy lux-library-override-error" role="alert">{error}</p> : null}
     <div className="lux-library-override-actions"><span>{saved ? "策略覆盖已保存" : "覆盖只影响当前媒体库"}</span><button className="lux-library-toolbar-button" type="button" onClick={() => void save()} disabled={isSaving || (saved && mode === "inherit")}><Save size={14} /> {isSaving ? "保存中…" : saved ? "已保存" : "保存策略"}</button></div>
   </section>;

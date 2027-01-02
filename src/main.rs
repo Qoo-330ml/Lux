@@ -62,7 +62,8 @@ fn probe_http_health(addr: SocketAddr, timeout: Duration) -> Result<(), BoxError
     let mut stream = TcpStream::connect_timeout(&addr, timeout)?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
-    stream.write_all(b"GET /health/live HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")?;
+    stream
+        .write_all(b"GET /health/live HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")?;
     stream.flush()?;
 
     let mut status_line = String::new();
@@ -107,19 +108,28 @@ fn ensure_non_symlink_dir(path: &Path, label: &str) -> Result<(), BoxError> {
 fn ensure_runtime_directories(
     config_dir: &Path,
     hex_data_dir_override: Option<PathBuf>,
+    metadata_dir_override: Option<PathBuf>,
 ) -> Result<(), BoxError> {
     ensure_non_symlink_dir(config_dir, "config")?;
     fs::create_dir_all(config_dir.join("plugins"))?;
     let hex_dir =
         luxd::application::hexgate::resolve_embedded_data_dir(config_dir, hex_data_dir_override);
     ensure_non_symlink_dir(&hex_dir, "hex data")?;
+    let metadata_dir =
+        luxd::config::resolve_metadata_dir(config_dir, metadata_dir_override.as_deref());
+    ensure_non_symlink_dir(&metadata_dir, "metadata")?;
     Ok(())
 }
 
 async fn async_main() -> Result<(), BoxError> {
     let config = Config::from_env()?;
     let hex_data_dir_override = luxd::application::hexgate::embedded_data_dir_env_override();
-    ensure_runtime_directories(&config.config_dir, hex_data_dir_override)?;
+    let metadata_dir_override = luxd::config::metadata_dir_override_from_env();
+    ensure_runtime_directories(
+        &config.config_dir,
+        hex_data_dir_override,
+        metadata_dir_override,
+    )?;
     let discovery_config = DiscoveryConfig::from_env(config.http_addr)?;
     let (_logging_guard, _log_store) = observability::init(&config.config_dir).await;
     // Resolve the container runtime gateway once, off the request path: the access-IP resolver
@@ -623,7 +633,10 @@ mod tests {
     fn healthcheck_probe_succeeds_on_200_and_fails_on_503() {
         for (status_line, should_pass) in [
             ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", true),
-            ("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n", false),
+            (
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n",
+                false,
+            ),
         ] {
             let listener = StdTcpListener::bind("127.0.0.1:0").expect("bind test listener");
             let addr = listener.local_addr().expect("listener addr");
@@ -632,7 +645,9 @@ mod tests {
                 let (mut stream, _) = listener.accept().expect("accept probe");
                 let mut buf = [0u8; 256];
                 let _ = stream.read(&mut buf);
-                stream.write_all(response.as_bytes()).expect("write response");
+                stream
+                    .write_all(response.as_bytes())
+                    .expect("write response");
             });
 
             let result = probe_http_health(addr, Duration::from_secs(2));
@@ -645,16 +660,24 @@ mod tests {
     fn ensure_runtime_directories_creates_expected_layout_and_rejects_symlinks() {
         let temp_dir = tempfile::tempdir().expect("temp dir");
         let config_dir = temp_dir.path().join("config");
-        ensure_runtime_directories(&config_dir, None).expect("create directories");
+        ensure_runtime_directories(&config_dir, None, None).expect("create directories");
         assert!(config_dir.is_dir());
         assert!(config_dir.join("plugins").is_dir());
         assert!(config_dir.join("hex").is_dir());
+        assert!(config_dir.join("metadata").is_dir());
         assert!(!config_dir.join("hexgate").exists());
+
+        let custom_config_dir = temp_dir.path().join("custom-config");
+        let custom_metadata_dir = temp_dir.path().join("external-metadata");
+        ensure_runtime_directories(&custom_config_dir, None, Some(custom_metadata_dir.clone()))
+            .expect("create directories with metadata override");
+        assert!(custom_metadata_dir.is_dir());
+        assert!(!custom_config_dir.join("metadata").exists());
 
         // Legacy `/config/hexgate` directory is preserved when `/config/hex` does not exist yet.
         let legacy_config_dir = temp_dir.path().join("legacy-config");
         std::fs::create_dir_all(legacy_config_dir.join("hexgate")).expect("create legacy dir");
-        ensure_runtime_directories(&legacy_config_dir, None).expect("keep legacy dir");
+        ensure_runtime_directories(&legacy_config_dir, None, None).expect("keep legacy dir");
         assert!(legacy_config_dir.join("hexgate").is_dir());
         assert!(!legacy_config_dir.join("hex").exists());
 
@@ -662,9 +685,22 @@ mod tests {
         {
             let link_path = temp_dir.path().join("symlink-config");
             std::os::unix::fs::symlink(&config_dir, &link_path).expect("create symlink");
-            let err = ensure_runtime_directories(&link_path, None)
+            let err = ensure_runtime_directories(&link_path, None, None)
                 .expect_err("symlinked config dir must be refused");
-            assert!(err.to_string().contains("refusing symlinked config directory"));
+            assert!(
+                err.to_string()
+                    .contains("refusing symlinked config directory")
+            );
+
+            let link_metadata = temp_dir.path().join("symlink-metadata");
+            std::os::unix::fs::symlink(&custom_metadata_dir, &link_metadata)
+                .expect("create metadata symlink");
+            let err = ensure_runtime_directories(&custom_config_dir, None, Some(link_metadata))
+                .expect_err("symlinked metadata dir must be refused");
+            assert!(
+                err.to_string()
+                    .contains("refusing symlinked metadata directory")
+            );
         }
     }
 

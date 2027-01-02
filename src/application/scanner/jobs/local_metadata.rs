@@ -994,6 +994,7 @@ struct ScanLocalMetadataOutboxWorkerContext {
     database: Database,
     people: Option<PeopleService>,
     local_nfo: Option<LocalNfoMetadataStore>,
+    metadata_dir: Option<PathBuf>,
     metadata_selection: Option<MetadataSelectionService>,
     metadata_reidentify: Option<MetadataReidentifyService>,
     home: Option<HomeService>,
@@ -1011,6 +1012,7 @@ pub(super) fn build_local_metadata_enricher(
     database: &Database,
     people: Option<&PeopleService>,
     local_nfo: Option<&LocalNfoMetadataStore>,
+    metadata_dir: Option<&Path>,
     resources: &ResourceMetrics,
 ) -> MetadataEnricher {
     let enricher = MetadataEnricher::new(database.clone()).with_resource_metrics(resources.clone());
@@ -1018,8 +1020,12 @@ pub(super) fn build_local_metadata_enricher(
         Some(people) => enricher.with_people(people.clone()),
         None => enricher,
     };
-    match local_nfo {
+    let enricher = match local_nfo {
         Some(local_nfo) => enricher.with_nfo_store(local_nfo.clone()),
+        None => enricher,
+    };
+    match metadata_dir {
+        Some(metadata_dir) => enricher.with_metadata_dir(metadata_dir.to_path_buf()),
         None => enricher,
     }
 }
@@ -1032,6 +1038,7 @@ async fn run_scan_local_metadata_outbox_worker(
         &context.database,
         context.people.as_ref(),
         context.local_nfo.as_ref(),
+        context.metadata_dir.as_deref(),
         &context.resources,
     );
     let failure_tracker = BackfillFailureTracker::default();
@@ -1274,6 +1281,7 @@ struct LocalMetadataJobWorkerContext {
     database: Database,
     people: Option<PeopleService>,
     local_nfo: Option<LocalNfoMetadataStore>,
+    metadata_dir: Option<PathBuf>,
     metadata_selection: Option<MetadataSelectionService>,
     metadata_reidentify: Option<MetadataReidentifyService>,
     home: Option<HomeService>,
@@ -1396,6 +1404,7 @@ async fn run_local_metadata_job_worker(context: LocalMetadataJobWorkerContext) {
         &context.database,
         context.people.as_ref(),
         context.local_nfo.as_ref(),
+        context.metadata_dir.as_deref(),
         &context.resources,
     );
     let mut stop_receiver = context.stop_receiver.clone();
@@ -1483,6 +1492,7 @@ impl ScanJobService {
             &self.database,
             self.people.as_ref(),
             self.local_nfo.as_ref(),
+            self.metadata_dir.as_deref(),
             &self.resources,
         );
         let mut failed_items = 0_usize;
@@ -1561,6 +1571,7 @@ impl ScanJobService {
             database: self.database.clone(),
             people: self.people.clone(),
             local_nfo: self.local_nfo.clone(),
+            metadata_dir: self.metadata_dir.clone(),
             metadata_selection: self.metadata_selection.clone(),
             metadata_reidentify: self.metadata_reidentify.clone(),
             home: self.home.clone(),
@@ -1768,6 +1779,7 @@ impl ScanJobService {
             database: self.database.clone(),
             people: self.people.clone(),
             local_nfo: self.local_nfo.clone(),
+            metadata_dir: self.metadata_dir.clone(),
             metadata_selection: self.metadata_selection.clone(),
             metadata_reidentify: self.metadata_reidentify.clone(),
             home: self.home.clone(),
@@ -1821,6 +1833,7 @@ impl ScanJobService {
             database: self.database.clone(),
             people: self.people.clone(),
             local_nfo: self.local_nfo.clone(),
+            metadata_dir: self.metadata_dir.clone(),
             metadata_selection: self.metadata_selection.clone(),
             metadata_reidentify: self.metadata_reidentify.clone(),
             home: self.home.clone(),

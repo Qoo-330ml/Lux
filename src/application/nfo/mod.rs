@@ -27,8 +27,11 @@ use crate::application::metadata::{
     MetadataField, MetadataSource, MetadataState, NfoError, NfoMetadata, find_nfo_path,
     nfo_fingerprint, nfo_fingerprint_from_stamp, parse_nfo, series_directory,
 };
-use crate::application::metadata_paths::{library_item_directory, metadata_root};
-use crate::application::metadata_writeback::item_metadata_writeback_enabled;
+use crate::application::metadata_paths::{library_item_directory_at_root, metadata_root};
+use crate::application::metadata_writeback::{
+    MetadataWriteTarget, item_metadata_write_target,
+    resolve_metadata_write_target_with_library_json,
+};
 use crate::application::people::{ActorCredit, PersonIdentity};
 use crate::application::probe::{MediaProbeResult, MediaStreamResult, StreamType};
 use crate::storage::{
@@ -509,10 +512,10 @@ fn parse_local_nfo_projection_inner(
     }
 
     let mut reader = Reader::from_reader(Cursor::new(bytes));
-    // Keep the established projection trimming behavior for callers that do
-    // not need a semantic fingerprint. The semantic path reads full text and
-    // applies the old trimming only to the metadata projection below.
-    reader.config_mut().trim_text(!include_semantic_fingerprint);
+    // Preserve intra-element spaces adjacent to entity references (for example
+    // `"Tom " + &amp; + " Jerry"`) in both modes; each field trims its
+    // accumulated text when closing the element.
+    reader.config_mut().trim_text(false);
     let mut buffer = Vec::new();
     let mut projection = LocalNfoProjection::default();
     let mut active_direct = None;
@@ -748,40 +751,37 @@ fn parse_local_nfo_projection_inner(
                     .resolve_char_ref()
                     .map_err(|error| NfoError::Xml(error.to_string()))?
                 {
-                    Some(character) => include_semantic_fingerprint.then(|| character.to_string()),
+                    Some(character) => character.to_string(),
                     None => {
                         let name = event
                             .decode()
                             .map_err(|error| NfoError::Xml(error.to_string()))?;
-                        let value = match name.as_ref() {
-                            "amp" => "&",
-                            "lt" => "<",
-                            "gt" => ">",
-                            "apos" => "'",
-                            "quot" => "\"",
+                        match name.as_ref() {
+                            "amp" => "&".to_owned(),
+                            "lt" => "<".to_owned(),
+                            "gt" => ">".to_owned(),
+                            "apos" => "'".to_owned(),
+                            "quot" => "\"".to_owned(),
                             _ => {
                                 return Err(NfoError::Xml(format!(
                                     "undeclared entity reference: &{name};"
                                 )));
                             }
-                        };
-                        include_semantic_fingerprint.then(|| value.to_owned())
+                        }
                     }
                 };
-                if let Some(value) = value {
-                    if let Some(tokens) = semantic_tokens.as_mut() {
-                        push_nfo_semantic_text(tokens, &value);
-                    }
-                    append_projection_text(
-                        depth,
-                        actor_depth,
-                        ratings_depth,
-                        active_direct.as_mut(),
-                        active_actor.as_mut(),
-                        active_rating_field.as_mut(),
-                        &value,
-                    )?;
+                if let Some(tokens) = semantic_tokens.as_mut() {
+                    push_nfo_semantic_text(tokens, &value);
                 }
+                append_projection_text(
+                    depth,
+                    actor_depth,
+                    ratings_depth,
+                    active_direct.as_mut(),
+                    active_actor.as_mut(),
+                    active_rating_field.as_mut(),
+                    &value,
+                )?;
             }
             Ok(_) => {}
             Err(error) => return Err(NfoError::Xml(error.to_string())),
@@ -1631,3 +1631,36 @@ pub use write_service::*;
 use write_service::*;
 #[cfg(test)]
 mod nfo_tests;
+
+#[cfg(test)]
+mod projection_entity_tests {
+    use super::parse_local_nfo_projection;
+
+    #[test]
+    fn parse_local_nfo_projection_preserves_xml_entities_and_adjacent_spaces() {
+        let xml = br#"<movie>
+            <title>  Tom &amp; Jerry  </title>
+            <plot>It&apos;s &quot;good&quot; &lt;3 &amp; more &#39;quotes&#x27;</plot>
+            <tagline>Rock &#x26; Roll</tagline>
+            <actor>
+                <name>D&apos;Angelo</name>
+                <role>O&#39;Connor &amp; Co.</role>
+            </actor>
+        </movie>"#;
+
+        let projection =
+            parse_local_nfo_projection(xml).expect("NFO with entities must parse cleanly");
+        assert_eq!(projection.metadata.title.as_deref(), Some("Tom & Jerry"));
+        assert_eq!(
+            projection.metadata.overview.as_deref(),
+            Some("It's \"good\" <3 & more 'quotes'")
+        );
+        assert_eq!(projection.details.tagline.as_deref(), Some("Rock & Roll"));
+        assert_eq!(projection.actors.len(), 1);
+        assert_eq!(projection.actors[0].name, "D'Angelo");
+        assert_eq!(
+            projection.actors[0].character.as_deref(),
+            Some("O'Connor & Co.")
+        );
+    }
+}

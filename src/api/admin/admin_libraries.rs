@@ -442,8 +442,10 @@ pub(crate) async fn admin_update_library(
             if let Some(scraper_id) = strategy.scraper_id.as_deref() {
                 validate_scraper_selection(&headers, &state, Some(scraper_id)).await?;
             }
+            let mut normalized = strategy.clone();
+            normalized.normalize_metadata_write_target();
             let serialized =
-                serde_json::to_string(strategy).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                serde_json::to_string(&normalized).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
             Some(Some(serialized))
         }
     };
@@ -1031,7 +1033,8 @@ pub(crate) fn library_json(library: &LibraryRecord, roots: &[LibraryRootRecord])
 }
 
 pub(crate) fn library_media_strategy_json(value: Option<&str>) -> Option<Value> {
-    let strategy = serde_json::from_str::<MediaStrategySettings>(value?).ok()?;
+    let mut strategy = serde_json::from_str::<MediaStrategySettings>(value?).ok()?;
+    strategy.normalize_metadata_write_target();
     serde_json::to_value(strategy).ok()
 }
 

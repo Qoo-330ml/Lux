@@ -584,6 +584,15 @@ impl RatingsSyncService {
             .database
             .list_media_item_writeback_contexts_by_ids(&item_ids)
             .await?;
+        let write_targets = if self.nfo.has_metadata_dir() {
+            crate::application::metadata_writeback::list_item_metadata_write_targets(
+                &self.database,
+                &item_ids,
+            )
+            .await?
+        } else {
+            HashMap::new()
+        };
         let mut pending = VecDeque::with_capacity(page.len());
         let mut deferred_episodes: Vec<DeferredEpisode> = Vec::new();
         let mut series_to_resolve: Vec<(String, RatingsQuery)> = Vec::new();
@@ -617,9 +626,15 @@ impl RatingsSyncService {
                 state.counters.skipped_no_nfo += 1;
                 continue;
             };
+            let write_target = write_targets.get(&item.id).copied().unwrap_or_default();
             let (target_path, size, modified_at) = match self
                 .nfo
-                .resolve_existing_ratings_nfo_target(context, &state.root_paths)
+                .resolve_existing_ratings_nfo_target_with_policy(
+                    &item.id,
+                    write_target,
+                    context,
+                    &state.root_paths,
+                )
                 .await
             {
                 Ok(Some(resolved)) => resolved,
@@ -633,10 +648,19 @@ impl RatingsSyncService {
                     continue;
                 }
             };
+            let refresh_path = context.source.as_ref().map(|source| {
+                state
+                    .root_paths
+                    .get(&source.root_path)
+                    .map(|root| root.join(&source.relative_path))
+                    .unwrap_or_else(|| Path::new(&source.root_path).join(&source.relative_path))
+            });
             let target = ResolvedNfoTarget {
                 item_id: item.id.clone(),
                 item_type: pass.item_type(),
                 target_path,
+                refresh_path,
+                write_target,
                 episode_numbers: (pass == SyncPass::Episode)
                     .then_some((item.season_number, item.episode_number)),
                 file_stamp: (size, modified_at),
@@ -1381,18 +1405,23 @@ impl RatingsSyncService {
     ) {
         match self
             .nfo
-            .write_item_ratings_at_target(
+            .write_item_ratings_at_target_with_policy(
                 &target.item_id,
                 target.item_type,
                 target.target_path.clone(),
                 target.episode_numbers,
                 patch,
+                target.write_target,
             )
             .await
         {
             Ok(RatingsWriteOutcome::Written { path }) => {
                 state.counters.written += 1;
-                state.record_written(&path);
+                if target.write_target.is_metadata_only() {
+                    state.record_written(target.refresh_path.as_deref().unwrap_or(&path));
+                } else {
+                    state.record_written(&path);
+                }
                 let stamp = nfo_file_stamp(&path).await.unwrap_or(target.file_stamp);
                 self.record_item_synced(plugin_id, &target.item_id, query, &path, stamp);
             }
@@ -1467,6 +1496,8 @@ struct ResolvedNfoTarget {
     item_id: String,
     item_type: &'static str,
     target_path: PathBuf,
+    refresh_path: Option<PathBuf>,
+    write_target: crate::application::metadata_writeback::MetadataWriteTarget,
     episode_numbers: Option<(Option<i64>, Option<i64>)>,
     file_stamp: (u64, u128),
 }
@@ -2068,6 +2099,8 @@ done
                 item_id: ep1_id.clone(),
                 item_type: "EPISODE",
                 target_path: ep1_path.clone(),
+                refresh_path: Some(ep1_path.clone()),
+                write_target: crate::application::metadata_writeback::MetadataWriteTarget::MediaDir,
                 episode_numbers: Some((Some(1), Some(1))),
                 file_stamp: ep1_stamp,
             },

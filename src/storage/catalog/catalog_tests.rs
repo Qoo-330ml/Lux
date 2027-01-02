@@ -1953,7 +1953,7 @@ mod tests {
             .expect("sourceless item context");
         assert!(without_source.source.is_none());
 
-        let (item_type, season_number, sort_title, added_at, source) = database
+        let (item_type, season_number, sort_title, added_at, source, _library_strategy) = database
             .find_movie_nfo_writeback_context("path-movie")
             .await?
             .expect("movie NFO context");

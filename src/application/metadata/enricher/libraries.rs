@@ -192,9 +192,25 @@ impl MetadataEnricher {
                     .await;
             }
 
+            let movie_override_keys = source_page
+                .iter()
+                .map(|source| (source.item_id.as_str(), "MOVIE"))
+                .collect::<Vec<_>>();
+            let metadata_only_nfos = self
+                .resolve_metadata_only_nfo_overrides(&movie_override_keys)
+                .await;
             let mut discovered_nfos = Vec::new();
             for source in source_page {
                 let media_path = PathBuf::from(&source.root_path).join(&source.relative_path);
+                if let Some(nfo_path) = metadata_only_nfos.get(&source.item_id) {
+                    discovered_nfos.push((
+                        source.item_id.clone(),
+                        nfo_path.clone(),
+                        media_path,
+                        Some(None),
+                    ));
+                    continue;
+                }
                 let nfo_path = match directory_cache.find_nfo_path_cached(&media_path) {
                     Some(found) => found,
                     None => find_nfo_path(&media_path).await,
@@ -423,10 +439,21 @@ impl MetadataEnricher {
         background_cpu_budgeted: bool,
     ) {
         for source_page in sources.chunks(LOCAL_IMAGE_ITEM_BATCH_SIZE) {
+            let video_override_keys = source_page
+                .iter()
+                .map(|source| (source.item_id.as_str(), "VIDEO"))
+                .collect::<Vec<_>>();
+            let metadata_only_nfos = self
+                .resolve_metadata_only_nfo_overrides(&video_override_keys)
+                .await;
             let mut discovered_nfos = Vec::new();
             for source in source_page {
                 report.items_processed += 1;
                 let media_path = PathBuf::from(&source.root_path).join(&source.relative_path);
+                if let Some(nfo_path) = metadata_only_nfos.get(&source.item_id) {
+                    discovered_nfos.push((source.item_id.clone(), nfo_path.clone(), media_path));
+                    continue;
+                }
                 let nfo_path = media_path.with_extension("nfo");
                 match fs::try_exists(&nfo_path).await {
                     Ok(true) => {
@@ -627,6 +654,18 @@ impl MetadataEnricher {
         let process_images = mode.process_images();
         let process_nfo = mode.process_nfo();
         let uses_external_nfo_snapshot = nfo_snapshot.is_some();
+        let metadata_only_nfos = if process_nfo && !uses_external_nfo_snapshot {
+            let mut override_keys = Vec::with_capacity(sources.len() * 3);
+            for source in &sources {
+                override_keys.push((source.series_id.as_str(), "SERIES"));
+                override_keys.push((source.season_id.as_str(), "SEASON"));
+                override_keys.push((source.episode_id.as_str(), "EPISODE"));
+            }
+            self.resolve_metadata_only_nfo_overrides(&override_keys)
+                .await
+        } else {
+            HashMap::new()
+        };
         let mut image_candidates = Vec::new();
         let mut queued_image_items = HashSet::new();
         let mut checked_series_images = HashSet::new();
@@ -674,9 +713,14 @@ impl MetadataEnricher {
                 if process_nfo && queued_nfo_items.insert(source.series_id.clone()) {
                     let nfo_path = match nfo_snapshot.as_deref_mut() {
                         Some(snapshot) => snapshot.nfo_paths_by_item.remove(&source.series_id),
-                        None => match context.directory_cache.find_tvshow_nfo_cached(&series_dir) {
-                            Some(found) => found,
-                            None => find_tvshow_nfo(&series_dir).await,
+                        None => match metadata_only_nfos.get(&source.series_id) {
+                            Some(path) => Some(path.clone()),
+                            None => {
+                                match context.directory_cache.find_tvshow_nfo_cached(&series_dir) {
+                                    Some(found) => found,
+                                    None => find_tvshow_nfo(&series_dir).await,
+                                }
+                            }
                         },
                     };
                     if let Some(nfo_path) = nfo_path {
@@ -738,13 +782,18 @@ impl MetadataEnricher {
                 if process_nfo && queued_nfo_items.insert(source.season_id.clone()) {
                     let nfo_path = match nfo_snapshot.as_deref_mut() {
                         Some(snapshot) => snapshot.nfo_paths_by_item.remove(&source.season_id),
-                        None => match context.directory_cache.find_season_nfo_cached(
-                            &series_dir,
-                            season_dir,
-                            season_number,
-                        ) {
-                            Some(found) => found,
-                            None => find_season_nfo(&series_dir, season_dir, season_number).await,
+                        None => match metadata_only_nfos.get(&source.season_id) {
+                            Some(path) => Some(path.clone()),
+                            None => match context.directory_cache.find_season_nfo_cached(
+                                &series_dir,
+                                season_dir,
+                                season_number,
+                            ) {
+                                Some(found) => found,
+                                None => {
+                                    find_season_nfo(&series_dir, season_dir, season_number).await
+                                }
+                            },
                         },
                     };
                     if let Some(nfo_path) = nfo_path {
@@ -797,12 +846,15 @@ impl MetadataEnricher {
                 if process_nfo && queued_nfo_items.insert(source.episode_id.clone()) {
                     let nfo_path = match nfo_snapshot.as_deref_mut() {
                         Some(snapshot) => snapshot.nfo_paths_by_item.remove(&source.episode_id),
-                        None => {
-                            match context.directory_cache.find_episode_nfo_cached(&media_path) {
-                                Some(found) => found,
-                                None => find_episode_nfo(&media_path).await,
+                        None => match metadata_only_nfos.get(&source.episode_id) {
+                            Some(path) => Some(path.clone()),
+                            None => {
+                                match context.directory_cache.find_episode_nfo_cached(&media_path) {
+                                    Some(found) => found,
+                                    None => find_episode_nfo(&media_path).await,
+                                }
                             }
-                        }
+                        },
                     };
                     if let Some(nfo_path) = nfo_path {
                         push_series_nfo_request(

@@ -234,9 +234,9 @@ struct ProfileLookupDirState {
 }
 
 impl ProfileLookupDirState {
-    fn inspect(config_dir: &Path) -> Self {
+    fn inspect(config_dir: &Path, metadata_dir: &Path) -> Self {
         let index_dir_missing = matches!(
-            std::fs::symlink_metadata(people_index_directory(config_dir)),
+            std::fs::symlink_metadata(people_index_directory_at_root(metadata_dir)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound
         );
         let legacy_profiles_dir_missing = matches!(
@@ -307,7 +307,7 @@ fn image_from_path_sync(path: &Path) -> Result<Option<PersonImage>, PeopleError>
 }
 
 fn read_indexed_person_image_sync(
-    config_dir: &Path,
+    metadata_dir: &Path,
     index_path: &Path,
 ) -> Result<Option<PersonImage>, PeopleError> {
     let Some(index_bytes) = read_people_file_sync(index_path)? else {
@@ -325,9 +325,8 @@ fn read_indexed_person_image_sync(
             "person image index contains an unsafe path".to_owned(),
         ));
     }
-    let metadata_dir = metadata_root(config_dir);
     let path = metadata_dir.join(relative);
-    if !path.starts_with(&metadata_dir) {
+    if !path.starts_with(metadata_dir) {
         return Err(PeopleError::Serialization(
             "person image path is outside metadata".to_owned(),
         ));
@@ -337,6 +336,7 @@ fn read_indexed_person_image_sync(
 
 fn resolve_profile_image_for_provider_sync(
     config_dir: &Path,
+    metadata_dir: &Path,
     provider: Option<&str>,
     person_id: &str,
     dir_state: &ProfileLookupDirState,
@@ -345,15 +345,17 @@ fn resolve_profile_image_for_provider_sync(
     if let Some(provider) = provider {
         validate_component(provider)?;
         if !dir_state.index_dir_missing {
-            let index_path = people_index_path_for_provider(config_dir, provider, person_id)
-                .map_err(PeopleError::from)?;
-            if let Some(image) = read_indexed_person_image_sync(config_dir, &index_path)? {
+            let index_path =
+                people_index_path_for_provider_at_root(metadata_dir, provider, person_id)
+                    .map_err(PeopleError::from)?;
+            if let Some(image) = read_indexed_person_image_sync(metadata_dir, &index_path)? {
                 return Ok(Some(image));
             }
             if provider.eq_ignore_ascii_case("tmdb") {
-                let legacy_index_path =
-                    people_index_path(config_dir, person_id).map_err(PeopleError::from)?;
-                if let Some(image) = read_indexed_person_image_sync(config_dir, &legacy_index_path)?
+                let legacy_index_path = people_index_path_at_root(metadata_dir, person_id)
+                    .map_err(PeopleError::from)?;
+                if let Some(image) =
+                    read_indexed_person_image_sync(metadata_dir, &legacy_index_path)?
                 {
                     return Ok(Some(image));
                 }
@@ -364,13 +366,14 @@ fn resolve_profile_image_for_provider_sync(
         }
     } else if !dir_state.index_dir_missing {
         let legacy_index_path =
-            people_index_path(config_dir, person_id).map_err(PeopleError::from)?;
-        if let Some(image) = read_indexed_person_image_sync(config_dir, &legacy_index_path)? {
+            people_index_path_at_root(metadata_dir, person_id).map_err(PeopleError::from)?;
+        if let Some(image) = read_indexed_person_image_sync(metadata_dir, &legacy_index_path)? {
             return Ok(Some(image));
         }
-        let tmdb_index_path = people_index_path_for_provider(config_dir, "tmdb", person_id)
-            .map_err(PeopleError::from)?;
-        if let Some(image) = read_indexed_person_image_sync(config_dir, &tmdb_index_path)? {
+        let tmdb_index_path =
+            people_index_path_for_provider_at_root(metadata_dir, "tmdb", person_id)
+                .map_err(PeopleError::from)?;
+        if let Some(image) = read_indexed_person_image_sync(metadata_dir, &tmdb_index_path)? {
             return Ok(Some(image));
         }
     }
@@ -389,10 +392,10 @@ fn resolve_profile_image_for_provider_sync(
 }
 
 fn resolve_profile_image_for_name_sync(
-    config_dir: &Path,
+    metadata_dir: &Path,
     name: &str,
 ) -> Result<Option<PersonImage>, PeopleError> {
-    let people_root = metadata_root(config_dir).join(LEGACY_PEOPLE_DIR);
+    let people_root = metadata_dir.join(LEGACY_PEOPLE_DIR);
     let Some(root_metadata) = safe_metadata_sync(&people_root)? else {
         return Ok(None);
     };
@@ -509,13 +512,15 @@ impl PeopleService {
         self.profile_image_blocking_batches
             .fetch_add(1, Ordering::SeqCst);
         let config_dir = self.config_dir.clone();
+        let metadata_dir = self.metadata_dir.clone();
         let batch_results = tokio::task::spawn_blocking(move || {
-            let dir_state = ProfileLookupDirState::inspect(&config_dir);
+            let dir_state = ProfileLookupDirState::inspect(&config_dir, &metadata_dir);
             misses
                 .into_iter()
                 .map(|(key, provider, person_id)| {
                     let result = resolve_profile_image_for_provider_sync(
                         &config_dir,
+                        &metadata_dir,
                         provider.as_deref(),
                         &person_id,
                         &dir_state,
@@ -593,13 +598,13 @@ impl PeopleService {
         write_atomically_if_changed(&person_dir.join(&image_path), &image_bytes).await?;
         let relative_image_path = person_dir
             .join(&image_path)
-            .strip_prefix(metadata_root(&self.config_dir))
+            .strip_prefix(&self.metadata_dir)
             .map_err(|_| {
                 PeopleError::Serialization("person image path is outside metadata".to_owned())
             })?
             .to_string_lossy()
             .into_owned();
-        create_private_dir(&people_index_directory(&self.config_dir)).await?;
+        create_private_dir(&people_index_directory_at_root(&self.metadata_dir)).await?;
         let index = StoredPersonIndex {
             image_path: relative_image_path,
             person_key: person_key_for_identities(&[PersonIdentity {
@@ -610,12 +615,12 @@ impl PeopleService {
         let index_bytes = serde_json::to_vec_pretty(&index)
             .map_err(|source| PeopleError::Serialization(source.to_string()))?;
         let provider_index_path =
-            people_index_path_for_provider(&self.config_dir, &provider, person_id)
+            people_index_path_for_provider_at_root(&self.metadata_dir, &provider, person_id)
                 .map_err(PeopleError::from)?;
         write_atomically_if_changed(&provider_index_path, &index_bytes).await?;
         if provider.eq_ignore_ascii_case("tmdb") {
-            let index_path =
-                people_index_path(&self.config_dir, person_id).map_err(PeopleError::from)?;
+            let index_path = people_index_path_at_root(&self.metadata_dir, person_id)
+                .map_err(PeopleError::from)?;
             write_atomically_if_changed(&index_path, &index_bytes).await?;
         }
         let mut invalidated_ids = vec![person_id];
@@ -632,19 +637,22 @@ impl PeopleService {
         provider: &str,
         person_id: &str,
     ) -> Result<PathBuf, PeopleError> {
-        let legacy_dir = people_directory(&self.config_dir, person_name, provider, person_id)
-            .map_err(PeopleError::from)?;
+        let legacy_dir =
+            people_directory_at_root(&self.metadata_dir, person_name, provider, person_id)
+                .map_err(PeopleError::from)?;
         if safe_metadata(&legacy_dir).await?.is_some() {
             return Ok(legacy_dir);
         }
 
         let mut index_paths = vec![
-            people_index_path_for_provider(&self.config_dir, provider, person_id)
+            people_index_path_for_provider_at_root(&self.metadata_dir, provider, person_id)
                 .map_err(PeopleError::from)?,
         ];
         if provider.eq_ignore_ascii_case("tmdb") {
-            index_paths
-                .push(people_index_path(&self.config_dir, person_id).map_err(PeopleError::from)?);
+            index_paths.push(
+                people_index_path_at_root(&self.metadata_dir, person_id)
+                    .map_err(PeopleError::from)?,
+            );
         }
         for index_path in index_paths {
             let Some(bytes) = read_people_file(&index_path).await? else {
@@ -654,10 +662,14 @@ impl PeopleService {
                 .map_err(|source| PeopleError::Serialization(source.to_string()))?;
             if let Some(person_key) = index.person_key.as_deref() {
                 if person_key.starts_with("lux-") {
-                    return lux_person_directory(&self.config_dir, person_name, person_key)
-                        .map_err(PeopleError::from);
+                    return lux_person_directory_at_root(
+                        &self.metadata_dir,
+                        person_name,
+                        person_key,
+                    )
+                    .map_err(PeopleError::from);
                 }
-                return canonical_person_directory(&self.config_dir, person_key)
+                return canonical_person_directory_at_root(&self.metadata_dir, person_key)
                     .map_err(PeopleError::from);
             }
             let relative = Path::new(&index.image_path);
@@ -669,9 +681,8 @@ impl PeopleService {
             {
                 continue;
             }
-            let metadata_dir = metadata_root(&self.config_dir);
-            let image_path = metadata_dir.join(relative);
-            if image_path.starts_with(&metadata_dir)
+            let image_path = self.metadata_dir.join(relative);
+            if image_path.starts_with(&self.metadata_dir)
                 && let Some(parent) = image_path.parent()
                 && safe_metadata(parent)
                     .await?
@@ -686,7 +697,8 @@ impl PeopleService {
             id: person_id.to_owned(),
         }])
         .ok_or_else(|| PeopleError::InvalidComponent(person_id.to_owned()))?;
-        canonical_person_directory(&self.config_dir, &person_key).map_err(PeopleError::from)
+        canonical_person_directory_at_root(&self.metadata_dir, &person_key)
+            .map_err(PeopleError::from)
     }
 
     pub async fn profile_image_for_emby_name_or_id(
@@ -721,14 +733,14 @@ impl PeopleService {
         #[cfg(test)]
         self.profile_image_blocking_batches
             .fetch_add(1, Ordering::SeqCst);
-        let config_dir = self.config_dir.clone();
+        let metadata_dir = self.metadata_dir.clone();
         let name_owned = name.to_owned();
         let image = tokio::task::spawn_blocking(move || {
-            resolve_profile_image_for_name_sync(&config_dir, &name_owned)
+            resolve_profile_image_for_name_sync(&metadata_dir, &name_owned)
         })
         .await
         .map_err(|source| PeopleError::Io {
-            path: metadata_root(&self.config_dir).join(LEGACY_PEOPLE_DIR),
+            path: self.metadata_dir.join(LEGACY_PEOPLE_DIR),
             source: std::io::Error::other(format!(
                 "people name image lookup task failed: {source}"
             )),
@@ -754,12 +766,14 @@ impl PeopleService {
         self.profile_image_blocking_batches
             .fetch_add(1, Ordering::SeqCst);
         let config_dir = self.config_dir.clone();
+        let metadata_dir = self.metadata_dir.clone();
         let provider_owned = provider.map(str::to_owned);
         let person_id_owned = person_id.to_owned();
         let image = tokio::task::spawn_blocking(move || {
-            let dir_state = ProfileLookupDirState::inspect(&config_dir);
+            let dir_state = ProfileLookupDirState::inspect(&config_dir, &metadata_dir);
             resolve_profile_image_for_provider_sync(
                 &config_dir,
+                &metadata_dir,
                 provider_owned.as_deref(),
                 &person_id_owned,
                 &dir_state,
@@ -767,7 +781,7 @@ impl PeopleService {
         })
         .await
         .map_err(|source| PeopleError::Io {
-            path: people_index_directory(&self.config_dir),
+            path: people_index_directory_at_root(&self.metadata_dir),
             source: std::io::Error::other(format!("people image lookup task failed: {source}")),
         })??;
         self.profile_image_cache.insert(key, image.clone());
@@ -779,14 +793,15 @@ impl PeopleService {
         provider: &str,
         person_id: &str,
     ) -> Result<Option<PersonImage>, PeopleError> {
-        let index_path = people_index_path_for_provider(&self.config_dir, provider, person_id)
-            .map_err(PeopleError::from)?;
+        let index_path =
+            people_index_path_for_provider_at_root(&self.metadata_dir, provider, person_id)
+                .map_err(PeopleError::from)?;
         if let Some(image) = self.read_indexed_person_image(&index_path).await? {
             return Ok(Some(image));
         }
         if provider.eq_ignore_ascii_case("tmdb") {
-            let legacy_index_path =
-                people_index_path(&self.config_dir, person_id).map_err(PeopleError::from)?;
+            let legacy_index_path = people_index_path_at_root(&self.metadata_dir, person_id)
+                .map_err(PeopleError::from)?;
             if let Some(image) = self.read_indexed_person_image(&legacy_index_path).await? {
                 return Ok(Some(image));
             }
@@ -813,9 +828,8 @@ impl PeopleService {
                 "person image index contains an unsafe path".to_owned(),
             ));
         }
-        let metadata_dir = metadata_root(&self.config_dir);
-        let path = metadata_dir.join(relative);
-        if !path.starts_with(&metadata_dir) {
+        let path = self.metadata_dir.join(relative);
+        if !path.starts_with(&self.metadata_dir) {
             return Err(PeopleError::Serialization(
                 "person image path is outside metadata".to_owned(),
             ));
@@ -1041,6 +1055,7 @@ fn person_name_bucket(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::application::metadata_paths::{lux_person_directory, people_directory};
 
     /// Review #4: the actor profile download used to drop the host check result and then let its
     /// own client resolve the name again. It now asks the checked image client for the request, so

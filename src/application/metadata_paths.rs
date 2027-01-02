@@ -45,7 +45,14 @@ pub fn library_item_directory(
     config_dir: &Path,
     item_id: &str,
 ) -> Result<PathBuf, MetadataPathError> {
-    Ok(metadata_root(config_dir)
+    library_item_directory_at_root(&metadata_root(config_dir), item_id)
+}
+
+pub fn library_item_directory_at_root(
+    metadata_root: &Path,
+    item_id: &str,
+) -> Result<PathBuf, MetadataPathError> {
+    Ok(metadata_root
         .join(LIBRARY_DIR)
         .join(item_relative_directory(item_id)?))
 }
@@ -58,6 +65,20 @@ pub(crate) fn item_relative_directory(item_id: &str) -> Result<PathBuf, Metadata
 
 pub fn people_directory(
     config_dir: &Path,
+    display_name: &str,
+    provider: &str,
+    provider_id: &str,
+) -> Result<PathBuf, MetadataPathError> {
+    people_directory_at_root(
+        &metadata_root(config_dir),
+        display_name,
+        provider,
+        provider_id,
+    )
+}
+
+pub fn people_directory_at_root(
+    metadata_root: &Path,
     display_name: &str,
     provider: &str,
     provider_id: &str,
@@ -75,7 +96,7 @@ pub fn people_directory(
         .unwrap_or_else(|| "_".to_owned());
     let display_name = readable_component(display_name);
     let provider = ascii_component(provider, "provider")?;
-    Ok(metadata_root(config_dir)
+    Ok(metadata_root
         .join(PEOPLE_DIR)
         .join(bucket)
         .join(format!("{display_name}-{provider}-{provider_id}")))
@@ -85,8 +106,15 @@ pub fn canonical_person_directory(
     config_dir: &Path,
     person_key: &str,
 ) -> Result<PathBuf, MetadataPathError> {
+    canonical_person_directory_at_root(&metadata_root(config_dir), person_key)
+}
+
+pub fn canonical_person_directory_at_root(
+    metadata_root: &Path,
+    person_key: &str,
+) -> Result<PathBuf, MetadataPathError> {
     validate_component(person_key, "person key")?;
-    Ok(metadata_root(config_dir)
+    Ok(metadata_root
         .join(PEOPLE_DIR)
         .join("person")
         .join(stable_shard(person_key))
@@ -103,6 +131,14 @@ pub fn lux_person_directory(
     display_name: &str,
     lux_person_id: &str,
 ) -> Result<PathBuf, MetadataPathError> {
+    lux_person_directory_at_root(&metadata_root(config_dir), display_name, lux_person_id)
+}
+
+pub fn lux_person_directory_at_root(
+    metadata_root: &Path,
+    display_name: &str,
+    lux_person_id: &str,
+) -> Result<PathBuf, MetadataPathError> {
     validate_lux_person_id(lux_person_id)?;
     let display_name = display_name.trim();
     if display_name.is_empty() {
@@ -113,7 +149,7 @@ pub fn lux_person_directory(
         .find(|character| character.is_alphanumeric())
         .map(|character| character.to_string())
         .unwrap_or_else(|| "_".to_owned());
-    Ok(metadata_root(config_dir)
+    Ok(metadata_root
         .join(PEOPLE_DIR)
         .join("person")
         .join(bucket)
@@ -124,8 +160,15 @@ pub fn lux_person_directory(
 }
 
 pub fn people_index_path(config_dir: &Path, person_id: &str) -> Result<PathBuf, MetadataPathError> {
+    people_index_path_at_root(&metadata_root(config_dir), person_id)
+}
+
+pub fn people_index_path_at_root(
+    metadata_root: &Path,
+    person_id: &str,
+) -> Result<PathBuf, MetadataPathError> {
     validate_component(person_id, "person ID")?;
-    Ok(metadata_root(config_dir)
+    Ok(metadata_root
         .join(PEOPLE_DIR)
         .join(PEOPLE_INDEX_DIR)
         .join(format!("{person_id}.json")))
@@ -136,23 +179,49 @@ pub fn people_index_path_for_provider(
     provider: &str,
     person_id: &str,
 ) -> Result<PathBuf, MetadataPathError> {
+    people_index_path_for_provider_at_root(&metadata_root(config_dir), provider, person_id)
+}
+
+pub fn people_index_path_for_provider_at_root(
+    metadata_root: &Path,
+    provider: &str,
+    person_id: &str,
+) -> Result<PathBuf, MetadataPathError> {
     validate_component(provider, "provider")?;
     validate_component(person_id, "person ID")?;
     let provider = ascii_component(provider, "provider")?;
-    Ok(metadata_root(config_dir)
+    Ok(metadata_root
         .join(PEOPLE_DIR)
         .join(PEOPLE_INDEX_DIR)
         .join(format!("{provider}-{person_id}.json")))
 }
 
 pub fn people_index_directory(config_dir: &Path) -> PathBuf {
-    metadata_root(config_dir)
-        .join(PEOPLE_DIR)
-        .join(PEOPLE_INDEX_DIR)
+    people_index_directory_at_root(&metadata_root(config_dir))
+}
+
+pub fn people_index_directory_at_root(metadata_root: &Path) -> PathBuf {
+    metadata_root.join(PEOPLE_DIR).join(PEOPLE_INDEX_DIR)
 }
 
 pub fn metadata_object_directory(
     config_dir: &Path,
+    kind: MetadataObjectKind,
+    display_name: &str,
+    provider: &str,
+    object_id: &str,
+) -> Result<PathBuf, MetadataPathError> {
+    metadata_object_directory_at_root(
+        &metadata_root(config_dir),
+        kind,
+        display_name,
+        provider,
+        object_id,
+    )
+}
+
+pub fn metadata_object_directory_at_root(
+    metadata_root: &Path,
     kind: MetadataObjectKind,
     display_name: &str,
     provider: &str,
@@ -171,7 +240,7 @@ pub fn metadata_object_directory(
         .unwrap_or_else(|| "_".to_owned());
     let display_name = readable_component(display_name);
     let provider = ascii_component(provider, "provider")?;
-    Ok(metadata_root(config_dir)
+    Ok(metadata_root
         .join(kind.as_str())
         .join(bucket)
         .join(format!("{display_name}-{provider}-{object_id}")))
@@ -263,5 +332,20 @@ mod tests {
     #[test]
     fn readable_component_has_a_non_empty_fallback() {
         assert_eq!(readable_component("///"), "unknown");
+    }
+
+    #[test]
+    fn at_root_paths_use_explicit_metadata_root_directly() {
+        let root = std::path::Path::new("/mnt/metadata");
+        let item_dir = super::library_item_directory_at_root(root, "item-123").unwrap();
+        assert!(item_dir.starts_with(root.join("library")));
+        assert!(item_dir.ends_with("item-123"));
+
+        let person_dir = super::lux_person_directory_at_root(root, "Alice", "lux-000001").unwrap();
+        assert!(person_dir.starts_with(root.join("people").join("person")));
+        assert_eq!(
+            super::people_index_directory_at_root(root),
+            root.join("people").join("index")
+        );
     }
 }

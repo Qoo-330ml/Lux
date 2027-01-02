@@ -4,7 +4,8 @@ use serde::Serialize;
 use tokio::fs;
 
 use crate::application::metadata_paths::{
-    MetadataObjectKind, MetadataPathError, metadata_object_directory, metadata_root,
+    MetadataObjectKind, MetadataPathError, metadata_object_directory,
+    metadata_object_directory_at_root, metadata_root,
 };
 
 const MAX_SNAPSHOT_BYTES: usize = 256 * 1024;
@@ -54,34 +55,40 @@ impl MetadataObjectSnapshot {
 
 #[derive(Clone)]
 pub struct MetadataObjectStore {
-    config_dir: PathBuf,
+    metadata_dir: PathBuf,
 }
 
 impl MetadataObjectStore {
     pub fn new(config_dir: PathBuf) -> Self {
-        Self { config_dir }
+        Self {
+            metadata_dir: metadata_root(&config_dir),
+        }
+    }
+
+    pub fn new_with_metadata_dir(metadata_dir: PathBuf) -> Self {
+        Self { metadata_dir }
     }
 
     pub async fn write_snapshot(
         &self,
         snapshot: MetadataObjectSnapshot,
     ) -> Result<MetadataObjectWriteReport, MetadataObjectError> {
-        let directory = metadata_object_directory(
-            &self.config_dir,
+        let directory = metadata_object_directory_at_root(
+            &self.metadata_dir,
             snapshot.kind,
             &snapshot.display_name,
             &snapshot.provider,
             &snapshot.object_id,
         )?;
-        let metadata_root = metadata_root(&self.config_dir);
-        reject_symlink_ancestors(&metadata_root).await?;
+        let metadata_root = &self.metadata_dir;
+        reject_symlink_ancestors(metadata_root).await?;
         fs::create_dir_all(&directory)
             .await
             .map_err(|source| io_error(&directory, source))?;
         reject_symlink_ancestors(&directory).await?;
-        let canonical_root = fs::canonicalize(&metadata_root)
+        let canonical_root = fs::canonicalize(metadata_root)
             .await
-            .map_err(|source| io_error(&metadata_root, source))?;
+            .map_err(|source| io_error(metadata_root, source))?;
         let canonical_directory = fs::canonicalize(&directory)
             .await
             .map_err(|source| io_error(&directory, source))?;

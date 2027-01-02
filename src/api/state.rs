@@ -17,6 +17,7 @@ pub struct CoreState {
     /// a write bumps `AccessChangeEpochs::trusted_proxy_cidrs_epoch`.
     pub(super) trusted_proxy_cidrs: TrustedProxyCidrCache,
     pub(super) config_dir: Option<PathBuf>,
+    pub(super) metadata_dir: Option<PathBuf>,
     pub(super) database_selection_required: bool,
     pub(super) restart_handle: Option<RestartHandle>,
     /// Overrides [`DEFAULT_SETUP_RESTART_DELAY`]; tests inject a shorter or longer delay.
@@ -730,6 +731,10 @@ impl AppState {
             );
         }
         let config_dir = config.config_dir.clone();
+        let metadata_dir = crate::config::resolve_metadata_dir(
+            &config_dir,
+            crate::config::metadata_dir_override_from_env().as_deref(),
+        );
         let log_store = LogStore::new(&config_dir);
         let user_avatars = UserAvatarService::new(config_dir.clone());
         let resources = ResourceMetrics::new();
@@ -782,14 +787,20 @@ impl AppState {
             config.config_dir.clone(),
         )
         .ok()
-        .map(|service| service.with_resource_metrics(resources.clone()));
+        .map(|service| {
+            service
+                .with_metadata_dir(metadata_dir.clone())
+                .with_resource_metrics(resources.clone())
+        });
         let library_covers =
             LibraryCoverService::new(database.clone(), config.config_dir.join("library-covers"))
-                .with_metadata_directory(config.config_dir.join("metadata"));
+                .with_metadata_directory(metadata_dir.clone());
         let people = PeopleService::new_with_proxy(config_dir.clone(), network_proxy_url.clone())
+            .with_metadata_dir(metadata_dir.clone())
             .with_database(database.clone());
         let metadata_selection = image_writes.clone().map(|images| {
             MetadataSelectionService::with_config_dir(database.clone(), images, config_dir.clone())
+                .with_metadata_dir(metadata_dir.clone())
                 .with_people(people.clone())
                 .with_home(home.clone())
         });
@@ -810,7 +821,7 @@ impl AppState {
             scraper.clone(),
             scraper_resolver.clone(),
         )
-        .with_config_dir(config.config_dir.clone());
+        .with_metadata_dir(metadata_dir.clone());
         let metadata_reidentify = MetadataReidentifyService::with_resolver_and_selection(
             database.clone(),
             scraper.clone(),
@@ -843,12 +854,13 @@ impl AppState {
         let local_nfo = LocalNfoMetadataStore::new(database.clone());
         let probe = MediaProbeService::new(database.clone(), FfprobeRunner::default())
             .with_resource_metrics(resources.clone())
-            .with_nfo_writer(NfoWriteService::new_with_config_dir(
+            .with_nfo_writer(NfoWriteService::new_with_metadata_dir(
                 database.clone(),
-                config_dir.clone(),
+                metadata_dir.clone(),
             ));
         let embedded_subtitle = EmbeddedSubtitleService::new();
-        let thumbnails = ThumbnailService::new(database.clone());
+        let thumbnails =
+            ThumbnailService::new(database.clone()).with_metadata_dir(metadata_dir.clone());
         let identity_merge_notify = Arc::new(tokio::sync::Notify::new());
         let scan_jobs = {
             let service = ScanJobService::new(database.clone())
@@ -862,7 +874,8 @@ impl AppState {
             let service = service
                 .with_strm_probe(strm_probe.clone())
                 .with_people(people.clone())
-                .with_nfo_store(local_nfo.clone());
+                .with_nfo_store(local_nfo.clone())
+                .with_metadata_dir(metadata_dir.clone());
             let service = match metadata_selection.clone() {
                 Some(selection) => service.with_metadata_selection(selection),
                 None => service,
@@ -925,7 +938,7 @@ impl AppState {
         .with_ratings_sync(RatingsSyncService::new(
             database.clone(),
             plugins.clone(),
-            NfoWriteService::new_with_config_dir(database.clone(), config_dir.clone()),
+            NfoWriteService::new_with_metadata_dir(database.clone(), metadata_dir.clone()),
             scan_jobs.clone(),
         ))
         .with_library_deletion(library_deletion.clone());
@@ -945,6 +958,7 @@ impl AppState {
             database: Some(database.clone()),
             trusted_proxy_cidrs: TrustedProxyCidrCache::default(),
             config_dir: Some(config_dir.clone()),
+            metadata_dir: Some(metadata_dir.clone()),
             database_selection_required: false,
             restart_handle: None,
             setup_restart_delay: None,
@@ -1003,7 +1017,11 @@ impl AppState {
             discover,
             virtual_catalog,
             home,
-            images: ImageService::new(database.clone(), access.clone(), config.config_dir.clone()),
+            images: ImageService::new_with_metadata_dir(
+                database.clone(),
+                access.clone(),
+                metadata_dir.clone(),
+            ),
             image_variants,
             image_writes,
             image_candidates,
@@ -1011,9 +1029,9 @@ impl AppState {
             access,
             metadata_candidates: MetadataCandidateService::new(database.clone()),
             metadata_selection,
-            metadata_writes: MetadataWriteService::new_with_config_dir(
+            metadata_writes: MetadataWriteService::new_with_metadata_dir(
                 database.clone(),
-                config_dir.clone(),
+                metadata_dir.clone(),
             ),
             downloads: Some(DownloadService::new(database.clone())),
             // STRM targets can be internal NAS services. This resolver is
@@ -1150,6 +1168,7 @@ impl AppState {
             return self;
         };
         let config_dir = self.core.config_dir.clone();
+        let metadata_dir = self.core.metadata_dir.clone();
         let admin_events = self.core.admin_events.clone();
         let resources = self.core.resources.clone();
         let Some(ready) = self.ready_services_mut() else {
@@ -1160,7 +1179,9 @@ impl AppState {
         let resolver = ready.scraper_resolver.clone();
         let mut collections =
             CollectionService::with_resolver(database.clone(), scraper.clone(), resolver.clone());
-        if let Some(config_dir) = config_dir {
+        if let Some(metadata_dir) = metadata_dir {
+            collections = collections.with_metadata_dir(metadata_dir);
+        } else if let Some(config_dir) = config_dir {
             collections = collections.with_config_dir(config_dir);
         }
         ready.collections = collections;

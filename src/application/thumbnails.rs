@@ -29,6 +29,8 @@ use crate::{
             image_content_tag_and_dimensions_from_bytes, is_fallback_image_source,
             register_internal_image_write,
         },
+        metadata_paths::library_item_directory_at_root,
+        metadata_writeback::{MetadataWriteTarget, resolve_metadata_write_target_from_json},
         thumbnail_policy::ThumbnailScrapingMode,
     },
     config::{
@@ -77,6 +79,7 @@ pub struct ThumbnailService {
     timeout: Duration,
     ffmpeg_permits: Arc<Semaphore>,
     disabled: bool,
+    metadata_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Default, Eq, PartialEq)]
@@ -108,7 +111,13 @@ impl ThumbnailService {
             timeout,
             ffmpeg_permits: global_ffmpeg_permits(),
             disabled: false,
+            metadata_dir: None,
         }
+    }
+
+    pub fn with_metadata_dir(mut self, metadata_dir: PathBuf) -> Self {
+        self.metadata_dir = Some(metadata_dir);
+        self
     }
 
     pub async fn generate_library(
@@ -299,16 +308,67 @@ impl ThumbnailService {
         source: &StoredThumbnailSource,
     ) -> Result<bool, ThumbnailError> {
         let (_source_path, _target_path, root_path) = resolve_media_paths(source).await?;
+        let canonical_metadata_root = self.canonical_metadata_root().await?;
         let indexed_images = self.database.list_item_images(item_id).await?;
         for image_type in ["POSTER", "THUMB"] {
             if matches!(
-                indexed_image_availability(&indexed_images, image_type, &root_path).await?,
+                indexed_image_availability(
+                    &indexed_images,
+                    image_type,
+                    &root_path,
+                    canonical_metadata_root.as_deref(),
+                )
+                .await?,
                 ImageAvailability::Missing | ImageAvailability::Fallback
             ) {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    async fn canonical_metadata_root(&self) -> Result<Option<PathBuf>, ThumbnailFileError> {
+        let Some(metadata_dir) = self.metadata_dir.as_deref() else {
+            return Ok(None);
+        };
+        match fs::symlink_metadata(metadata_dir).await {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(ThumbnailFileError::SymlinkTarget);
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(ThumbnailFileError::io(metadata_dir, error)),
+        }
+        fs::canonicalize(metadata_dir)
+            .await
+            .map(Some)
+            .map_err(|error| ThumbnailFileError::io(metadata_dir, error))
+    }
+
+    async fn prepare_metadata_item_directory(
+        &self,
+        item_id: &str,
+    ) -> Result<(PathBuf, PathBuf), ThumbnailFileError> {
+        let Some(metadata_dir) = self.metadata_dir.as_deref() else {
+            return Err(ThumbnailFileError::TargetUnavailable);
+        };
+        let item_dir = library_item_directory_at_root(metadata_dir, item_id)
+            .map_err(|_| ThumbnailFileError::TargetUnavailable)?;
+        reject_metadata_subpath_symlinks(metadata_dir, &item_dir).await?;
+        fs::create_dir_all(&item_dir)
+            .await
+            .map_err(|error| ThumbnailFileError::io(&item_dir, error))?;
+        reject_metadata_subpath_symlinks(metadata_dir, &item_dir).await?;
+        let canonical_root = fs::canonicalize(metadata_dir)
+            .await
+            .map_err(|error| ThumbnailFileError::io(metadata_dir, error))?;
+        let canonical_dir = fs::canonicalize(&item_dir)
+            .await
+            .map_err(|error| ThumbnailFileError::io(&item_dir, error))?;
+        if !canonical_dir.starts_with(&canonical_root) {
+            return Err(ThumbnailFileError::OutsideRoot);
+        }
+        Ok((canonical_root, canonical_dir))
     }
 
     async fn generate_sources(
@@ -368,11 +428,20 @@ impl ThumbnailService {
             while pending.len() >= THUMBNAIL_WORKER_CONCURRENCY {
                 self.collect_thumbnail_task(&mut pending, report).await;
             }
+            let write_target = resolve_metadata_write_target_from_json(
+                candidate.library_media_strategy_json.as_deref(),
+                global_strategy,
+            );
             let service = self.clone();
             pending.spawn(async move {
                 let item_id = candidate.item_id.clone();
                 let result = service
-                    .generate_for_source(&candidate, mode, (poster_screenshots, thumb_screenshots))
+                    .generate_for_source(
+                        &candidate,
+                        mode,
+                        (poster_screenshots, thumb_screenshots),
+                        write_target,
+                    )
                     .await;
                 (item_id, result)
             });
@@ -433,6 +502,7 @@ impl ThumbnailService {
         source: &StoredThumbnailSource,
         mode: ThumbnailScrapingMode,
         screenshots: (bool, bool),
+        write_target: MetadataWriteTarget,
     ) -> Result<ThumbnailOutcome, ThumbnailFileError> {
         let (source_path, _target_path, root_path) = resolve_media_paths(source).await?;
         let _image_write_lock = acquire_image_write_lock(&source.item_id).await;
@@ -442,14 +512,49 @@ impl ThumbnailService {
             .await
             .map_err(ThumbnailFileError::Storage)?;
 
-        let poster_target = first_available_poster_path(&source_path, &indexed_images)
+        let (poster_target, thumbnail_target, canonical_metadata_root) = if write_target
+            .is_metadata_only()
+        {
+            let (canonical_root, metadata_item_dir) = self
+                .prepare_metadata_item_directory(&source.item_id)
+                .await?;
+            let poster_target = first_available_metadata_artwork_path(
+                &metadata_item_dir,
+                "POSTER",
+                "poster",
+                &indexed_images,
+            )
             .ok_or(ThumbnailFileError::TargetUnavailable)?;
-        let thumbnail_target = first_available_thumbnail_path(&source_path, &indexed_images)
+            let thumbnail_target = first_available_metadata_artwork_path(
+                &metadata_item_dir,
+                "THUMB",
+                "thumb",
+                &indexed_images,
+            )
             .ok_or(ThumbnailFileError::TargetUnavailable)?;
-        let poster_availability =
-            indexed_image_availability(&indexed_images, "POSTER", &root_path).await?;
-        let thumbnail_availability =
-            indexed_image_availability(&indexed_images, "THUMB", &root_path).await?;
+            (poster_target, thumbnail_target, Some(canonical_root))
+        } else {
+            let canonical_root = self.canonical_metadata_root().await?;
+            let poster_target = first_available_poster_path(&source_path, &indexed_images)
+                .ok_or(ThumbnailFileError::TargetUnavailable)?;
+            let thumbnail_target = first_available_thumbnail_path(&source_path, &indexed_images)
+                .ok_or(ThumbnailFileError::TargetUnavailable)?;
+            (poster_target, thumbnail_target, canonical_root)
+        };
+        let poster_availability = indexed_image_availability(
+            &indexed_images,
+            "POSTER",
+            &root_path,
+            canonical_metadata_root.as_deref(),
+        )
+        .await?;
+        let thumbnail_availability = indexed_image_availability(
+            &indexed_images,
+            "THUMB",
+            &root_path,
+            canonical_metadata_root.as_deref(),
+        )
+        .await?;
         let mut poster_plan = self
             .plan_artwork(
                 "POSTER",
@@ -1018,6 +1123,22 @@ async fn ensure_target_not_symlink(target_path: &Path) -> Result<(), ThumbnailFi
     Ok(())
 }
 
+async fn reject_metadata_subpath_symlinks(
+    metadata_root: &Path,
+    target: &Path,
+) -> Result<(), ThumbnailFileError> {
+    ensure_target_not_symlink(metadata_root).await?;
+    let Ok(relative) = target.strip_prefix(metadata_root) else {
+        return Err(ThumbnailFileError::OutsideRoot);
+    };
+    let mut current = metadata_root.to_path_buf();
+    for component in relative.components() {
+        current.push(component);
+        ensure_target_not_symlink(&current).await?;
+    }
+    Ok(())
+}
+
 async fn rename_temp_artwork_atomically(
     temp_path: &Path,
     target_path: &Path,
@@ -1234,6 +1355,24 @@ fn first_available_poster_path(
     })
 }
 
+fn first_available_metadata_artwork_path(
+    directory: &Path,
+    image_type: &str,
+    stem: &str,
+    indexed_images: &[crate::storage::StoredItemImage],
+) -> Option<PathBuf> {
+    (0..1000).find_map(|variant| {
+        let file_name = if variant == 0 {
+            format!("{stem}.jpg")
+        } else {
+            format!("{stem}-{variant}.jpg")
+        };
+        let candidate = directory.join(file_name);
+        (!image_path_is_owned_by_other_type(indexed_images, image_type, &candidate))
+            .then_some(candidate)
+    })
+}
+
 fn image_path_is_owned_by_other_type(
     indexed_images: &[crate::storage::StoredItemImage],
     image_type: &str,
@@ -1248,6 +1387,7 @@ async fn indexed_image_availability(
     indexed_images: &[crate::storage::StoredItemImage],
     image_type: &str,
     root_path: &Path,
+    metadata_root: Option<&Path>,
 ) -> Result<ImageAvailability, ThumbnailFileError> {
     let Some(image) = indexed_images
         .iter()
@@ -1259,7 +1399,7 @@ async fn indexed_image_availability(
     if image_path_is_owned_by_other_type(indexed_images, image_type, path) {
         return Ok(ImageAvailability::Missing);
     }
-    if !usable_image_path(path, root_path).await? {
+    if !usable_image_path(path, root_path, metadata_root).await? {
         return Ok(ImageAvailability::Missing);
     }
     if is_fallback_image_source(&image.source) {
@@ -1281,7 +1421,11 @@ fn safe_relative_path(path: &Path) -> bool {
         })
 }
 
-async fn usable_image_path(path: &Path, root_path: &Path) -> Result<bool, ThumbnailFileError> {
+async fn usable_image_path(
+    path: &Path,
+    root_path: &Path,
+    metadata_root: Option<&Path>,
+) -> Result<bool, ThumbnailFileError> {
     let metadata = match fs::symlink_metadata(path).await {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -1296,7 +1440,8 @@ async fn usable_image_path(path: &Path, root_path: &Path) -> Result<bool, Thumbn
     let canonical = fs::canonicalize(path)
         .await
         .map_err(|error| ThumbnailFileError::io(path, error))?;
-    Ok(canonical.starts_with(root_path))
+    Ok(canonical.starts_with(root_path)
+        || metadata_root.is_some_and(|root| canonical.starts_with(root)))
 }
 
 async fn existing_target_bytes(path: &Path) -> Result<Option<Vec<u8>>, ThumbnailFileError> {
@@ -1446,6 +1591,8 @@ pub(crate) fn effective_thumbnail_mode(
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::ThumbnailService;
     use crate::{
         application::{libraries::LibraryService, scanner::LibraryScanner},
@@ -1613,6 +1760,109 @@ mod tests {
         assert_eq!(rows[1].3, 13);
         assert_eq!(rows[1].4.len(), 64);
         Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn metadata_only_generates_and_reuses_thumbnails_in_custom_metadata_dir_on_readonly_media()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        let temp_dir = tempfile::tempdir()?;
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: temp_dir.path().join("config"),
+        };
+        let custom_metadata_dir = temp_dir.path().join("external-metadata");
+        tokio::fs::create_dir_all(&custom_metadata_dir).await?;
+        let database = Database::connect(&config).await?;
+        let libraries = LibraryService::new(database.clone());
+        let library = libraries
+            .create_library("ReadonlyThumbs", LibraryKind::Movie, false)
+            .await?;
+        let root = temp_dir.path().join("ReadonlyMovies");
+        let movie_dir = root.join("Readonly Thumb (2026)");
+        tokio::fs::create_dir_all(&movie_dir).await?;
+        tokio::fs::write(movie_dir.join("Readonly.Thumb.2026.mkv"), b"video").await?;
+        libraries
+            .add_root(library.id, root.to_str().ok_or("non-utf8 path")?)
+            .await?;
+        LibraryScanner::new(database.clone())
+            .scan_movie_library(library.id)
+            .await?;
+        sqlx::query("UPDATE libraries SET media_strategy_json = ? WHERE id = ?")
+            .bind(r#"{"metadataWriteTarget":"METADATA_ONLY"}"#)
+            .bind(library.id.to_string())
+            .execute(database.pool())
+            .await?;
+
+        let fake_ffmpeg = temp_dir.path().join("fake-ffmpeg");
+        tokio::fs::write(
+            &fake_ffmpeg,
+            "#!/bin/sh\nfor arg in \"$@\"; do case \"$arg\" in *.jpg) printf '\\377\\330fake-jpeg\\377\\331' > \"$arg\";; esac; done\n",
+        )
+        .await?;
+        let mut perms = std::fs::metadata(&fake_ffmpeg)?.permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_ffmpeg, perms)?;
+
+        // Lock down the media directory and root to read-only before running thumbnail generation.
+        std::fs::set_permissions(&movie_dir, std::fs::Permissions::from_mode(0o555))?;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o555))?;
+
+        let service =
+            ThumbnailService::with_runner(database.clone(), &fake_ffmpeg, Duration::from_secs(5))
+                .with_metadata_dir(custom_metadata_dir.clone());
+        let item_id: String =
+            sqlx::query_scalar("SELECT id FROM media_items WHERE item_type = 'MOVIE' LIMIT 1")
+                .fetch_one(database.pool())
+                .await?;
+
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            let report = service.generate_item(&item_id).await?;
+            assert_eq!(report.generated, 1);
+            assert_eq!(report.failed, 0);
+
+            let canonical_metadata = tokio::fs::canonicalize(&custom_metadata_dir).await?;
+            let rows: Vec<(String, String)> = sqlx::query_as(
+                "SELECT image_type, local_path FROM item_images WHERE item_id = ? ORDER BY image_type",
+            )
+            .bind(&item_id)
+            .fetch_all(database.pool())
+            .await?;
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].0, "POSTER");
+            assert_eq!(rows[1].0, "THUMB");
+            for (_, path) in &rows {
+                let p = Path::new(path);
+                assert!(
+                    p.starts_with(&canonical_metadata),
+                    "expected thumbnail in custom metadata dir, got {path}"
+                );
+                assert!(tokio::fs::try_exists(p).await?);
+            }
+
+            // Second run reuses both metadata-dir thumbnails without invoking ffmpeg again.
+            let second = service.generate_item(&item_id).await?;
+            assert_eq!(second.generated, 0);
+            assert_eq!(second.reused, 1);
+            assert_eq!(second.failed, 0);
+
+            // Media directory remains completely untouched.
+            let mut entries = tokio::fs::read_dir(&movie_dir).await?;
+            let mut names = Vec::new();
+            while let Some(entry) = entries.next_entry().await? {
+                names.push(entry.file_name().to_string_lossy().into_owned());
+            }
+            assert_eq!(names, vec!["Readonly.Thumb.2026.mkv".to_owned()]);
+            Ok(())
+        }
+        .await;
+
+        let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::set_permissions(&movie_dir, std::fs::Permissions::from_mode(0o755));
+        result
     }
 }
 

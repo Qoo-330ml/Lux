@@ -193,12 +193,18 @@ export type NewUserPermissions = {
   allowVideoTranscode: boolean;
 };
 
+export type MetadataWriteTarget =
+  | "MEDIA_DIR"
+  | "MEDIA_DIR_AND_METADATA"
+  | "METADATA_ONLY";
+
 export type MediaStrategySettings = {
   metadataLanguage: string;
   imageLanguage: string;
   region: string;
   scraperId?: string | null;
   metadataRefreshMode?: MetadataRefreshMode;
+  metadataWriteTarget?: MetadataWriteTarget;
   showMetadataPending?: boolean;
   applyScope: "NEW_CONTENT" | "SELECTED_CONTENT" | "ALL_CONTENT" | string;
   images: MediaImageStrategySettings;

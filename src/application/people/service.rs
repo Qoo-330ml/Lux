@@ -30,9 +30,10 @@ use uuid::Uuid;
 
 use crate::application::images::{ImageDownloadConfig, ImageHttpClient};
 use crate::application::metadata_paths::{
-    MetadataPathError, canonical_person_directory, library_item_directory, lux_person_directory,
-    metadata_root, people_directory, people_index_directory, people_index_path,
-    people_index_path_for_provider, readable_component,
+    MetadataPathError, canonical_person_directory_at_root, library_item_directory_at_root,
+    lux_person_directory_at_root, metadata_root, people_directory_at_root,
+    people_index_directory_at_root, people_index_path_at_root,
+    people_index_path_for_provider_at_root, readable_component,
 };
 use crate::application::remote_body::{LimitedBodyError, read_response_body_limited};
 use crate::storage::{
@@ -375,6 +376,7 @@ type KeyedAsyncLocks = crate::application::keyed_lock::KeyedAsyncLocks<String>;
 #[derive(Clone)]
 pub struct PeopleService {
     config_dir: PathBuf,
+    metadata_dir: PathBuf,
     /// The checked image download client for actor profile images. It shares the image writer's
     /// proxy and timeout policy, and every request is pinned to the addresses checked for it.
     image_http: Option<ImageHttpClient>,
@@ -448,6 +450,11 @@ impl PeopleService {
 
     pub fn with_database(mut self, database: Database) -> Self {
         self.database = Some(database);
+        self
+    }
+
+    pub fn with_metadata_dir(mut self, metadata_dir: PathBuf) -> Self {
+        self.metadata_dir = metadata_dir;
         self
     }
 
@@ -649,8 +656,10 @@ impl PeopleService {
             )
         })
         .ok();
+        let metadata_dir = metadata_root(&config_dir);
         Self {
             config_dir,
+            metadata_dir,
             image_http,
             allow_loopback_http: download_config.allow_loopback_http,
             database: None,
@@ -680,7 +689,7 @@ impl PeopleService {
         &self,
         item_id: &str,
     ) -> Result<ItemActorRelationState, PeopleError> {
-        let new_path = library_item_directory(&self.config_dir, item_id)
+        let new_path = library_item_directory_at_root(&self.metadata_dir, item_id)
             .map_err(PeopleError::from)?
             .join("people.json");
         if let Some(relation) = read_people_relation_blocking(new_path).await? {
@@ -712,7 +721,7 @@ impl PeopleService {
         item_id: &str,
         cache: &LocalActorRelationPageCache,
     ) -> Result<(ItemActorRelationState, bool), PeopleError> {
-        let new_path = library_item_directory(&self.config_dir, item_id)
+        let new_path = library_item_directory_at_root(&self.metadata_dir, item_id)
             .map_err(PeopleError::from)?
             .join("people.json");
         if let Some(relation) = read_people_relation_blocking(new_path).await? {
@@ -796,7 +805,7 @@ impl PeopleService {
         item_id: &str,
         source_fingerprint: &[u8],
     ) -> Result<bool, PeopleError> {
-        let path = library_item_directory(&self.config_dir, item_id)
+        let path = library_item_directory_at_root(&self.metadata_dir, item_id)
             .map_err(PeopleError::from)?
             .join("people.json");
         let Some((relation, relation_checksum)) = read_people_relation_with_checksum(path).await?
@@ -921,7 +930,7 @@ impl PeopleService {
         item_id: &str,
         preloaded_state: Option<Option<&(Option<String>, i64, Option<String>)>>,
     ) -> Result<bool, PeopleError> {
-        let path = library_item_directory(&self.config_dir, item_id)
+        let path = library_item_directory_at_root(&self.metadata_dir, item_id)
             .map_err(PeopleError::from)?
             .join("people.json");
         let Some((relation, relation_checksum)) = read_people_relation_with_checksum(path).await?
@@ -970,7 +979,7 @@ impl PeopleService {
     }
 
     pub async fn list_item_actors(&self, item_id: &str) -> Result<Vec<ActorView>, PeopleError> {
-        let new_path = library_item_directory(&self.config_dir, item_id)
+        let new_path = library_item_directory_at_root(&self.metadata_dir, item_id)
             .map_err(PeopleError::from)?
             .join("people.json");
         let legacy_path = self
@@ -1036,7 +1045,7 @@ impl PeopleService {
             if !seen.insert(item_id.as_str()) {
                 continue;
             }
-            let new_path = library_item_directory(&self.config_dir, item_id)
+            let new_path = library_item_directory_at_root(&self.metadata_dir, item_id)
                 .map_err(PeopleError::from)?
                 .join("people.json");
             let legacy_path = legacy_dir.join(format!("{item_id}.json"));
@@ -1045,7 +1054,7 @@ impl PeopleService {
         let error_path = unique_items
             .first()
             .map(|(_, path, _)| path.clone())
-            .unwrap_or_else(|| self.config_dir.clone());
+            .unwrap_or_else(|| self.metadata_dir.clone());
         let loaded_relations = tokio::task::spawn_blocking(move || {
             let mut results = Vec::with_capacity(unique_items.len());
             for (item_id, new_path, legacy_path) in unique_items {
@@ -1366,7 +1375,10 @@ mod tests;
 #[cfg(test)]
 mod relation_snapshot_tests {
     use super::*;
-    use crate::config::Config;
+    use crate::{
+        application::metadata_paths::{library_item_directory, people_directory},
+        config::Config,
+    };
 
     #[tokio::test]
     async fn nfo_relation_snapshot_is_current_offloads_read_and_matches_preloaded_states()

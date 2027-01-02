@@ -294,6 +294,7 @@ struct MovieNfoWritebackRow {
     season_number: Option<i64>,
     sort_title: Option<String>,
     added_at: Option<i64>,
+    library_media_strategy_json: Option<String>,
     #[sqlx(flatten)]
     source: WritebackSourceRow,
 }
@@ -481,6 +482,7 @@ impl MovieNfoWritebackRow {
         Option<String>,
         Option<i64>,
         Option<StoredMediaSourcePath>,
+        Option<String>,
     ) {
         (
             self.item_type,
@@ -488,6 +490,7 @@ impl MovieNfoWritebackRow {
             self.sort_title,
             self.added_at,
             self.source.into_stored(),
+            self.library_media_strategy_json,
         )
     }
 }

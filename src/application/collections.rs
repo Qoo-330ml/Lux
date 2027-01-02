@@ -55,6 +55,11 @@ impl CollectionService {
         self
     }
 
+    pub fn with_metadata_dir(mut self, metadata_dir: std::path::PathBuf) -> Self {
+        self.metadata_objects = Some(MetadataObjectStore::new_with_metadata_dir(metadata_dir));
+        self
+    }
+
     pub async fn refresh_for_item(
         &self,
         item_id: &str,

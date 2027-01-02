@@ -11,6 +11,9 @@ use crate::{
     application::{
         admin_dashboard::DEFAULT_SERVER_NAME,
         home::HomeService,
+        metadata_writeback::{
+            METADATA_WRITE_TARGET_KEYS, MetadataWriteTarget, resolve_metadata_write_target,
+        },
         network_diagnostics::{NetworkDiagnostics, test_network},
         plugins::{PluginService, PluginServiceError},
     },
@@ -101,9 +104,26 @@ pub(crate) struct MediaStrategySettings {
     pub(crate) metadata_refresh_mode: String,
     #[serde(default = "default_show_metadata_pending")]
     pub(crate) show_metadata_pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) metadata_write_target: Option<String>,
     pub(crate) apply_scope: String,
     pub(crate) images: MediaImageStrategySettings,
     pub(crate) subtitles: MediaSubtitleStrategySettings,
+}
+
+impl MediaStrategySettings {
+    pub(crate) fn effective_metadata_write_target(&self) -> MetadataWriteTarget {
+        resolve_metadata_write_target(
+            self.metadata_write_target.as_deref(),
+            self.images.write_to_metadata,
+        )
+    }
+
+    pub(crate) fn normalize_metadata_write_target(&mut self) {
+        let target = self.effective_metadata_write_target();
+        self.metadata_write_target = Some(target.as_str().to_owned());
+        self.images.write_to_metadata = target.mirrors_to_metadata_dir();
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -248,6 +268,7 @@ impl Default for MediaStrategySettings {
             scraper_id: None,
             metadata_refresh_mode: default_metadata_refresh_mode(),
             show_metadata_pending: true,
+            metadata_write_target: Some(MetadataWriteTarget::MediaDir.as_str().to_owned()),
             apply_scope: "NEW_CONTENT".to_owned(),
             images: MediaImageStrategySettings {
                 poster: true,
@@ -574,6 +595,8 @@ pub(crate) async fn update_admin_settings(
     {
         return Err(AdminSettingsError::InvalidGlobalSettings);
     }
+    let mut media_strategy = media_strategy;
+    media_strategy.normalize_metadata_write_target();
     if let Some(scraper_id) = media_strategy.scraper_id.as_deref() {
         let Some(plugins) = plugins else {
             return Err(AdminSettingsError::PluginServiceUnavailable);
@@ -686,10 +709,11 @@ fn parse_stored_admin_settings(
         .and_then(|value| value.parse::<i64>().ok())
         .unwrap_or(1_200_000_000)
         .max(0);
-    let media_strategy = match values.get("media_strategy") {
+    let mut media_strategy: MediaStrategySettings = match values.get("media_strategy") {
         Some(value) => serde_json::from_str(value).map_err(|_| ())?,
         None => MediaStrategySettings::default(),
     };
+    media_strategy.normalize_metadata_write_target();
     let force_admin_library_order =
         values.get("force_admin_library_order").map(String::as_str) == Some("1");
     let user_deletion_grace_days = values
@@ -997,10 +1021,12 @@ pub(crate) async fn read_media_strategy_settings(
     database: &Database,
 ) -> Result<MediaStrategySettings, ()> {
     let stored = database.media_strategy_settings().await.map_err(|_| ())?;
-    match stored {
-        Some(value) => serde_json::from_str(&value).map_err(|_| ()),
-        None => Ok(MediaStrategySettings::default()),
-    }
+    let mut settings: MediaStrategySettings = match stored {
+        Some(value) => serde_json::from_str(&value).map_err(|_| ())?,
+        None => MediaStrategySettings::default(),
+    };
+    settings.normalize_metadata_write_target();
+    Ok(settings)
 }
 
 pub(crate) fn valid_strategy_code(value: &str, max_length: usize) -> bool {
@@ -1111,6 +1137,10 @@ pub(crate) fn validate_media_strategy(settings: &MediaStrategySettings) -> bool 
             settings.metadata_refresh_mode.as_str(),
             "FILL_MISSING" | "FULL_REFRESH"
         )
+        && settings
+            .metadata_write_target
+            .as_deref()
+            .is_none_or(|target| METADATA_WRITE_TARGET_KEYS.contains(&target))
         && settings
             .scraper_id
             .as_deref()
@@ -1672,6 +1702,72 @@ mod image_level_tests {
             "artworks": { "poster": { "enable": true } }
         });
         assert!(serde_json::from_value::<MediaImageLevelSettings>(raw).is_err());
+    }
+
+    #[test]
+    fn media_strategy_metadata_write_target_defaults_normalizes_and_validates() {
+        let default = MediaStrategySettings::default();
+        assert_eq!(default.metadata_write_target.as_deref(), Some("MEDIA_DIR"));
+        assert!(!default.images.write_to_metadata);
+        assert!(validate_media_strategy(&default));
+
+        let make_legacy = |write_to_metadata: bool, explicit: Option<&str>| {
+            let mut value =
+                serde_json::to_value(MediaStrategySettings::default()).expect("default json");
+            let obj = value.as_object_mut().expect("object");
+            match explicit {
+                Some(target) => {
+                    obj.insert(
+                        "metadataWriteTarget".to_owned(),
+                        serde_json::Value::String(target.to_owned()),
+                    );
+                }
+                None => {
+                    obj.remove("metadataWriteTarget");
+                }
+            }
+            obj.get_mut("images")
+                .and_then(serde_json::Value::as_object_mut)
+                .expect("images")
+                .insert(
+                    "writeToMetadata".to_owned(),
+                    serde_json::Value::Bool(write_to_metadata),
+                );
+            serde_json::from_value::<MediaStrategySettings>(value).expect("parse strategy")
+        };
+
+        let mut legacy_true = make_legacy(true, None);
+        assert!(validate_media_strategy(&legacy_true));
+        legacy_true.normalize_metadata_write_target();
+        assert_eq!(
+            legacy_true.metadata_write_target.as_deref(),
+            Some("MEDIA_DIR_AND_METADATA")
+        );
+        assert!(legacy_true.images.write_to_metadata);
+
+        let mut legacy_false = make_legacy(false, None);
+        assert!(validate_media_strategy(&legacy_false));
+        legacy_false.normalize_metadata_write_target();
+        assert_eq!(
+            legacy_false.metadata_write_target.as_deref(),
+            Some("MEDIA_DIR")
+        );
+        assert!(!legacy_false.images.write_to_metadata);
+
+        let mut metadata_only = make_legacy(true, Some("METADATA_ONLY"));
+        assert!(validate_media_strategy(&metadata_only));
+        metadata_only.normalize_metadata_write_target();
+        assert_eq!(
+            metadata_only.metadata_write_target.as_deref(),
+            Some("METADATA_ONLY")
+        );
+        assert!(!metadata_only.images.write_to_metadata);
+
+        let invalid = MediaStrategySettings {
+            metadata_write_target: Some("INVALID_TARGET".to_owned()),
+            ..MediaStrategySettings::default()
+        };
+        assert!(!validate_media_strategy(&invalid));
     }
 }
 

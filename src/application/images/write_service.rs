@@ -6,7 +6,7 @@ pub struct ImageWriteService {
     http: ImageHttpClient,
     max_bytes: u64,
     allow_loopback_http: bool,
-    config_dir: Option<PathBuf>,
+    metadata_dir: Option<PathBuf>,
     download_permits: Arc<ImagePermitPool>,
     write_permits: Arc<ImagePermitPool>,
     download_singleflight: Arc<RemoteImageDownloadSingleflight>,
@@ -163,13 +163,18 @@ impl ImageWriteService {
             http,
             max_bytes: config.max_bytes,
             allow_loopback_http: config.allow_loopback_http,
-            config_dir,
+            metadata_dir: config_dir.map(|dir| metadata_root(&dir)),
             download_permits,
             write_permits,
             download_singleflight: Arc::new(RemoteImageDownloadSingleflight::default()),
             resources: None,
             host_lookup: Arc::new(SystemHostResolver),
         })
+    }
+
+    pub fn with_metadata_dir(mut self, metadata_dir: PathBuf) -> Self {
+        self.metadata_dir = Some(metadata_dir);
+        self
     }
 
     pub(crate) fn with_resource_metrics(mut self, resources: ResourceMetrics) -> Self {
@@ -419,8 +424,8 @@ impl ImageWriteService {
                         path: path.clone(),
                         source,
                     })?;
-            let in_metadata = if let Some(config_dir) = self.config_dir.as_ref() {
-                fs::canonicalize(metadata_root(config_dir))
+            let in_metadata = if let Some(metadata_dir) = self.metadata_dir.as_ref() {
+                fs::canonicalize(metadata_dir)
                     .await
                     .map(|root| canonical_path.starts_with(&root) && canonical_path != root)
                     .unwrap_or(false)
@@ -462,13 +467,12 @@ impl ImageWriteService {
         &self,
         image: &StoredItemImage,
     ) -> Result<(), ImageWriteError> {
-        let Some(config_dir) = self.config_dir.as_deref() else {
+        let Some(metadata_root_path) = self.metadata_dir.as_deref() else {
             return Ok(());
         };
-        let metadata_root_path = metadata_root(config_dir);
-        let metadata_directory = library_item_directory(config_dir, &image.item_id)
+        let metadata_directory = library_item_directory_at_root(metadata_root_path, &image.item_id)
             .map_err(|error| ImageWriteError::InvalidConfiguration(error.to_string()))?;
-        reject_metadata_symlinks(&metadata_root_path).await?;
+        reject_metadata_symlinks(metadata_root_path).await?;
         let directory_metadata = match fs::symlink_metadata(&metadata_directory).await {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -484,9 +488,9 @@ impl ImageWriteService {
             });
         }
         reject_metadata_symlinks(&metadata_directory).await?;
-        let canonical_root = fs::canonicalize(&metadata_root_path)
+        let canonical_root = fs::canonicalize(metadata_root_path)
             .await
-            .map_err(|source| image_io_error(&metadata_root_path, source))?;
+            .map_err(|source| image_io_error(metadata_root_path, source))?;
         let canonical_directory = fs::canonicalize(&metadata_directory)
             .await
             .map_err(|source| image_io_error(&metadata_directory, source))?;
@@ -545,9 +549,15 @@ impl ImageWriteService {
                 return Ok(true);
             }
         }
-        if let Some(config_dir) = self.config_dir.as_ref()
+        if let Some(metadata_dir) = self.metadata_dir.as_ref()
             && self
-                .metadata_image_exists_at_index(config_dir, item_id, image_type, image_index)
+                .metadata_image_exists_at_index(
+                    metadata_dir,
+                    item_id,
+                    image_type,
+                    image_index,
+                    &indexed_images,
+                )
                 .await?
         {
             return Ok(true);
@@ -588,12 +598,13 @@ impl ImageWriteService {
 
     async fn metadata_image_exists_at_index(
         &self,
-        config_dir: &Path,
+        metadata_dir: &Path,
         item_id: &str,
         image_type: &str,
         image_index: i64,
+        indexed_images: &[StoredItemImage],
     ) -> Result<bool, ImageWriteError> {
-        let directory = library_item_directory(config_dir, item_id)
+        let directory = library_item_directory_at_root(metadata_dir, item_id)
             .map_err(|error| ImageWriteError::InvalidConfiguration(error.to_string()))?;
         reject_metadata_symlinks(&directory).await?;
         let metadata = match fs::symlink_metadata(&directory).await {
@@ -615,6 +626,12 @@ impl ImageWriteService {
         else {
             return Ok(false);
         };
+        if image_path_is_owned_by_other_row(indexed_images, image_type, image_index, &path).await? {
+            return Ok(false);
+        }
+        if indexed_image_path_is_fallback(indexed_images, image_type, image_index, &path).await? {
+            return Ok(false);
+        }
         image_file_stamp(&path).await.map(|stamp| stamp.is_some())
     }
 
@@ -630,6 +647,13 @@ impl ImageWriteService {
         &self,
         item_id: &str,
     ) -> Result<bool, ImageWriteError> {
+        if self.metadata_dir.is_some()
+            && item_metadata_write_target(&self.database, item_id)
+                .await?
+                .is_metadata_only()
+        {
+            return Ok(self.database.find_media_item_kind(item_id).await?.is_some());
+        }
         match self.writeback_paths(item_id).await {
             Ok(_) => Ok(true),
             Err(ImageWriteError::ItemNotFound) => Ok(false),
@@ -771,11 +795,10 @@ impl ImageWriteService {
             }
         }
 
-        if let Some(config_dir) = self.config_dir.as_ref() {
-            let root = metadata_root(config_dir);
-            let directory = library_item_directory(config_dir, item_id)
+        if let Some(metadata_dir) = self.metadata_dir.as_ref() {
+            let directory = library_item_directory_at_root(metadata_dir, item_id)
                 .map_err(|error| ImageWriteError::InvalidConfiguration(error.to_string()))?;
-            reject_metadata_symlinks(&root).await?;
+            reject_metadata_symlinks(metadata_dir).await?;
             reject_metadata_symlinks(&directory).await?;
             let paths = read_image_directory_entries(&directory).await?;
             for &image_type in image_types {
@@ -1147,7 +1170,7 @@ impl ImageWriteService {
         } = write;
         let size = u64::try_from(body.len()).unwrap_or(u64::MAX);
         let _image_write_lock = acquire_image_write_lock(item_id).await;
-        let (root, directory, movie_stem, episode_stem) = self.writeback_paths(item_id).await?;
+        let write_target = item_metadata_write_target(&self.database, item_id).await?;
         let indexed_images = self.database.list_item_images(item_id).await?;
         let image_index = requested_index.unwrap_or_else(|| {
             if image_type == "FANART" {
@@ -1163,48 +1186,82 @@ impl ImageWriteService {
             }
         });
         let blocked_paths = blocked_image_paths(&indexed_images, image_type, image_index);
-        let target = image_target(ImageTargetRequest {
-            directory: &directory,
-            image_type,
-            format,
-            movie_stem: movie_stem.as_deref(),
-            episode_stem: episode_stem.as_deref(),
-            image_index,
-            reuse_existing_path,
-            blocked_paths: &blocked_paths,
-        })
-        .await?;
-        if !target.starts_with(&root) {
-            return Err(ImageWriteError::PathOutsideRoot(target));
-        }
-        let metadata_target = if self.config_dir.is_some()
-            && item_metadata_writeback_enabled(&self.database, item_id).await?
-        {
-            let config_dir = self.config_dir.as_ref().ok_or_else(|| {
-                ImageWriteError::InvalidConfiguration("missing config directory".to_owned())
+        let (target, metadata_target) = if write_target.is_metadata_only() {
+            self.database
+                .find_media_item_kind(item_id)
+                .await?
+                .ok_or(ImageWriteError::ItemNotFound)?;
+            let metadata_root_path = self.metadata_dir.as_ref().ok_or_else(|| {
+                ImageWriteError::InvalidConfiguration("missing metadata directory".to_owned())
             })?;
-            let metadata_root_path = metadata_root(config_dir);
-            let metadata_directory = self.metadata_image_directory(config_dir, item_id).await?;
-            let canonical_metadata_root = fs::canonicalize(&metadata_root_path)
+            let metadata_directory = self
+                .metadata_image_directory(metadata_root_path, item_id)
+                .await?;
+            let canonical_metadata_root = fs::canonicalize(metadata_root_path)
                 .await
-                .map_err(|source| image_io_error(&metadata_root_path, source))?;
-            let metadata_target = image_target(ImageTargetRequest {
+                .map_err(|source| image_io_error(metadata_root_path, source))?;
+            let target = image_target(ImageTargetRequest {
                 directory: &metadata_directory,
                 image_type,
                 format,
                 movie_stem: None,
                 episode_stem: None,
                 image_index,
-                reuse_existing_path: true,
+                reuse_existing_path,
                 blocked_paths: &blocked_paths,
             })
             .await?;
-            if !metadata_target.starts_with(&canonical_metadata_root) {
-                return Err(ImageWriteError::PathOutsideRoot(metadata_target));
+            if !target.starts_with(&canonical_metadata_root) {
+                return Err(ImageWriteError::PathOutsideRoot(target));
             }
-            Some(metadata_target)
+            (target, None)
         } else {
-            None
+            let (root, directory, movie_stem, episode_stem) = self.writeback_paths(item_id).await?;
+            let target = image_target(ImageTargetRequest {
+                directory: &directory,
+                image_type,
+                format,
+                movie_stem: movie_stem.as_deref(),
+                episode_stem: episode_stem.as_deref(),
+                image_index,
+                reuse_existing_path,
+                blocked_paths: &blocked_paths,
+            })
+            .await?;
+            if !target.starts_with(&root) {
+                return Err(ImageWriteError::PathOutsideRoot(target));
+            }
+            let metadata_target = if self.metadata_dir.is_some()
+                && write_target.mirrors_to_metadata_dir()
+            {
+                let metadata_root_path = self.metadata_dir.as_ref().ok_or_else(|| {
+                    ImageWriteError::InvalidConfiguration("missing metadata directory".to_owned())
+                })?;
+                let metadata_directory = self
+                    .metadata_image_directory(metadata_root_path, item_id)
+                    .await?;
+                let canonical_metadata_root = fs::canonicalize(metadata_root_path)
+                    .await
+                    .map_err(|source| image_io_error(metadata_root_path, source))?;
+                let metadata_target = image_target(ImageTargetRequest {
+                    directory: &metadata_directory,
+                    image_type,
+                    format,
+                    movie_stem: None,
+                    episode_stem: None,
+                    image_index,
+                    reuse_existing_path: true,
+                    blocked_paths: &blocked_paths,
+                })
+                .await?;
+                if !metadata_target.starts_with(&canonical_metadata_root) {
+                    return Err(ImageWriteError::PathOutsideRoot(metadata_target));
+                }
+                Some(metadata_target)
+            } else {
+                None
+            };
+            (target, metadata_target)
         };
         let _write_permit = self
             .write_permits
@@ -1330,20 +1387,19 @@ impl ImageWriteService {
 
     async fn metadata_image_directory(
         &self,
-        config_dir: &Path,
+        metadata_dir: &Path,
         item_id: &str,
     ) -> Result<PathBuf, ImageWriteError> {
-        let root = metadata_root(config_dir);
-        let directory = library_item_directory(config_dir, item_id)
+        let directory = library_item_directory_at_root(metadata_dir, item_id)
             .map_err(|error| ImageWriteError::InvalidConfiguration(error.to_string()))?;
-        reject_metadata_symlinks(&root).await?;
+        reject_metadata_symlinks(metadata_dir).await?;
         fs::create_dir_all(&directory)
             .await
             .map_err(|source| image_io_error(&directory, source))?;
         reject_metadata_symlinks(&directory).await?;
-        let canonical_root = fs::canonicalize(&root)
+        let canonical_root = fs::canonicalize(metadata_dir)
             .await
-            .map_err(|source| image_io_error(&root, source))?;
+            .map_err(|source| image_io_error(metadata_dir, source))?;
         let canonical_directory = fs::canonicalize(&directory)
             .await
             .map_err(|source| image_io_error(&directory, source))?;
@@ -1805,5 +1861,111 @@ mod write_pipeline_tests {
         assert_eq!(portrait_format, ImageFormat::Png);
         assert_eq!(unchanged, expected_portrait);
         Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn metadata_only_writes_serves_and_deletes_images_in_custom_metadata_dir_on_readonly_media()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir()?;
+        let config = crate::config::Config {
+            http_addr: "127.0.0.1:0".parse()?,
+            config_dir: temp.path().join("config"),
+        };
+        let custom_metadata_dir = temp.path().join("external-metadata");
+        tokio::fs::create_dir_all(&custom_metadata_dir).await?;
+        let database = Database::connect(&config).await?;
+        let libraries = crate::application::libraries::LibraryService::new(database.clone());
+        let library = libraries
+            .create_library("ReadonlyMovies", crate::library::LibraryKind::Movie, false)
+            .await?;
+        let media_root = temp.path().join("ReadonlyMount");
+        let movie_dir = media_root.join("Cloud Movie (2026)");
+        tokio::fs::create_dir_all(&movie_dir).await?;
+        tokio::fs::write(movie_dir.join("Cloud.Movie.2026.mkv"), b"video").await?;
+        libraries
+            .add_root(library.id, media_root.to_str().ok_or("utf8 root")?)
+            .await?;
+        crate::application::scanner::LibraryScanner::new(database.clone())
+            .scan_movie_library(library.id)
+            .await?;
+        sqlx::query("UPDATE libraries SET media_strategy_json = ? WHERE id = ?")
+            .bind(r#"{"metadataWriteTarget":"METADATA_ONLY"}"#)
+            .bind(library.id.to_string())
+            .execute(database.pool())
+            .await?;
+
+        let item_id: String =
+            sqlx::query_scalar("SELECT id FROM media_items WHERE item_type = 'MOVIE' LIMIT 1")
+                .fetch_one(database.pool())
+                .await?;
+
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::new_rgb8(20, 30)
+            .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)?;
+
+        // Lock down the media directory and root to read-only before uploading images.
+        std::fs::set_permissions(&movie_dir, std::fs::Permissions::from_mode(0o555))?;
+        std::fs::set_permissions(&media_root, std::fs::Permissions::from_mode(0o555))?;
+
+        let writer = ImageWriteService::with_config(
+            database.clone(),
+            ImageDownloadConfig {
+                timeout: Duration::from_secs(5),
+                max_bytes: 1024 * 1024,
+                allow_loopback_http: true,
+                direct_connection_only: true,
+            },
+        )?
+        .with_metadata_dir(custom_metadata_dir.clone());
+
+        let result: Result<(), Box<dyn std::error::Error>> = async {
+            assert!(writer.has_local_writeback_directory(&item_id).await?);
+
+            let report = writer
+                .upload_item_image_with_index(&item_id, "POSTER", Some(0), "image/png", &png_bytes)
+                .await?;
+            let canonical_metadata = tokio::fs::canonicalize(&custom_metadata_dir).await?;
+            assert!(
+                report.path.starts_with(&canonical_metadata),
+                "expected poster inside custom metadata dir, got {}",
+                report.path.display()
+            );
+            assert!(tokio::fs::try_exists(&report.path).await?);
+            assert!(writer.has_local_image(&item_id, "POSTER").await?);
+
+            // Verify media directory stayed untouched (only the original video file exists).
+            let mut entries = tokio::fs::read_dir(&movie_dir).await?;
+            let mut names = Vec::new();
+            while let Some(entry) = entries.next_entry().await? {
+                names.push(entry.file_name().to_string_lossy().into_owned());
+            }
+            assert_eq!(names, vec!["Cloud.Movie.2026.mkv".to_owned()]);
+
+            // ImageService serves the image from the custom metadata dir.
+            let image_service = ImageService::new_with_metadata_dir(
+                database.clone(),
+                MediaAccessService::new(database.clone()),
+                custom_metadata_dir.clone(),
+            );
+            let resolved = image_service
+                .resolve_tagged(&item_id, "POSTER", 0, &report.id)
+                .await?
+                .ok_or("expected resolved poster from custom metadata dir")?;
+            assert_eq!(resolved.path, report.path);
+
+            // Deleting the image removes the file from custom metadata dir cleanly.
+            writer.delete_item_image(&item_id, &report.id).await?;
+            assert!(!tokio::fs::try_exists(&report.path).await?);
+            assert!(!writer.has_local_image(&item_id, "POSTER").await?);
+            Ok(())
+        }
+        .await;
+
+        let _ = std::fs::set_permissions(&media_root, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::set_permissions(&movie_dir, std::fs::Permissions::from_mode(0o755));
+        result
     }
 }

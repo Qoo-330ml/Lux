@@ -341,9 +341,12 @@ impl Database {
              WHERE ms.source_kind = 'STRM_URL'
                AND fe.is_missing = 0
                AND mi.removed_at IS NULL
-               AND ? LIKE '%/' || fe.relative_path
+               AND length(?) > length(fe.relative_path)
+               AND substr(?, length(?) - length(fe.relative_path)) = '/' || fe.relative_path
              LIMIT 2",
         )
+        .bind(external_path)
+        .bind(external_path)
         .bind(external_path)
         .fetch_all(&self.pool)
         .await
@@ -996,6 +999,7 @@ impl Database {
             Option<String>,
             Option<i64>,
             Option<StoredMediaSourcePath>,
+            Option<String>,
         )>,
         StorageError,
     > {
@@ -1006,10 +1010,12 @@ impl Database {
                              THEN mi.sort_title END AS sort_title,
                         CASE WHEN mi.item_type = 'MOVIE' AND mi.removed_at IS NULL
                              THEN mi.added_at END AS added_at,
+                        l.media_strategy_json AS library_media_strategy_json,
                         ms.id AS source_id, ms.item_id AS source_item_id,
                         ms.probe_status, lr.canonical_path AS root_path,
                         fe.relative_path
                  FROM media_items mi
+                 LEFT JOIN libraries l ON l.id = mi.library_id
                  LEFT JOIN media_sources ms ON ms.id = CASE
                      WHEN mi.item_type IN ('SERIES', 'SEASON') THEN (
                          SELECT episode_source.id

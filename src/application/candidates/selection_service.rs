@@ -7,8 +7,8 @@ use super::*;
 use crate::{
     application::{
         metadata_paths::{
-            canonical_person_directory, lux_person_directory, people_directory,
-            people_index_path_for_provider,
+            canonical_person_directory_at_root, lux_person_directory_at_root, metadata_root,
+            people_directory_at_root, people_index_path_for_provider_at_root,
         },
         nfo::LocalNfoProjection,
         people::{ActorView, PersonMetadata},
@@ -111,7 +111,7 @@ pub(super) struct MetadataSelectionOptions<'a> {
 #[derive(Clone)]
 pub struct MetadataSelectionService {
     pub(super) database: Database,
-    pub(super) config_dir: PathBuf,
+    pub(super) metadata_dir: PathBuf,
     pub(super) nfo: NfoWriteService,
     pub(super) images: ImageWriteService,
     pub(super) people: crate::application::people::PeopleService,
@@ -130,17 +130,26 @@ impl MetadataSelectionService {
         images: ImageWriteService,
         config_dir: std::path::PathBuf,
     ) -> Self {
+        let metadata_dir = metadata_root(&config_dir);
         Self {
-            nfo: NfoWriteService::new_with_config_dir(database.clone(), config_dir.clone()),
+            nfo: NfoWriteService::new_with_metadata_dir(database.clone(), metadata_dir.clone()),
             database: database.clone(),
-            config_dir: config_dir.clone(),
+            metadata_dir: metadata_dir.clone(),
             images,
             people: crate::application::people::PeopleService::new(config_dir)
+                .with_metadata_dir(metadata_dir)
                 .with_database(database.clone()),
             resources: ResourceMetrics::new(),
             home: None,
             lazy_hydration: Arc::new(RwLock::new(None)),
         }
+    }
+
+    pub fn with_metadata_dir(mut self, metadata_dir: PathBuf) -> Self {
+        self.nfo = self.nfo.with_metadata_dir(metadata_dir.clone());
+        self.people = self.people.with_metadata_dir(metadata_dir.clone());
+        self.metadata_dir = metadata_dir;
+        self
     }
 
     pub(crate) fn attach_lazy_hydration(
@@ -491,7 +500,8 @@ impl MetadataSelectionService {
                 (page_caches.as_ref(), writeback_context)
             {
                 self.nfo
-                    .read_item_projection_with_writeback_context_cached(
+                    .read_item_projection_for_item_with_writeback_context_cached(
+                        item_id,
                         current.season_number,
                         context,
                         &page_caches.nfo_projection,
@@ -500,7 +510,11 @@ impl MetadataSelectionService {
                     .0
             } else if let Some(context) = writeback_context {
                 self.nfo
-                    .read_item_projection_with_writeback_context(current.season_number, context)
+                    .read_item_projection_for_item_with_writeback_context(
+                        item_id,
+                        current.season_number,
+                        context,
+                    )
                     .await?
             } else {
                 self.nfo.read_item_projection(item_id).await?
@@ -939,9 +953,9 @@ impl MetadataSelectionService {
 
         let mut populated_from_manifest = false;
         if !manifest_lookups.is_empty() {
-            let config_dir = self.config_dir.clone();
+            let metadata_dir = self.metadata_dir.clone();
             let loaded = tokio::task::spawn_blocking(move || {
-                load_complete_local_person_manifests_sync(&config_dir, &manifest_lookups)
+                load_complete_local_person_manifests_sync(&metadata_dir, &manifest_lookups)
             })
             .await
             .unwrap_or_default();
@@ -1128,7 +1142,8 @@ impl MetadataSelectionService {
                     loaded_projection = match options.prefetch.writeback_context {
                         Some(context) => {
                             self.nfo
-                                .read_item_projection_with_writeback_context(
+                                .read_item_projection_for_item_with_writeback_context(
+                                    item_id,
                                     current.season_number,
                                     context,
                                 )
@@ -2926,7 +2941,7 @@ struct LocalPersonManifestLookup {
 }
 
 fn load_complete_local_person_manifests_sync(
-    config_dir: &Path,
+    metadata_dir: &Path,
     lookups: &[LocalPersonManifestLookup],
 ) -> Vec<(usize, PersonMetadata)> {
     let mut found = Vec::new();
@@ -2936,28 +2951,31 @@ fn load_complete_local_person_manifests_sync(
             .lookup_id
             .as_deref()
             .filter(|value| value.starts_with("lux-"))
-            && let Ok(dir) = lux_person_directory(config_dir, &lookup.name, lux_id)
+            && let Ok(dir) = lux_person_directory_at_root(metadata_dir, &lookup.name, lux_id)
         {
             candidate_paths.push(dir.join("person.json"));
         }
         if let Ok(index_path) =
-            people_index_path_for_provider(config_dir, &lookup.provider, &lookup.actor_id)
+            people_index_path_for_provider_at_root(metadata_dir, &lookup.provider, &lookup.actor_id)
             && let Some(bytes) = read_bounded_regular_file_sync(&index_path)
             && let Ok(entry) = serde_json::from_slice::<LocalPersonIndexEntry>(&bytes)
             && let Some(person_key) = entry.person_key.as_deref()
         {
             let dir = if person_key.starts_with("lux-") {
-                lux_person_directory(config_dir, &lookup.name, person_key).ok()
+                lux_person_directory_at_root(metadata_dir, &lookup.name, person_key).ok()
             } else {
-                canonical_person_directory(config_dir, person_key).ok()
+                canonical_person_directory_at_root(metadata_dir, person_key).ok()
             };
             if let Some(dir) = dir {
                 candidate_paths.push(dir.join("person.json"));
             }
         }
-        if let Ok(legacy_dir) =
-            people_directory(config_dir, &lookup.name, &lookup.provider, &lookup.actor_id)
-        {
+        if let Ok(legacy_dir) = people_directory_at_root(
+            metadata_dir,
+            &lookup.name,
+            &lookup.provider,
+            &lookup.actor_id,
+        ) {
             candidate_paths.push(legacy_dir.join("person.json"));
         }
         for manifest_path in candidate_paths {
@@ -2978,6 +2996,7 @@ mod lazy_and_prefetch_tests {
     use crate::{
         application::{
             libraries::LibraryService,
+            metadata_paths::people_directory,
             scanner::LibraryScanner,
             scraper::{
                 ScraperActorCredit, ScraperAdapter, ScraperCreditsResponse,

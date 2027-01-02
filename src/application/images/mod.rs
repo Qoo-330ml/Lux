@@ -5,7 +5,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard, OnceLock},
+    sync::{Arc, LazyLock, Mutex as StdMutex, MutexGuard as StdMutexGuard, OnceLock},
     time::{Duration, Instant, UNIX_EPOCH},
 };
 
@@ -26,8 +26,8 @@ use crate::{
     application::{
         background_work::{BackgroundWorkStage, run_process_background_blocking},
         metadata::series_directory,
-        metadata_paths::{library_item_directory, metadata_root},
-        metadata_writeback::item_metadata_writeback_enabled,
+        metadata_paths::{library_item_directory_at_root, metadata_root},
+        metadata_writeback::item_metadata_write_target,
         remote_body::{LimitedBodyError, read_response_body_limited},
         remote_url_policy::{
             AddressCheckError, HostResolutionError, HostResolver, LOCAL_HOST_SUFFIXES,
@@ -293,6 +293,35 @@ impl Default for ImageDownloadConfig {
 /// Bound for the pinned client cache. A scrape repeats a handful of image hosts, so their TLS
 /// sessions and pooled connections stay reusable without unbounded growth.
 const PINNED_CLIENT_CACHE_LIMIT: usize = 32;
+const DIRECT_IMAGE_CLIENT_CACHE_LIMIT: usize = 16;
+
+/// Shared direct (`.no_proxy()`) HTTP clients keyed by timeout so IP-literal requests that bypass
+/// configured or system proxies keep pooling connections without rebuilding a client per request.
+static DIRECT_IMAGE_CLIENTS: LazyLock<StdMutex<HashMap<Duration, Client>>> =
+    LazyLock::new(|| StdMutex::new(HashMap::new()));
+
+fn cached_direct_image_client(timeout: Duration) -> Result<Client, ImageWriteError> {
+    if let Ok(cache) = DIRECT_IMAGE_CLIENTS.lock()
+        && let Some(client) = cache.get(&timeout)
+    {
+        return Ok(client.clone());
+    }
+    let client = Client::builder()
+        .timeout(timeout)
+        // A redirect would bypass the URL checks done before the request.
+        .redirect(reqwest::redirect::Policy::none())
+        // Disables every explicit, environment and system proxy so direct routes stay direct.
+        .no_proxy()
+        .build()
+        .map_err(|error| ImageWriteError::ClientBuild(error.to_string()))?;
+    if let Ok(mut cache) = DIRECT_IMAGE_CLIENTS.lock() {
+        if !cache.contains_key(&timeout) && cache.len() >= DIRECT_IMAGE_CLIENT_CACHE_LIMIT {
+            cache.clear();
+        }
+        cache.insert(timeout, client.clone());
+    }
+    Ok(client)
+}
 
 /// The HTTP client shared by every image download plus the connection policy it was built with.
 ///
@@ -385,8 +414,10 @@ impl ImageHttpClient {
         bypass_proxy: bool,
     ) -> Result<Client, ImageWriteError> {
         let PinnedImageHost::Resolved { host, addresses } = pinned else {
-            // An approved literal cannot resolve anything, so the shared client already connects
-            // only to the checked address.
+            if bypass_proxy || self.direct_connection_only {
+                return cached_direct_image_client(self.timeout);
+            }
+            // A non-bypassed literal (e.g. local-DNS SOCKS proxy) keeps the shared client.
             return Ok(self.client.clone());
         };
         let mut key_addresses = addresses.clone();
@@ -837,3 +868,73 @@ pub use write_service::*;
 use write_service::*;
 #[cfg(test)]
 mod images_tests;
+
+#[cfg(test)]
+mod ip_literal_proxy_bypass_tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn ip_literal_route_bypasses_configured_proxy_when_excluded_by_no_proxy() {
+        // Bind a local stub HTTP server on loopback.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback image stub");
+        let addr = listener.local_addr().expect("stub addr");
+        let server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0_u8; 512];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await;
+            }
+        });
+
+        // Bind a dead port to act as an unreachable explicit proxy: if the request tries to go
+        // through the proxy instead of bypassing it, the HTTP GET will fail.
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind dead proxy port");
+        let dead_proxy_addr = dead_listener.local_addr().expect("dead proxy addr");
+        drop(dead_listener);
+
+        let proxy_url = format!("http://{dead_proxy_addr}");
+        let client = Client::builder()
+            .timeout(Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
+            .proxy(reqwest::Proxy::all(&proxy_url).expect("proxy"))
+            .build()
+            .expect("shared proxy client");
+        let http = ImageHttpClient {
+            client,
+            proxy_url: Some(proxy_url),
+            timeout: Duration::from_secs(5),
+            direct_connection_only: false,
+            routing: ImageProxyRouting {
+                explicit: ImageExplicitProxy::Proxy(ImageProxyDns::Remote),
+                environment: ImageEnvironmentProxy::default(),
+                exclusions: ImageProxyExclusions {
+                    raw: Some("127.0.0.1".to_owned()),
+                },
+            },
+            pinned_clients: Arc::new(StdMutex::new(PinnedClientCache::new(
+                PINNED_CLIENT_CACHE_LIMIT,
+            ))),
+        };
+
+        let url = Url::parse(&format!("http://{addr}/poster.jpg")).expect("loopback url");
+        assert_eq!(http.route(&url), ImageProxyRoute::DirectWithoutProxy);
+        let request_client = http
+            .checked_request_client(&url, true)
+            .await
+            .expect("checked direct client");
+        let response = request_client
+            .get(url)
+            .send()
+            .await
+            .expect("IP literal excluded by NO_PROXY must bypass explicit proxy");
+        assert_eq!(response.status().as_u16(), 200);
+        let _ = server.await;
+    }
+}

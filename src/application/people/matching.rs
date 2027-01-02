@@ -116,7 +116,8 @@ impl PeopleService {
         if !is_valid_person_id(&snapshot.id) {
             return Err(PeopleError::InvalidComponent(snapshot.id));
         }
-        let directory = metadata_root(&self.config_dir)
+        let directory = self
+            .metadata_dir
             .join(LEGACY_PEOPLE_DIR)
             .join(PERSON_MATCH_SNAPSHOT_DIR);
         create_private_dir(&directory).await?;
@@ -151,7 +152,8 @@ impl PeopleService {
                 operation.operation_id.clone(),
             ));
         }
-        let directory = metadata_root(&self.config_dir)
+        let directory = self
+            .metadata_dir
             .join(LEGACY_PEOPLE_DIR)
             .join(PERSON_DECISION_OPERATION_DIR);
         create_private_dir(&directory).await?;
@@ -176,7 +178,8 @@ impl PeopleService {
         &self,
         database: &Database,
     ) -> Result<usize, PeopleError> {
-        let directory = metadata_root(&self.config_dir)
+        let directory = self
+            .metadata_dir
             .join(LEGACY_PEOPLE_DIR)
             .join(PERSON_DECISION_OPERATION_DIR);
         let mut entries = match fs::read_dir(&directory).await {
@@ -351,7 +354,8 @@ impl PeopleService {
         &self,
         database: &Database,
     ) -> Result<usize, PeopleError> {
-        let directory = metadata_root(&self.config_dir)
+        let directory = self
+            .metadata_dir
             .join(LEGACY_PEOPLE_DIR)
             .join(PERSON_MATCH_SNAPSHOT_DIR);
         let mut entries = match fs::read_dir(&directory).await {
@@ -1045,8 +1049,7 @@ impl PeopleService {
             .await;
 
         if let Some(image_path) = target_image_path {
-            let metadata_dir = metadata_root(&self.config_dir);
-            let relative = metadata_relative_string(&metadata_dir, &image_path)?;
+            let relative = metadata_relative_string(&self.metadata_dir, &image_path)?;
             let index = StoredPersonIndex {
                 image_path: relative,
                 person_key: Some(merged.target_person_id.clone()),
@@ -1054,20 +1057,20 @@ impl PeopleService {
             let index_bytes = serde_json::to_vec(&index)
                 .map_err(|source| PeopleError::Serialization(source.to_string()))?;
             let mut index_paths = vec![
-                people_index_path(&self.config_dir, &merged.target_person_id)?,
-                people_index_path(&self.config_dir, &merged.source_person_id)?,
+                people_index_path_at_root(&self.metadata_dir, &merged.target_person_id)?,
+                people_index_path_at_root(&self.metadata_dir, &merged.source_person_id)?,
             ];
             for identity in &target_manifest.identities {
                 if !is_valid_person_id(&identity.provider) || !is_valid_person_id(&identity.id) {
                     continue;
                 }
-                index_paths.push(people_index_path_for_provider(
-                    &self.config_dir,
+                index_paths.push(people_index_path_for_provider_at_root(
+                    &self.metadata_dir,
                     &identity.provider,
                     &identity.id,
                 )?);
                 if identity.provider.eq_ignore_ascii_case("tmdb") {
-                    index_paths.push(people_index_path(&self.config_dir, &identity.id)?);
+                    index_paths.push(people_index_path_at_root(&self.metadata_dir, &identity.id)?);
                 }
             }
             for index_path in index_paths {

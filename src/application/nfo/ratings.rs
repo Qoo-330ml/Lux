@@ -27,7 +27,13 @@ use quick_xml::{
 
 use super::{
     ExistingNfoRewrite, ExistingNfoWrite, MAX_MOVIE_NFO_DETAILS_ID_BYTES, MAX_NFO_RATING_ENTRIES,
-    NfoWriteError, NfoWriteService, is_valid_xml_character, write_existing_nfo_atomically,
+    NfoWriteError, NfoWriteService, is_valid_xml_character, read_nfo_bounded,
+    write_existing_nfo_atomically, write_nfo_atomically_with_rewriter_and_seed,
+};
+#[cfg(test)]
+use crate::application::metadata_writeback::item_metadata_write_target;
+use crate::application::metadata_writeback::{
+    MetadataWriteTarget, resolve_metadata_write_target_with_library_json,
 };
 
 /// Highest score Lux stores; every rating is normalized to the 0-10 scale on read.
@@ -874,18 +880,52 @@ impl NfoWriteService {
         patch: &RatingsNfoPatch,
     ) -> Result<RatingsWriteOutcome, NfoWriteError> {
         validate_ratings_patch(patch)?;
-        let Some((item_type, season_number, _sort_title, _added_at, source)) = self
-            .database
-            .find_movie_nfo_writeback_context(item_id)
-            .await?
+        let Some((item_type, season_number, _sort_title, _added_at, source, library_strategy)) =
+            self.database
+                .find_movie_nfo_writeback_context(item_id)
+                .await?
         else {
             return Err(NfoWriteError::ItemNotFound);
         };
         if !matches!(item_type.as_str(), "MOVIE" | "SERIES" | "EPISODE") {
             return Ok(RatingsWriteOutcome::SkippedNoNfo);
         }
-        let Some(source) = source else {
-            return Ok(RatingsWriteOutcome::SkippedNoNfo);
+        let write_target = if self.metadata_dir.is_some() {
+            resolve_metadata_write_target_with_library_json(
+                &self.database,
+                library_strategy.as_deref(),
+            )
+            .await?
+        } else {
+            MetadataWriteTarget::MediaDir
+        };
+        let target = if write_target.is_metadata_only() {
+            if let Some(metadata_target) = self
+                .existing_metadata_nfo_target(item_id, &item_type)
+                .await?
+            {
+                metadata_target
+            } else {
+                let Some(source) = source else {
+                    return Ok(RatingsWriteOutcome::SkippedNoNfo);
+                };
+                match self
+                    .item_nfo_target_from_source(&item_type, season_number, &source)
+                    .await
+                {
+                    Ok(target) => target,
+                    Err(NfoWriteError::ItemNotFound) => {
+                        return Ok(RatingsWriteOutcome::SkippedNoNfo);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        } else {
+            let Some(source) = source else {
+                return Ok(RatingsWriteOutcome::SkippedNoNfo);
+            };
+            self.item_nfo_target_from_source(&item_type, season_number, &source)
+                .await?
         };
         let episode = if item_type == "EPISODE" {
             let (season_number, episode_number) = self
@@ -897,16 +937,21 @@ impl NfoWriteService {
         } else {
             None
         };
-        let target = self
-            .item_nfo_target_from_source(&item_type, season_number, &source)
-            .await?;
-        self.write_item_ratings_at_target(item_id, &item_type, target, episode, patch)
-            .await
+        self.write_item_ratings_at_target_with_policy(
+            item_id,
+            &item_type,
+            target,
+            episode,
+            patch,
+            write_target,
+        )
+        .await
     }
 
     /// Replaces rating fields at a pre-resolved sidecar NFO path in a single locked read-modify-write
     /// pass, avoiding redundant DB lookups and path canonicalizations when the caller already
     /// resolved the target.
+    #[cfg(test)]
     pub(crate) async fn write_item_ratings_at_target(
         &self,
         item_id: &str,
@@ -914,6 +959,31 @@ impl NfoWriteService {
         target: PathBuf,
         episode_numbers: Option<(Option<i64>, Option<i64>)>,
         patch: &RatingsNfoPatch,
+    ) -> Result<RatingsWriteOutcome, NfoWriteError> {
+        let write_target = if self.metadata_dir.is_some() {
+            item_metadata_write_target(&self.database, item_id).await?
+        } else {
+            MetadataWriteTarget::MediaDir
+        };
+        self.write_item_ratings_at_target_with_policy(
+            item_id,
+            item_type,
+            target,
+            episode_numbers,
+            patch,
+            write_target,
+        )
+        .await
+    }
+
+    pub(crate) async fn write_item_ratings_at_target_with_policy(
+        &self,
+        item_id: &str,
+        item_type: &str,
+        target: PathBuf,
+        episode_numbers: Option<(Option<i64>, Option<i64>)>,
+        patch: &RatingsNfoPatch,
+        write_target: MetadataWriteTarget,
     ) -> Result<RatingsWriteOutcome, NfoWriteError> {
         validate_ratings_patch(patch)?;
         let root_tag = match item_type {
@@ -926,6 +996,38 @@ impl NfoWriteService {
             season_number,
             episode_number,
         });
+        if write_target.is_metadata_only() && !self.is_path_inside_metadata_dir(&target).await {
+            let Some(original) = read_nfo_bounded(&target).await? else {
+                return Ok(RatingsWriteOutcome::SkippedNoNfo);
+            };
+            match rewrite_ratings_nfo(&original, patch, root_tag, episode)? {
+                RatingsRewrite::Rewritten(_) => {}
+                RatingsRewrite::Unchanged => return Ok(RatingsWriteOutcome::Unchanged),
+                RatingsRewrite::NoNfo => return Ok(RatingsWriteOutcome::SkippedNoNfo),
+                RatingsRewrite::Ambiguous => return Ok(RatingsWriteOutcome::SkippedAmbiguous),
+            }
+            let metadata_target = self.prepare_metadata_nfo_target(item_id, item_type).await?;
+            let write = write_nfo_atomically_with_rewriter_and_seed(
+                &metadata_target,
+                Some(&original),
+                |base| match rewrite_ratings_nfo(base, patch, root_tag, episode)? {
+                    RatingsRewrite::Rewritten(bytes) => Ok(bytes),
+                    RatingsRewrite::Unchanged
+                    | RatingsRewrite::NoNfo
+                    | RatingsRewrite::Ambiguous => Ok(base.to_owned()),
+                },
+                None,
+            )
+            .await?;
+            let report = self
+                .finish_item_write_with_target(item_id, metadata_target, write, write_target)
+                .await?;
+            return if report.changed {
+                Ok(RatingsWriteOutcome::Written { path: report.path })
+            } else {
+                Ok(RatingsWriteOutcome::Unchanged)
+            };
+        }
         let outcome = write_existing_nfo_atomically(
             &target,
             |current| match rewrite_ratings_nfo(current, patch, root_tag, episode)? {
@@ -941,7 +1043,9 @@ impl NfoWriteService {
         .await?;
         match outcome {
             ExistingNfoWrite::Written(write) => {
-                let report = self.finish_item_write(item_id, target, write).await?;
+                let report = self
+                    .finish_item_write_with_target(item_id, target, write, write_target)
+                    .await?;
                 if report.changed {
                     Ok(RatingsWriteOutcome::Written { path: report.path })
                 } else {
@@ -1897,6 +2001,76 @@ mod tests {
             scanned.database.query_count(),
             0,
             "pre-resolved unchanged rating write must not query the database"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_item_ratings_metadata_only_seeds_from_readonly_media_dir_into_metadata_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let scanned = scan_movie_library(Some(MOVIE_WITH_EXTRAS)).await;
+        let movie_id = item_id(&scanned.database, "MOVIE").await;
+        sqlx::query(
+            "UPDATE libraries
+             SET media_strategy_json = ?",
+        )
+        .bind(r#"{"metadataWriteTarget":"METADATA_ONLY"}"#)
+        .execute(scanned.database.pool())
+        .await
+        .expect("set metadata-only strategy");
+
+        let custom_metadata_dir = scanned._directory.path().join("custom-metadata");
+        let media_nfo = scanned.root.join("Example.Movie.2020.nfo");
+        std::fs::set_permissions(&media_nfo, std::fs::Permissions::from_mode(0o444))
+            .expect("readonly nfo");
+        std::fs::set_permissions(&scanned.root, std::fs::Permissions::from_mode(0o555))
+            .expect("readonly media dir");
+
+        let writer = NfoWriteService::new_with_metadata_dir(
+            scanned.database.clone(),
+            custom_metadata_dir.clone(),
+        );
+        let outcome = writer.write_item_ratings(&movie_id, &sample_patch()).await;
+
+        let expected_path = crate::application::metadata_paths::library_item_directory_at_root(
+            &custom_metadata_dir,
+            &movie_id,
+        )
+        .expect("metadata item dir")
+        .join("movie.nfo");
+
+        let second_outcome = writer.write_item_ratings(&movie_id, &sample_patch()).await;
+
+        // Restore permissions before assertions so TempDir cleanup always succeeds.
+        let _ = std::fs::set_permissions(&scanned.root, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::set_permissions(&media_nfo, std::fs::Permissions::from_mode(0o644));
+
+        match outcome.expect("first metadata-only rating write") {
+            RatingsWriteOutcome::Written { path } => {
+                assert_eq!(
+                    fs::canonicalize(&path).await.expect("canonical path"),
+                    fs::canonicalize(&expected_path)
+                        .await
+                        .expect("canonical expected")
+                );
+            }
+            other => panic!("expected Written into metadata dir, got {other:?}"),
+        }
+        assert_eq!(
+            second_outcome.expect("second rating write"),
+            RatingsWriteOutcome::Unchanged
+        );
+
+        let metadata_content = fs::read_to_string(&expected_path)
+            .await
+            .expect("metadata nfo");
+        assert!(metadata_content.contains("<!-- hand written note -->"));
+        assert!(metadata_content.contains("<ratings>"));
+        assert!(metadata_content.contains("<rating>6.564</rating>"));
+        assert_eq!(
+            fs::read_to_string(&media_nfo).await.expect("media nfo"),
+            MOVIE_WITH_EXTRAS
         );
     }
 }

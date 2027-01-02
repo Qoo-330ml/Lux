@@ -4,7 +4,10 @@ use super::*;
 mod tests {
     use super::*;
     use crate::{
-        application::{libraries::LibraryService, scanner::LibraryScanner},
+        application::{
+            libraries::LibraryService, metadata_paths::library_item_directory,
+            scanner::LibraryScanner,
+        },
         config::Config,
         library::LibraryKind,
     };
@@ -414,12 +417,12 @@ mod tests {
         let (semantic_projection, _) =
             parse_local_nfo_projection_with_semantic_fingerprint(projection_source)
                 .expect("semantic projection");
-        // The cache-enabled path keeps untrimmed XML text events so character
-        // references and CDATA map to the same field value. The projection-only
-        // path retains its historical per-event trimming behavior.
+        // Both projection paths keep untrimmed XML text events while accumulating
+        // so character/entity references and CDATA preserve adjacent spaces and
+        // trim consistently at element close.
         assert_eq!(
             established_projection.metadata.title.as_deref(),
-            Some("Leadtail")
+            Some("Lead  tail")
         );
         assert_eq!(
             semantic_projection.metadata.title.as_deref(),
@@ -427,7 +430,7 @@ mod tests {
         );
         assert_eq!(
             established_projection.metadata.overview.as_deref(),
-            Some("Introoutro")
+            Some("Intro  outro")
         );
         assert_eq!(
             semantic_projection.metadata.overview.as_deref(),
@@ -761,8 +764,8 @@ mod tests {
         );
         assert_eq!(
             database.query_count(),
-            4,
-            "item context, mirror policy, cache freshness and combined state sync"
+            3,
+            "item context with write policy, cache freshness and combined state sync"
         );
         let content = fs::read_to_string(&target).await?;
         assert!(content.contains("<custom>keep</custom>"));
@@ -801,8 +804,8 @@ mod tests {
             .await?;
         assert_eq!(
             database.query_count(),
-            4,
-            "movie item context, mirror policy, cache freshness and combined state sync"
+            3,
+            "movie item context with write policy, cache freshness and combined state sync"
         );
         let movie_content = fs::read_to_string(&target).await?;
         assert!(
@@ -1307,5 +1310,157 @@ mod tests {
         let error = parse_local_nfo_projection(too_many_tags.as_bytes())
             .expect_err("excessive structural XML elements must still fail with TooManyEvents");
         assert!(matches!(error, NfoError::TooManyEvents));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn metadata_only_writes_nfo_probe_and_edits_to_custom_metadata_dir_on_readonly_media()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = tempfile::tempdir()?;
+        let config_dir = temp_dir.path().join("config");
+        let custom_metadata_dir = temp_dir.path().join("custom-metadata");
+        let media_root = temp_dir.path().join("media");
+        let movie_dir = media_root.join("Inception (2010)");
+        fs::create_dir_all(&movie_dir).await?;
+        let video_path = movie_dir.join("Inception.2010.mkv");
+        fs::write(&video_path, b"video").await?;
+        let existing_ro_nfo = movie_dir.join("movie.nfo");
+        fs::write(
+            &existing_ro_nfo,
+            "<movie><title>Original RO</title><customtag>keep-me</customtag></movie>",
+        )
+        .await?;
+
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: config_dir.clone(),
+        };
+        let database = Database::connect(&config).await?;
+        let libraries = LibraryService::new(database.clone());
+        let library = libraries
+            .create_library("Movies", LibraryKind::Movie, false)
+            .await?;
+        libraries
+            .add_root(library.id, media_root.to_str().ok_or("utf8 media root")?)
+            .await?;
+        LibraryScanner::new(database.clone())
+            .scan_movie_library(library.id)
+            .await?;
+        let (movie_id, source_id): (String, String) = sqlx::query_as(
+            "SELECT mi.id, ms.id
+             FROM media_items mi
+             JOIN media_sources ms ON ms.item_id = mi.id
+             WHERE mi.library_id = ? AND mi.item_type = 'MOVIE'",
+        )
+        .bind(library.id.to_string())
+        .fetch_one(database.pool())
+        .await?;
+
+        sqlx::query("UPDATE libraries SET media_strategy_json = ? WHERE id = ?")
+            .bind(r#"{"metadataWriteTarget":"METADATA_ONLY"}"#)
+            .bind(library.id.to_string())
+            .execute(database.pool())
+            .await?;
+
+        // Lock down the media directory as strictly read-only.
+        std::fs::set_permissions(&existing_ro_nfo, std::fs::Permissions::from_mode(0o444))?;
+        std::fs::set_permissions(&movie_dir, std::fs::Permissions::from_mode(0o555))?;
+        std::fs::set_permissions(&media_root, std::fs::Permissions::from_mode(0o555))?;
+
+        let nfo_service =
+            NfoWriteService::new_with_metadata_dir(database.clone(), custom_metadata_dir.clone());
+        let metadata_service = MetadataWriteService::new_with_metadata_dir(
+            database.clone(),
+            custom_metadata_dir.clone(),
+        );
+
+        let write_result = async {
+            let edit_result = metadata_service
+                .write_item_metadata(
+                    &movie_id,
+                    MetadataWriteRequest {
+                        title: "盗梦空间".to_owned(),
+                        original_title: Some("Inception".to_owned()),
+                        overview: Some("梦境 heist".to_owned()),
+                        production_year: Some(2010),
+                        locked_fields: BTreeSet::new(),
+                    },
+                )
+                .await?;
+            assert_eq!(edit_result.title, "盗梦空间");
+
+            let mut video_details = BTreeMap::new();
+            video_details.insert("width".to_owned(), serde_json::json!(3840));
+            video_details.insert("height".to_owned(), serde_json::json!(2160));
+            let probed = nfo_service
+                .write_item_probe_details(
+                    &movie_id,
+                    &source_id,
+                    &MediaProbeResult {
+                        container: Some("matroska".to_owned()),
+                        source_size: Some(1024),
+                        duration_ticks: Some(88_800_000_000),
+                        bitrate: Some(12_000_000),
+                        streams: vec![MediaStreamResult {
+                            stream_index: 0,
+                            stream_type: StreamType::Video,
+                            codec: Some("hevc".to_owned()),
+                            language: None,
+                            title: None,
+                            is_default: true,
+                            is_forced: false,
+                            details: video_details,
+                        }],
+                    },
+                )
+                .await?;
+            assert!(probed);
+
+            let projection = nfo_service
+                .read_item_projection(&movie_id)
+                .await?
+                .expect("metadata-only projection");
+            assert_eq!(projection.metadata.title.as_deref(), Some("盗梦空间"));
+            assert!(nfo_service.item_has_nfo(&movie_id).await?);
+
+            // Re-running local NFO enrichment against the read-only media directory must read the
+            // authoritative metadata-dir NFO instead of clobbering the user's edit with the stale RO NFO.
+            let enricher = crate::application::metadata::MetadataEnricher::new(database.clone())
+                .with_metadata_dir(custom_metadata_dir.clone());
+            enricher.enrich_movie_library(library.id).await?;
+            let stored_title: String =
+                sqlx::query_scalar("SELECT title FROM media_items WHERE id = ?")
+                    .bind(&movie_id)
+                    .fetch_one(database.pool())
+                    .await?;
+            assert_eq!(stored_title, "盗梦空间");
+
+            Ok::<(), Box<dyn std::error::Error>>(())
+        }
+        .await;
+
+        // Restore permissions before assertions so TempDir cleanup always succeeds.
+        let _ = std::fs::set_permissions(&media_root, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::set_permissions(&movie_dir, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::set_permissions(&existing_ro_nfo, std::fs::Permissions::from_mode(0o644));
+
+        write_result?;
+
+        let metadata_nfo = crate::application::metadata_paths::library_item_directory_at_root(
+            &custom_metadata_dir,
+            &movie_id,
+        )?
+        .join("movie.nfo");
+        let metadata_nfo_content = fs::read_to_string(&metadata_nfo).await?;
+        assert!(metadata_nfo_content.contains("<title>盗梦空间</title>"));
+        assert!(metadata_nfo_content.contains("<customtag>keep-me</customtag>"));
+        assert!(metadata_nfo_content.contains("<fileinfo>"));
+        assert_eq!(
+            fs::read_to_string(&existing_ro_nfo).await?,
+            "<movie><title>Original RO</title><customtag>keep-me</customtag></movie>"
+        );
+        Ok(())
     }
 }

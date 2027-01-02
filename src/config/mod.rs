@@ -12,6 +12,8 @@ const DEFAULT_HTTP_ADDR: &str = "127.0.0.1:8097";
 const DEFAULT_CONFIG_DIR: &str = "./config";
 const DEFAULT_FFMPEG_PATH: &str = "ffmpeg";
 const FFMPEG_PATH_ENV: &str = "LUX_FFMPEG_PATH";
+pub const METADATA_DIR_ENV: &str = "LUX_METADATA_DIR";
+const DEFAULT_METADATA_SUBDIR: &str = "metadata";
 pub const DEFAULT_SCAN_CONCURRENCY: i64 = 4;
 pub const MAX_SCAN_CONCURRENCY: i64 = 1024;
 const SCAN_CONCURRENCY_ENV: &str = "LUX_SCAN_CONCURRENCY";
@@ -51,6 +53,29 @@ impl Config {
             config_dir,
         })
     }
+}
+
+/// Optional independent metadata root directory from `LUX_METADATA_DIR`.
+///
+/// When unset or blank, Lux stores metadata under `<LUX_CONFIG_DIR>/metadata`.
+pub fn metadata_dir_override_from_env() -> Option<PathBuf> {
+    parse_metadata_dir_override(env::var_os(METADATA_DIR_ENV))
+}
+
+/// Resolves the effective metadata root directory for `config_dir`.
+pub fn resolve_metadata_dir(
+    config_dir: &std::path::Path,
+    override_dir: Option<&std::path::Path>,
+) -> PathBuf {
+    override_dir
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| config_dir.join(DEFAULT_METADATA_SUBDIR))
+}
+
+fn parse_metadata_dir_override(configured: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    configured
+        .filter(|value| !value.is_empty() && value.to_str().is_none_or(|s| !s.trim().is_empty()))
+        .map(PathBuf::from)
 }
 
 /// Canonical FFmpeg executable path from `LUX_FFMPEG_PATH`, defaulting to `"ffmpeg"` when unset
@@ -276,6 +301,35 @@ mod tests {
                 "/usr/local/bin/ffmpeg"
             ))),
             std::path::PathBuf::from("/usr/local/bin/ffmpeg")
+        );
+    }
+
+    #[test]
+    fn metadata_dir_override_falls_back_to_config_metadata_when_unset_or_blank() {
+        let config_dir = std::path::Path::new("/srv/lux/config");
+        assert_eq!(super::parse_metadata_dir_override(None), None);
+        assert_eq!(
+            super::parse_metadata_dir_override(Some(std::ffi::OsString::from(""))),
+            None
+        );
+        assert_eq!(
+            super::parse_metadata_dir_override(Some(std::ffi::OsString::from("  \t "))),
+            None
+        );
+        assert_eq!(
+            super::resolve_metadata_dir(config_dir, None),
+            std::path::PathBuf::from("/srv/lux/config/metadata")
+        );
+        let custom = super::parse_metadata_dir_override(Some(std::ffi::OsString::from(
+            "/mnt/large-disk/lux-metadata",
+        )));
+        assert_eq!(
+            custom.as_deref(),
+            Some(std::path::Path::new("/mnt/large-disk/lux-metadata"))
+        );
+        assert_eq!(
+            super::resolve_metadata_dir(config_dir, custom.as_deref()),
+            std::path::PathBuf::from("/mnt/large-disk/lux-metadata")
         );
     }
 }
