@@ -176,8 +176,10 @@ pub(crate) struct StoredVideoDimensions {
 #[derive(Clone, Debug, sqlx::FromRow)]
 pub(crate) struct StoredDanmakuSource {
     pub(crate) source_id: String,
+    pub(crate) item_id: String,
     pub(crate) root_path: String,
     pub(crate) relative_path: String,
+    pub(crate) track_relative_path: Option<String>,
     pub(crate) item_type: Option<String>,
     pub(crate) season_number: Option<i64>,
     pub(crate) episode_number: Option<i64>,
@@ -206,8 +208,10 @@ pub(crate) struct NewDanmakuTrack<'a> {
 #[derive(Clone, Debug, sqlx::FromRow)]
 pub(crate) struct StoredTrackedDanmakuSource {
     pub(crate) source_id: String,
+    pub(crate) item_id: String,
     pub(crate) root_path: String,
     pub(crate) relative_path: String,
+    pub(crate) track_relative_path: String,
     pub(crate) provider: Option<String>,
 }
 
@@ -251,6 +255,7 @@ pub(crate) struct StoredDanmakuMatchJob {
 pub(crate) struct StoredDanmakuMatchItem {
     pub(crate) id: String,
     pub(crate) media_source_id: String,
+    pub(crate) item_id: Option<String>,
     /// Prefilled by an administrator's manual match; a set episode id means the worker must fetch
     /// the episode instead of running `danmaku.match` (ADR-052 P5).
     pub(crate) provider_anime_id: Option<String>,

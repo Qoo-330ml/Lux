@@ -14,6 +14,7 @@ pub(crate) type DanmakuMatchItemFinish<'a> = (
 struct ClaimedDanmakuMatchItemWithTrackRow {
     id: String,
     media_source_id: String,
+    item_id: Option<String>,
     provider_anime_id: Option<String>,
     provider_episode_id: Option<String>,
     provider: Option<String>,
@@ -45,12 +46,15 @@ impl Database {
                             mi.title, mi.original_title,
                             series.title AS series_title,
                             series.original_title AS series_original_title,
-                            lr.canonical_path AS root_path, fe.relative_path
+                            lr.canonical_path AS root_path, fe.relative_path,
+                            dt.relative_path AS track_relative_path
                      FROM media_sources ms
                      JOIN media_items mi ON mi.id = ms.item_id
                      LEFT JOIN media_items series ON series.id = mi.series_id
                      JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
                      JOIN library_roots lr ON lr.id = fe.library_root_id
+                     LEFT JOIN danmaku_tracks dt
+                       ON dt.media_source_id = ms.id AND dt.status = 'READY'
                      WHERE mi.id = ? AND ms.id = ?
                        AND ms.source_kind IN ('LOCAL_FILE', 'STRM_URL')
                        AND fe.is_missing = 0
@@ -68,12 +72,15 @@ impl Database {
                             mi.title, mi.original_title,
                             series.title AS series_title,
                             series.original_title AS series_original_title,
-                            lr.canonical_path AS root_path, fe.relative_path
+                            lr.canonical_path AS root_path, fe.relative_path,
+                            dt.relative_path AS track_relative_path
                      FROM media_sources ms
                      JOIN media_items mi ON mi.id = ms.item_id
                      LEFT JOIN media_items series ON series.id = mi.series_id
                      JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
                      JOIN library_roots lr ON lr.id = fe.library_root_id
+                     LEFT JOIN danmaku_tracks dt
+                       ON dt.media_source_id = ms.id AND dt.status = 'READY'
                      WHERE mi.id = ? AND ms.source_kind IN ('LOCAL_FILE', 'STRM_URL')
                        AND fe.is_missing = 0
                      ORDER BY ms.is_default DESC, fe.relative_path
@@ -101,7 +108,8 @@ impl Database {
                             mi.title, mi.original_title,
                             series.title AS series_title,
                             series.original_title AS series_original_title,
-                            lr.canonical_path AS root_path, fe.relative_path
+                            lr.canonical_path AS root_path, fe.relative_path,
+                            dt.relative_path AS track_relative_path
                      FROM media_sources ms
                      JOIN danmaku_tracks dt ON dt.media_source_id = ms.id
                      JOIN media_items mi ON mi.id = ms.item_id
@@ -125,7 +133,8 @@ impl Database {
                             mi.title, mi.original_title,
                             series.title AS series_title,
                             series.original_title AS series_original_title,
-                            lr.canonical_path AS root_path, fe.relative_path
+                            lr.canonical_path AS root_path, fe.relative_path,
+                            dt.relative_path AS track_relative_path
                      FROM media_sources ms
                      JOIN danmaku_tracks dt ON dt.media_source_id = ms.id
                      JOIN media_items mi ON mi.id = ms.item_id
@@ -422,8 +431,8 @@ impl Database {
         let row = match source_id {
             Some(source_id) => {
                 self.query_as::<StoredTrackedDanmakuSource>(
-                    "SELECT ms.id AS source_id, lr.canonical_path AS root_path,
-                            fe.relative_path, dt.provider
+                    "SELECT ms.id AS source_id, ms.item_id, lr.canonical_path AS root_path,
+                            fe.relative_path, dt.relative_path AS track_relative_path, dt.provider
                      FROM media_sources ms
                      JOIN media_items mi ON mi.id = ms.item_id
                      JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
@@ -440,8 +449,8 @@ impl Database {
             }
             None => {
                 self.query_as::<StoredTrackedDanmakuSource>(
-                    "SELECT ms.id AS source_id, lr.canonical_path AS root_path,
-                            fe.relative_path, dt.provider
+                    "SELECT ms.id AS source_id, ms.item_id, lr.canonical_path AS root_path,
+                            fe.relative_path, dt.relative_path AS track_relative_path, dt.provider
                      FROM media_sources ms
                      JOIN media_items mi ON mi.id = ms.item_id
                      JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
@@ -466,7 +475,7 @@ impl Database {
         job_id: &str,
     ) -> Result<Vec<StoredDanmakuMatchItem>, StorageError> {
         self.query_as::<StoredDanmakuMatchItem>(
-            "SELECT ji.id, ji.media_source_id,
+            "SELECT ji.id, ji.media_source_id, ms.item_id,
                     ji.provider_anime_id, ji.provider_episode_id, ji.provider,
                     mi.item_type, mi.season_number, mi.episode_number,
                     mi.title, mi.original_title,
@@ -639,7 +648,7 @@ impl Database {
         limit: i64,
     ) -> Result<Vec<StoredDanmakuMatchItem>, StorageError> {
         self.query_as::<StoredDanmakuMatchItem>(
-            "SELECT ji.id, ji.media_source_id,
+            "SELECT ji.id, ji.media_source_id, ms.item_id,
                     ji.provider_anime_id, ji.provider_episode_id, ji.provider,
                     mi.item_type, mi.season_number, mi.episode_number,
                     mi.title, mi.original_title,
@@ -708,7 +717,7 @@ impl Database {
         let placeholders = sql_placeholders(claimed_ids.len());
         if let Some(ready_tracks) = ready_tracks {
             let sql = format!(
-                "SELECT ji.id, ji.media_source_id,
+                "SELECT ji.id, ji.media_source_id, ms.item_id,
                         ji.provider_anime_id, ji.provider_episode_id, ji.provider,
                         mi.item_type, mi.season_number, mi.episode_number,
                         mi.title, mi.original_title,
@@ -762,6 +771,7 @@ impl Database {
                 items.push(StoredDanmakuMatchItem {
                     id: row.id,
                     media_source_id: row.media_source_id,
+                    item_id: row.item_id,
                     provider_anime_id: row.provider_anime_id,
                     provider_episode_id: row.provider_episode_id,
                     provider: row.provider,
@@ -779,7 +789,7 @@ impl Database {
             Ok(items)
         } else {
             let sql = format!(
-                "SELECT ji.id, ji.media_source_id,
+                "SELECT ji.id, ji.media_source_id, ms.item_id,
                         ji.provider_anime_id, ji.provider_episode_id, ji.provider,
                         mi.item_type, mi.season_number, mi.episode_number,
                         mi.title, mi.original_title,

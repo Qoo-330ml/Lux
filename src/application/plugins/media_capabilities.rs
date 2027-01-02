@@ -454,7 +454,7 @@ impl PluginService {
         crate::application::plugin_protocol::HostSidecarWriteSubtitleResult,
         host_api::SubtitleSidecarWriteError,
     > {
-        host_api::write_item_subtitle_sidecar(&self.database, input).await
+        host_api::write_item_subtitle_sidecar(&self.database, Some(&self.metadata_dir), input).await
     }
 
     async fn require_enabled_subtitle_plugin(

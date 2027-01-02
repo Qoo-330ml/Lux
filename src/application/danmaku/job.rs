@@ -32,6 +32,13 @@ use super::{
 use crate::{
     application::{
         job_runner::{BoundedTaskPool, CancelToken, ProgressThrottle, run_supervised_result},
+        metadata_paths::{
+            ensure_safe_metadata_write_target, is_metadata_managed_path,
+            metadata_managed_danmaku_path,
+        },
+        metadata_writeback::{
+            MetadataWriteTarget, resolve_metadata_write_target_with_library_json,
+        },
         plugin_protocol::DanmakuMatchStatus,
         plugins::{DanmakuSettings, PluginService, PluginServiceError},
     },
@@ -442,6 +449,17 @@ impl DanmakuService {
         self.database
             .reset_running_danmaku_match_items(&job.id)
             .await?;
+        let library_strategy = self
+            .database
+            .find_library(&job.library_id)
+            .await?
+            .and_then(|library| library.media_strategy_json);
+        let write_target = resolve_metadata_write_target_with_library_json(
+            &self.database,
+            library_strategy.as_deref(),
+        )
+        .await?;
+        let metadata_dir = self.metadata_dir.clone();
         let concurrency = self
             .resources
             .background_concurrency(effective_danmaku_concurrency(job.concurrency))
@@ -526,19 +544,25 @@ impl DanmakuService {
                         checked_at,
                     },
                 );
-                let source = match (item.root_path, item.relative_path) {
-                    (Some(root_path), Some(relative_path)) => Some(StoredDanmakuSource {
-                        source_id: item.media_source_id,
-                        root_path,
-                        relative_path,
-                        item_type: item.item_type.clone(),
-                        season_number: item.season_number,
-                        episode_number: item.episode_number,
-                        title: item.title.clone(),
-                        original_title: item.original_title.clone(),
-                        series_title: item.series_title.clone(),
-                        series_original_title: item.series_original_title.clone(),
-                    }),
+                let source = match (item.item_id, item.root_path, item.relative_path) {
+                    (Some(item_id), Some(root_path), Some(relative_path)) => {
+                        Some(StoredDanmakuSource {
+                            source_id: item.media_source_id,
+                            item_id,
+                            root_path,
+                            relative_path,
+                            track_relative_path: existing_track
+                                .as_ref()
+                                .map(|track| track.relative_path.clone()),
+                            item_type: item.item_type.clone(),
+                            season_number: item.season_number,
+                            episode_number: item.episode_number,
+                            title: item.title.clone(),
+                            original_title: item.original_title.clone(),
+                            series_title: item.series_title.clone(),
+                            series_original_title: item.series_original_title.clone(),
+                        })
+                    }
                     _ => None,
                 };
                 // Only a MANUAL job fetches the administrator's episode; every other job asks the
@@ -553,6 +577,7 @@ impl DanmakuService {
                 let validation_cache = self.validation_cache.clone();
                 let plugin_concurrency = self.plugin_concurrency.clone();
                 let upstream_backoff = self.upstream_backoff.clone();
+                let metadata_dir = metadata_dir.clone();
                 let overwrite = job.overwrite;
                 workers.spawn(async move {
                     let Some(source) = source else {
@@ -572,6 +597,8 @@ impl DanmakuService {
                                 validation_cache,
                                 overwrite,
                                 item.id,
+                                write_target,
+                                metadata_dir,
                             )
                             .await
                         }
@@ -587,6 +614,8 @@ impl DanmakuService {
                                 in_no_match_cooldown,
                                 plugin_concurrency,
                                 upstream_backoff,
+                                write_target,
+                                metadata_dir,
                             )
                             .await
                         }
@@ -931,6 +960,9 @@ struct PreparedSource {
     media_path: PathBuf,
     target_path: PathBuf,
     relative_sidecar_path: String,
+    metadata_root: Option<PathBuf>,
+    mirror_target_path: Option<PathBuf>,
+    fallback_existing_sidecar: Option<(PathBuf, String)>,
 }
 
 /// Provider identity a worker records on the track row it writes.
@@ -954,6 +986,8 @@ struct ManualItemTarget {
 async fn prepare_worker_source(
     source: &StoredDanmakuSource,
     item_id: &str,
+    write_target: MetadataWriteTarget,
+    metadata_dir: Option<&Path>,
 ) -> Result<PreparedSource, Box<WorkerResult>> {
     let invalid_path = || {
         Box::new(WorkerResult::failed(
@@ -962,18 +996,58 @@ async fn prepare_worker_source(
             "media source path is invalid",
         ))
     };
-    let (media_path, target_path) =
+    let (media_path, media_sidecar_path) =
         safe_danmaku_source_paths(&source.root_path, &source.relative_path)
             .await
             .map_err(|_| invalid_path())?;
-    let relative_sidecar_path = danmaku_sidecar_path(Path::new(&source.relative_path))
+    let media_sidecar_rel = danmaku_sidecar_path(Path::new(&source.relative_path))
         .map(|path| path.to_string_lossy().into_owned())
         .map_err(|_| invalid_path())?;
-    Ok(PreparedSource {
-        media_path,
-        target_path,
-        relative_sidecar_path,
-    })
+    match write_target {
+        MetadataWriteTarget::MetadataOnly => {
+            let Some(metadata_root) = metadata_dir else {
+                return Err(Box::new(WorkerResult::failed(
+                    item_id.to_owned(),
+                    "METADATA_DIR_UNAVAILABLE",
+                    "metadata directory is not configured",
+                )));
+            };
+            let (target_path, relative_sidecar_path) =
+                metadata_managed_danmaku_path(metadata_root, &source.item_id, &source.source_id)
+                    .map_err(|_| invalid_path())?;
+            Ok(PreparedSource {
+                media_path,
+                target_path,
+                relative_sidecar_path,
+                metadata_root: Some(metadata_root.to_path_buf()),
+                mirror_target_path: None,
+                fallback_existing_sidecar: Some((media_sidecar_path, media_sidecar_rel)),
+            })
+        }
+        MetadataWriteTarget::MediaDirAndMetadata => {
+            let mirror_target_path = metadata_dir.and_then(|root| {
+                metadata_managed_danmaku_path(root, &source.item_id, &source.source_id)
+                    .ok()
+                    .map(|(abs, _)| abs)
+            });
+            Ok(PreparedSource {
+                media_path,
+                target_path: media_sidecar_path,
+                relative_sidecar_path: media_sidecar_rel,
+                metadata_root: metadata_dir.map(Path::to_path_buf),
+                mirror_target_path,
+                fallback_existing_sidecar: None,
+            })
+        }
+        MetadataWriteTarget::MediaDir => Ok(PreparedSource {
+            media_path,
+            target_path: media_sidecar_path,
+            relative_sidecar_path: media_sidecar_rel,
+            metadata_root: None,
+            mirror_target_path: None,
+            fallback_existing_sidecar: None,
+        }),
+    }
 }
 
 /// Already-registered `READY` track state loaded alongside a claimed batch item.
@@ -1019,7 +1093,50 @@ async fn existing_sidecar_result(
     overwrite: bool,
     item_id: &str,
 ) -> Option<WorkerResult> {
-    let metadata = fs::symlink_metadata(&prepared.target_path).await.ok()?;
+    if let Some(result) = check_existing_sidecar_at(
+        &prepared.target_path,
+        &prepared.relative_sidecar_path,
+        source,
+        identity,
+        existing_track,
+        validation_cache,
+        overwrite,
+        item_id,
+    )
+    .await
+    {
+        return Some(result);
+    }
+    if !overwrite
+        && let Some((fallback_path, fallback_rel)) = prepared.fallback_existing_sidecar.as_ref()
+    {
+        return check_existing_sidecar_at(
+            fallback_path,
+            fallback_rel,
+            source,
+            identity,
+            existing_track,
+            validation_cache,
+            false,
+            item_id,
+        )
+        .await;
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn check_existing_sidecar_at(
+    target_path: &Path,
+    relative_sidecar_path: &str,
+    source: &StoredDanmakuSource,
+    identity: &TrackIdentity<'_>,
+    existing_track: Option<&ExistingReadyTrack>,
+    validation_cache: &DanmakuValidationCache,
+    overwrite: bool,
+    item_id: &str,
+) -> Option<WorkerResult> {
+    let metadata = fs::symlink_metadata(target_path).await.ok()?;
     if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
         return Some(WorkerResult::failed(
             item_id.to_owned(),
@@ -1030,9 +1147,9 @@ async fn existing_sidecar_result(
     if overwrite {
         return None;
     }
-    let key = DanmakuValidationKey::from_metadata(prepared.target_path.clone(), &metadata);
+    let key = DanmakuValidationKey::from_metadata(target_path.to_path_buf(), &metadata);
     let track_matches_path =
-        existing_track.is_some_and(|track| track.relative_path == prepared.relative_sidecar_path);
+        existing_track.is_some_and(|track| track.relative_path == relative_sidecar_path);
     if let Some(valid) = validation_cache.get(&key) {
         if !valid {
             return Some(WorkerResult::failed(
@@ -1054,21 +1171,21 @@ async fn existing_sidecar_result(
     {
         return Some(skipped_worker_result(item_id, identity, None));
     }
-    match inspect_and_fingerprint_sidecar_file(prepared.target_path.clone(), key, validation_cache)
+    match inspect_and_fingerprint_sidecar_file(target_path.to_path_buf(), key, validation_cache)
         .await
     {
         SidecarFileInspection::Valid {
             fingerprint: digest,
         } => {
             let track = if existing_track.is_some_and(|track| {
-                track.relative_path == prepared.relative_sidecar_path && track.fingerprint == digest
+                track.relative_path == relative_sidecar_path && track.fingerprint == digest
             }) {
                 None
             } else {
                 Some(TrackWrite {
                     id: Uuid::now_v7().to_string(),
                     media_source_id: source.source_id.clone(),
-                    relative_path: prepared.relative_sidecar_path.clone(),
+                    relative_path: relative_sidecar_path.to_owned(),
                     // A skipped item did not write the file, so the registration must not claim it
                     // for Lux: no provider, so a user's own sidecar still needs
                     // `confirmUserSidecar` to be deleted (ADR-052 P5).
@@ -1099,6 +1216,25 @@ async fn write_worker_sidecar_validated(
     item_id: String,
 ) -> WorkerResult {
     let (xml, digest) = validated_xml;
+    if is_metadata_managed_path(&prepared.relative_sidecar_path) {
+        let Some(metadata_root) = prepared.metadata_root.as_deref() else {
+            return WorkerResult::failed(
+                item_id,
+                "METADATA_DIR_UNAVAILABLE",
+                "metadata directory is not configured",
+            );
+        };
+        if ensure_safe_metadata_write_target(metadata_root, &prepared.target_path)
+            .await
+            .is_err()
+        {
+            return WorkerResult::failed(
+                item_id,
+                "WRITE_FAILED",
+                "danmaku sidecar could not be written",
+            );
+        }
+    }
     if atomic_write_validated_danmaku_xml(&prepared.target_path, xml, overwrite)
         .await
         .is_err()
@@ -1110,6 +1246,15 @@ async fn write_worker_sidecar_validated(
         );
     }
     record_written_sidecar_valid(&prepared.target_path, validation_cache).await;
+    if let (Some(metadata_root), Some(mirror_path)) = (
+        prepared.metadata_root.as_deref(),
+        prepared.mirror_target_path.as_deref(),
+    ) && ensure_safe_metadata_write_target(metadata_root, mirror_path)
+        .await
+        .is_ok()
+    {
+        let _ = atomic_write_validated_danmaku_xml(mirror_path, xml, true).await;
+    }
     WorkerResult {
         item_id,
         status: "WRITTEN",
@@ -1143,16 +1288,20 @@ async fn process_danmaku_source_with_plugin(
     in_no_match_cooldown: bool,
     plugin_concurrency: Arc<Semaphore>,
     upstream_backoff: Arc<Mutex<DanmakuUpstreamBackoff>>,
+    write_target: MetadataWriteTarget,
+    metadata_dir: Option<PathBuf>,
 ) -> WorkerResult {
     let identity = TrackIdentity {
         provider: None,
         provider_anime_id: None,
         provider_episode_id: None,
     };
-    let prepared = match prepare_worker_source(&source, &item_id).await {
-        Ok(prepared) => prepared,
-        Err(result) => return *result,
-    };
+    let prepared =
+        match prepare_worker_source(&source, &item_id, write_target, metadata_dir.as_deref()).await
+        {
+            Ok(prepared) => prepared,
+            Err(result) => return *result,
+        };
     if let Some(result) = existing_sidecar_result(
         &prepared,
         &source,
@@ -1292,6 +1441,7 @@ async fn process_danmaku_source_with_plugin(
 /// The chosen provider, anime and episode are stored on the job item, so a queued job keeps its
 /// target across restarts and never depends on a `danmaku_tracks` row. The XML still goes through
 /// one host decode, `validate_danmaku_xml`, fingerprint, and atomic write on a blocking worker.
+#[allow(clippy::too_many_arguments)]
 async fn process_manual_danmaku_source(
     source: StoredDanmakuSource,
     plugins: PluginService,
@@ -1300,6 +1450,8 @@ async fn process_manual_danmaku_source(
     validation_cache: Arc<DanmakuValidationCache>,
     overwrite: bool,
     item_id: String,
+    write_target: MetadataWriteTarget,
+    metadata_dir: Option<PathBuf>,
 ) -> WorkerResult {
     let Some(episode_id) = manual.episode_id.as_deref() else {
         return WorkerResult::failed(
@@ -1313,10 +1465,12 @@ async fn process_manual_danmaku_source(
         provider_anime_id: manual.provider_anime_id.as_deref(),
         provider_episode_id: Some(episode_id),
     };
-    let prepared = match prepare_worker_source(&source, &item_id).await {
-        Ok(prepared) => prepared,
-        Err(result) => return *result,
-    };
+    let prepared =
+        match prepare_worker_source(&source, &item_id, write_target, metadata_dir.as_deref()).await
+        {
+            Ok(prepared) => prepared,
+            Err(result) => return *result,
+        };
     if let Some(result) = existing_sidecar_result(
         &prepared,
         &source,
@@ -1512,8 +1666,10 @@ mod tests {
 
         let source = StoredDanmakuSource {
             source_id: "src-1".to_owned(),
+            item_id: "item-1".to_owned(),
             root_path: dir.path().to_string_lossy().into_owned(),
             relative_path: "Episode.01.mkv".to_owned(),
+            track_relative_path: None,
             item_type: Some("EPISODE".to_owned()),
             season_number: Some(1),
             episode_number: Some(1),
@@ -1526,6 +1682,9 @@ mod tests {
             media_path,
             target_path: sidecar_path.clone(),
             relative_sidecar_path: "Episode.01.xml".to_owned(),
+            metadata_root: None,
+            mirror_target_path: None,
+            fallback_existing_sidecar: None,
         };
         let identity = TrackIdentity {
             provider: None,
@@ -1614,6 +1773,222 @@ mod tests {
         assert_eq!(invalid.status, "FAILED");
         assert_eq!(invalid.error_code, Some("INVALID_SIDECAR"));
         assert_eq!(cache.validation_pass_count(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn metadata_only_writes_plays_and_deletes_danmaku_in_custom_metadata_dir_on_readonly_media()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{
+            DanmakuValidationCache, TrackIdentity, existing_sidecar_result, fingerprint,
+            prepare_worker_source, write_worker_sidecar_validated,
+        };
+        use crate::{
+            application::{
+                danmaku::{DanmakuService, DanmakuSidecarScope},
+                metadata_paths::is_metadata_managed_path,
+                metadata_writeback::MetadataWriteTarget,
+            },
+            storage::{NewDanmakuTrack, StoredDanmakuSource},
+        };
+        use tokio::io::AsyncReadExt;
+
+        #[cfg(unix)]
+        struct RestoreModeOnDrop(std::path::PathBuf);
+        #[cfg(unix)]
+        impl Drop for RestoreModeOnDrop {
+            fn drop(&mut self) {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        let (temp_dir, database) = crate::storage::test_database().await?;
+        let media_root = temp_dir.path().join("media");
+        let custom_metadata_dir = temp_dir.path().join("custom-metadata");
+        tokio::fs::create_dir_all(&media_root).await?;
+        tokio::fs::create_dir_all(&custom_metadata_dir).await?;
+        tokio::fs::write(media_root.join("Episode.01.mkv"), b"video").await?;
+
+        sqlx::query(
+            "INSERT INTO libraries (id, name, kind, is_enabled)
+             VALUES ('danmaku-ro-lib', 'Readonly Danmaku', 'MOVIE', 1)",
+        )
+        .execute(database.pool())
+        .await?;
+        let root_str = media_root.to_string_lossy().into_owned();
+        sqlx::query(
+            "INSERT INTO library_roots (
+                 id, library_id, canonical_path, display_path, is_available, is_writable
+             ) VALUES ('danmaku-ro-root', 'danmaku-ro-lib', ?, ?, 1, 0)",
+        )
+        .bind(&root_str)
+        .bind(&root_str)
+        .execute(database.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO filesystem_entries (
+                 id, library_root_id, relative_path, entry_kind, size, modified_at,
+                 last_seen_generation, is_missing
+             ) VALUES ('danmaku-ro-entry', 'danmaku-ro-root', 'Episode.01.mkv', 'FILE', 5, 1, 'g1', 0)",
+        )
+        .execute(database.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO media_items (
+                 id, library_id, item_type, title, sort_title, identification_status,
+                 has_available_source
+             ) VALUES ('danmaku-ro-item', 'danmaku-ro-lib', 'MOVIE', 'Episode 01', 'episode 01',
+                       'LOCAL_CONFIRMED', 1)",
+        )
+        .execute(database.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO media_sources (id, item_id, source_kind, filesystem_entry_id, is_default)
+             VALUES ('danmaku-ro-source', 'danmaku-ro-item', 'LOCAL_FILE', 'danmaku-ro-entry', 1)",
+        )
+        .execute(database.pool())
+        .await?;
+
+        #[cfg(unix)]
+        let _restore_guard = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&media_root, std::fs::Permissions::from_mode(0o555))?;
+            RestoreModeOnDrop(media_root.clone())
+        };
+
+        let source = StoredDanmakuSource {
+            source_id: "danmaku-ro-source".to_owned(),
+            item_id: "danmaku-ro-item".to_owned(),
+            root_path: root_str.clone(),
+            relative_path: "Episode.01.mkv".to_owned(),
+            track_relative_path: None,
+            item_type: Some("MOVIE".to_owned()),
+            season_number: None,
+            episode_number: None,
+            title: Some("Episode 01".to_owned()),
+            original_title: None,
+            series_title: None,
+            series_original_title: None,
+        };
+        let prepared = prepare_worker_source(
+            &source,
+            "danmaku-ro-item",
+            MetadataWriteTarget::MetadataOnly,
+            Some(&custom_metadata_dir),
+        )
+        .await
+        .map_err(|err| format!("prepare_worker_source failed: {:?}", err.error_code))?;
+        assert!(is_metadata_managed_path(&prepared.relative_sidecar_path));
+        assert!(prepared.target_path.starts_with(&custom_metadata_dir));
+
+        let xml = br#"<i><d p="2.5,1,25,16777215,0,0,0,0">metadata-only danmaku</d></i>"#;
+        let digest = fingerprint(xml);
+        let identity = TrackIdentity {
+            provider: Some("test-danmaku"),
+            provider_anime_id: Some("anime-1"),
+            provider_episode_id: Some("ep-1"),
+        };
+        let cache = DanmakuValidationCache::default();
+        let written = write_worker_sidecar_validated(
+            &source,
+            &prepared,
+            &identity,
+            (xml, digest.clone()),
+            &cache,
+            false,
+            "danmaku-ro-item".to_owned(),
+        )
+        .await;
+        assert_eq!(written.status, "WRITTEN");
+        let track = written.track.expect("written track");
+        assert!(is_metadata_managed_path(&track.relative_path));
+        assert!(tokio::fs::try_exists(&prepared.target_path).await?);
+        assert!(!tokio::fs::try_exists(media_root.join("Episode.01.xml")).await?);
+
+        database
+            .upsert_danmaku_track(NewDanmakuTrack {
+                id: &track.id,
+                media_source_id: &track.media_source_id,
+                relative_path: &track.relative_path,
+                provider: track.provider.as_deref(),
+                provider_anime_id: track.provider_anime_id.as_deref(),
+                provider_episode_id: track.provider_episode_id.as_deref(),
+                fingerprint: Some(&track.fingerprint),
+                status: "READY",
+                error_code: None,
+            })
+            .await?;
+
+        let service =
+            DanmakuService::new(database.clone()).with_metadata_dir(custom_metadata_dir.clone());
+        for scope in [
+            DanmakuSidecarScope::RegisteredTrack,
+            DanmakuSidecarScope::AnySource,
+        ] {
+            assert!(
+                service
+                    .has_for_playback("danmaku-ro-item", None, scope)
+                    .await?
+            );
+            let mut stream = service
+                .open_for_playback("danmaku-ro-item", None, scope)
+                .await?
+                .expect("metadata-managed danmaku stream should open");
+            let mut streamed = Vec::new();
+            stream.file.read_to_end(&mut streamed).await?;
+            assert_eq!(streamed, xml);
+        }
+
+        let deleted_source = service
+            .delete_for_source("danmaku-ro-item", None, false)
+            .await?;
+        assert_eq!(deleted_source, "danmaku-ro-source");
+        assert!(!tokio::fs::try_exists(&prepared.target_path).await?);
+        assert!(
+            !service
+                .has_for_playback(
+                    "danmaku-ro-item",
+                    None,
+                    DanmakuSidecarScope::RegisteredTrack
+                )
+                .await?
+        );
+        assert!(
+            !service
+                .has_for_playback("danmaku-ro-item", None, DanmakuSidecarScope::AnySource)
+                .await?
+        );
+
+        // Existing read-only media-dir sidecar still wins when overwrite=false (local-first).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&media_root, std::fs::Permissions::from_mode(0o755))?;
+        }
+        let local_xml = br#"<i><d p="1.0,1,25,16777215,0,0,0,0">local readonly</d></i>"#;
+        tokio::fs::write(media_root.join("Episode.01.xml"), local_xml).await?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&media_root, std::fs::Permissions::from_mode(0o555))?;
+        }
+        let skipped = existing_sidecar_result(
+            &prepared,
+            &source,
+            &identity,
+            None,
+            &cache,
+            false,
+            "danmaku-ro-item",
+        )
+        .await
+        .expect("readonly media-dir sidecar should trigger skip");
+        assert_eq!(skipped.status, "SKIPPED");
+        assert_eq!(
+            skipped.track.as_ref().map(|t| t.relative_path.as_str()),
+            Some("Episode.01.xml")
+        );
         Ok(())
     }
 }

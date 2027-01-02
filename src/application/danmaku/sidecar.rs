@@ -411,11 +411,48 @@ impl DanmakuService {
         &self,
         source: &StoredDanmakuSource,
     ) -> Option<(PathBuf, DanmakuValidationKey)> {
-        let Ok((_, target)) =
+        if let Some(track_path) = source.track_relative_path.as_deref()
+            && crate::application::metadata_paths::is_metadata_managed_path(track_path)
+        {
+            let metadata_root = self.metadata_dir.as_deref()?;
+            let target =
+                crate::application::metadata_paths::resolve_existing_metadata_managed_file(
+                    metadata_root,
+                    track_path,
+                )
+                .await
+                .ok()?;
+            return self.validate_sidecar_target(target).await;
+        }
+        if let Ok((_, target)) =
             safe_danmaku_source_paths(&source.root_path, &source.relative_path).await
-        else {
-            return None;
-        };
+            && let Some(validated) = self.validate_sidecar_target(target).await
+        {
+            return Some(validated);
+        }
+        if let Some(metadata_root) = self.metadata_dir.as_deref()
+            && let Ok((_, logical_path)) =
+                crate::application::metadata_paths::metadata_managed_danmaku_path(
+                    metadata_root,
+                    &source.item_id,
+                    &source.source_id,
+                )
+            && let Ok(target) =
+                crate::application::metadata_paths::resolve_existing_metadata_managed_file(
+                    metadata_root,
+                    &logical_path,
+                )
+                .await
+        {
+            return self.validate_sidecar_target(target).await;
+        }
+        None
+    }
+
+    async fn validate_sidecar_target(
+        &self,
+        target: PathBuf,
+    ) -> Option<(PathBuf, DanmakuValidationKey)> {
         let Ok(metadata) = fs::symlink_metadata(&target).await else {
             return None;
         };

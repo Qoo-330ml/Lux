@@ -112,6 +112,7 @@ pub struct ReadyServices {
     scraper_resolver: ScraperResolver,
     scraper: ScraperProvider,
     collections: CollectionService,
+    playlists: crate::application::playlists::PlaylistService,
     global_collection_sync_worker: GlobalCollectionSyncWorker,
     catalog_outbox_workers: crate::application::catalog_read_model::CatalogOutboxWorkers,
     content_restriction_index_worker: Option<ContentRestrictionIndexWorker>,
@@ -255,6 +256,7 @@ impl ReadyAppState {
         plugins -> PluginService,
         emby_migration -> Arc<EmbyMigrationService>,
         collections -> CollectionService,
+        playlists -> crate::application::playlists::PlaylistService,
         people -> PeopleService,
         local_nfo -> LocalNfoMetadataStore,
         user_avatars -> UserAvatarService,
@@ -808,7 +810,8 @@ impl AppState {
             database.clone(),
             config_dir.clone(),
             network_proxy_url.clone(),
-        );
+        )
+        .with_metadata_dir(metadata_dir.clone());
         let emby_migration = Arc::new(EmbyMigrationService::new(
             database.clone(),
             plugins.clone(),
@@ -822,6 +825,8 @@ impl AppState {
             scraper_resolver.clone(),
         )
         .with_metadata_dir(metadata_dir.clone());
+        let playlists =
+            crate::application::playlists::PlaylistService::new(database.clone(), catalog.clone());
         let metadata_reidentify = MetadataReidentifyService::with_resolver_and_selection(
             database.clone(),
             scraper.clone(),
@@ -914,6 +919,7 @@ impl AppState {
         )));
         let danmaku = DanmakuService::new(database.clone())
             .with_plugins(plugins.clone())
+            .with_metadata_dir(metadata_dir.clone())
             .with_resource_metrics(resources.clone());
         let library_deletion = crate::application::library_deletion::LibraryDeletionService::new(
             database.clone(),
@@ -1058,6 +1064,7 @@ impl AppState {
             scraper_resolver,
             scraper,
             collections,
+            playlists,
             global_collection_sync_worker,
             catalog_outbox_workers,
             content_restriction_index_worker: None,

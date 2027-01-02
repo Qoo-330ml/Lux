@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
@@ -8,6 +8,11 @@ pub const METADATA_DIR: &str = "metadata";
 pub const LIBRARY_DIR: &str = "library";
 pub const PEOPLE_DIR: &str = "people";
 pub const PEOPLE_INDEX_DIR: &str = "index";
+pub const DANMAKU_DIR: &str = "danmaku";
+pub const SUBTITLES_DIR: &str = "subtitles";
+/// Portable logical prefix stored in `danmaku_tracks.relative_path` and
+/// `media_streams.external_path` for sidecars owned by `LUX_METADATA_DIR` (ADR-061 Phase 2).
+pub const METADATA_MANAGED_PATH_PREFIX: &str = "lux-metadata:";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MetadataObjectKind {
@@ -61,6 +66,176 @@ pub fn library_item_directory_at_root(
 pub(crate) fn item_relative_directory(item_id: &str) -> Result<PathBuf, MetadataPathError> {
     validate_component(item_id, "item ID")?;
     Ok(PathBuf::from(stable_shard(item_id)).join(item_id))
+}
+
+pub fn is_metadata_managed_path(stored_path: &str) -> bool {
+    stored_path.starts_with(METADATA_MANAGED_PATH_PREFIX)
+}
+
+/// Parses a `lux-metadata:<relative>` logical path and guarantees it stays relative with normal
+/// path components only (no leading slash, backslashes, `.`, or `..`).
+pub fn parse_metadata_managed_relative_path(stored_path: &str) -> Option<&Path> {
+    let relative = stored_path.strip_prefix(METADATA_MANAGED_PATH_PREFIX)?;
+    if relative.is_empty()
+        || relative.starts_with('/')
+        || relative.ends_with('/')
+        || relative.contains('\\')
+        || relative.contains('\0')
+    {
+        return None;
+    }
+    if relative
+        .split('/')
+        .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+    {
+        return None;
+    }
+    let path = Path::new(relative);
+    if path.is_absolute() {
+        return None;
+    }
+    let mut has_component = false;
+    for component in path.components() {
+        match component {
+            Component::Normal(_) => has_component = true,
+            _ => return None,
+        }
+    }
+    has_component.then_some(path)
+}
+
+/// Builds the on-disk target path inside `metadata_root` and the portable `lux-metadata:...`
+/// database path for a source-scoped danmaku XML sidecar (ADR-061 Phase 2).
+pub fn metadata_managed_danmaku_path(
+    metadata_root: &Path,
+    item_id: &str,
+    source_id: &str,
+) -> Result<(PathBuf, String), MetadataPathError> {
+    validate_component(item_id, "item ID")?;
+    validate_component(source_id, "source ID")?;
+    let shard = stable_shard(item_id);
+    let file_name = format!("{source_id}.xml");
+    let abs_path = metadata_root
+        .join(LIBRARY_DIR)
+        .join(&shard)
+        .join(item_id)
+        .join(DANMAKU_DIR)
+        .join(&file_name);
+    let logical_path = format!(
+        "{METADATA_MANAGED_PATH_PREFIX}{LIBRARY_DIR}/{shard}/{item_id}/{DANMAKU_DIR}/{file_name}"
+    );
+    Ok((abs_path, logical_path))
+}
+
+/// Builds the on-disk target path inside `metadata_root` and the portable `lux-metadata:...`
+/// database path for a source-scoped external subtitle sidecar (ADR-061 Phase 2).
+pub fn metadata_managed_subtitle_path(
+    metadata_root: &Path,
+    item_id: &str,
+    source_id: &str,
+    language: &str,
+    format: &str,
+    forced: bool,
+) -> Result<(PathBuf, String), MetadataPathError> {
+    validate_component(item_id, "item ID")?;
+    validate_component(source_id, "source ID")?;
+    validate_component(language, "subtitle language")?;
+    validate_component(format, "subtitle format")?;
+    let shard = stable_shard(item_id);
+    let file_name = if forced {
+        format!("{source_id}.{language}.forced.{format}")
+    } else {
+        format!("{source_id}.{language}.{format}")
+    };
+    let abs_path = metadata_root
+        .join(LIBRARY_DIR)
+        .join(&shard)
+        .join(item_id)
+        .join(SUBTITLES_DIR)
+        .join(&file_name);
+    let logical_path = format!(
+        "{METADATA_MANAGED_PATH_PREFIX}{LIBRARY_DIR}/{shard}/{item_id}/{SUBTITLES_DIR}/{file_name}"
+    );
+    Ok((abs_path, logical_path))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MetadataManagedFileError {
+    UnsafePath,
+    Missing,
+}
+
+/// Ensures `target_path`'s parent directory exists inside `metadata_root` without following any
+/// symlink outside `metadata_root`.
+pub(crate) async fn ensure_safe_metadata_write_target(
+    metadata_root: &Path,
+    target_path: &Path,
+) -> Result<(), std::io::Error> {
+    if let Ok(meta) = tokio::fs::symlink_metadata(metadata_root).await
+        && meta.file_type().is_symlink()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "metadata root must not be a symlink",
+        ));
+    }
+    tokio::fs::create_dir_all(metadata_root).await?;
+    let canonical_root = tokio::fs::canonicalize(metadata_root).await?;
+    let parent = target_path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "metadata target has no parent directory",
+        )
+    })?;
+    tokio::fs::create_dir_all(parent).await?;
+    let canonical_parent = tokio::fs::canonicalize(parent).await?;
+    if !canonical_parent.starts_with(&canonical_root) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "metadata target parent escapes metadata root",
+        ));
+    }
+    if let Ok(meta) = tokio::fs::symlink_metadata(target_path).await
+        && meta.file_type().is_symlink()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "metadata target must not be a symlink",
+        ));
+    }
+    Ok(())
+}
+
+/// Resolves an existing `lux-metadata:<relative>` file strictly inside `metadata_root`, rejecting
+/// symlinks, directories, and traversal paths.
+pub(crate) async fn resolve_existing_metadata_managed_file(
+    metadata_root: &Path,
+    stored_path: &str,
+) -> Result<PathBuf, MetadataManagedFileError> {
+    let relative = parse_metadata_managed_relative_path(stored_path)
+        .ok_or(MetadataManagedFileError::UnsafePath)?;
+    if let Ok(meta) = tokio::fs::symlink_metadata(metadata_root).await
+        && meta.file_type().is_symlink()
+    {
+        return Err(MetadataManagedFileError::UnsafePath);
+    }
+    let canonical_root = tokio::fs::canonicalize(metadata_root)
+        .await
+        .map_err(|_| MetadataManagedFileError::Missing)?;
+    let joined = canonical_root.join(relative);
+    let link_meta = tokio::fs::symlink_metadata(&joined)
+        .await
+        .map_err(|_| MetadataManagedFileError::Missing)?;
+    if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
+        return Err(MetadataManagedFileError::UnsafePath);
+    }
+    let canonical = tokio::fs::canonicalize(&joined)
+        .await
+        .map_err(|_| MetadataManagedFileError::Missing)?;
+    if !canonical.starts_with(&canonical_root) || canonical == canonical_root {
+        return Err(MetadataManagedFileError::UnsafePath);
+    }
+    Ok(canonical)
 }
 
 pub fn people_directory(
@@ -347,5 +522,33 @@ mod tests {
             super::people_index_directory_at_root(root),
             root.join("people").join("index")
         );
+    }
+
+    #[test]
+    fn metadata_managed_danmaku_and_subtitle_paths_are_portable_and_strictly_parsed() {
+        let root = std::path::Path::new("/mnt/metadata");
+        let (dm_abs, dm_logical) =
+            super::metadata_managed_danmaku_path(root, "item-1", "src-2").unwrap();
+        assert!(dm_abs.starts_with(root.join("library")));
+        assert!(dm_abs.ends_with("item-1/danmaku/src-2.xml"));
+        assert!(super::is_metadata_managed_path(&dm_logical));
+        let dm_rel = super::parse_metadata_managed_relative_path(&dm_logical).unwrap();
+        assert_eq!(root.join(dm_rel), dm_abs);
+
+        let (sub_abs, sub_logical) =
+            super::metadata_managed_subtitle_path(root, "item-1", "src-2", "zh-CN", "srt", true)
+                .unwrap();
+        assert!(sub_abs.ends_with("item-1/subtitles/src-2.zh-CN.forced.srt"));
+        let sub_rel = super::parse_metadata_managed_relative_path(&sub_logical).unwrap();
+        assert_eq!(root.join(sub_rel), sub_abs);
+
+        assert!(super::parse_metadata_managed_relative_path("movie.srt").is_none());
+        assert!(super::parse_metadata_managed_relative_path("lux-metadata:").is_none());
+        assert!(super::parse_metadata_managed_relative_path("lux-metadata:/etc/passwd").is_none());
+        assert!(
+            super::parse_metadata_managed_relative_path("lux-metadata:../escape.srt").is_none()
+        );
+        assert!(super::parse_metadata_managed_relative_path("lux-metadata:a/./b.srt").is_none());
+        assert!(super::parse_metadata_managed_relative_path("lux-metadata:a\\b.srt").is_none());
     }
 }

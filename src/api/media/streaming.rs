@@ -2149,28 +2149,59 @@ async fn serve_external_subtitle_file(
     headers: &HeaderMap,
     method: &Method,
     root_path: &str,
+    metadata_dir: Option<&std::path::Path>,
     external_path: &str,
     language: Option<String>,
 ) -> Response {
-    let relative = std::path::Path::new(external_path);
-    if relative.is_absolute()
-        || relative
-            .components()
-            .any(|component| matches!(component, Component::ParentDir))
-    {
-        return StatusCode::FORBIDDEN.into_response();
-    }
+    let (base_root, relative_path, reject_symlinks) =
+        if crate::application::metadata_paths::is_metadata_managed_path(external_path) {
+            let Some(relative) =
+                crate::application::metadata_paths::parse_metadata_managed_relative_path(
+                    external_path,
+                )
+            else {
+                return StatusCode::FORBIDDEN.into_response();
+            };
+            let Some(metadata_root) = metadata_dir else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            (metadata_root.to_path_buf(), relative.to_path_buf(), true)
+        } else {
+            let relative = std::path::Path::new(external_path);
+            if relative.is_absolute()
+                || relative
+                    .components()
+                    .any(|component| matches!(component, Component::ParentDir))
+            {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            (
+                std::path::PathBuf::from(root_path),
+                relative.to_path_buf(),
+                false,
+            )
+        };
     let is_head = method == Method::HEAD;
     let if_none_match = headers
         .get("if-none-match")
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
-    let root_path = root_path.to_owned();
-    let external_path = external_path.to_owned();
     let prepared = tokio::task::spawn_blocking(move || {
-        let root = std::fs::canonicalize(&root_path).map_err(|_| PreparedSubtitleError::Missing)?;
-        let path = std::fs::canonicalize(root.join(&external_path))
-            .map_err(|_| PreparedSubtitleError::Missing)?;
+        if reject_symlinks
+            && std::fs::symlink_metadata(&base_root).is_ok_and(|meta| meta.file_type().is_symlink())
+        {
+            return Err(PreparedSubtitleError::Forbidden);
+        }
+        let root = std::fs::canonicalize(&base_root).map_err(|_| PreparedSubtitleError::Missing)?;
+        let joined = root.join(&relative_path);
+        if reject_symlinks {
+            let link_meta =
+                std::fs::symlink_metadata(&joined).map_err(|_| PreparedSubtitleError::Missing)?;
+            if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
+                return Err(PreparedSubtitleError::Forbidden);
+            }
+        }
+        let path = std::fs::canonicalize(&joined).map_err(|_| PreparedSubtitleError::Missing)?;
         if !path.starts_with(&root) || path == root {
             return Err(PreparedSubtitleError::Forbidden);
         }
@@ -2439,6 +2470,7 @@ pub(in super::super) async fn serve_subtitle(
         headers,
         method,
         &subtitle.root_path,
+        state.metadata_dir.as_deref(),
         &subtitle.external_path,
         subtitle.language,
     )
@@ -2671,6 +2703,7 @@ mod streaming_tests {
             &HeaderMap::new(),
             &Method::GET,
             &root_str,
+            None,
             "../escape.vtt",
             None,
         )
@@ -2681,6 +2714,7 @@ mod streaming_tests {
             &HeaderMap::new(),
             &Method::GET,
             &root_str,
+            None,
             "movie.vtt",
             Some("eng".to_owned()),
         )
@@ -2699,6 +2733,7 @@ mod streaming_tests {
             &HeaderMap::new(),
             &Method::HEAD,
             &root_str,
+            None,
             "movie.vtt",
             None,
         )
@@ -2716,6 +2751,7 @@ mod streaming_tests {
             &inm,
             &Method::GET,
             &root_str,
+            None,
             "movie.vtt",
             Some("eng".to_owned()),
         )
@@ -2726,6 +2762,57 @@ mod streaming_tests {
             to_bytes(not_modified.into_body(), usize::MAX)
                 .await?
                 .is_empty()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn serve_external_subtitle_file_serves_metadata_managed_subtitles_and_rejects_escape()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let media_root = directory.path().join("media");
+        let metadata_root = directory.path().join("custom-metadata");
+        std::fs::create_dir_all(&media_root)?;
+        let (abs_path, logical_path) =
+            crate::application::metadata_paths::metadata_managed_subtitle_path(
+                &metadata_root,
+                "item-1",
+                "src-1",
+                "zh-CN",
+                "srt",
+                false,
+            )?;
+        std::fs::create_dir_all(abs_path.parent().expect("subtitle parent"))?;
+        let content = b"1\n00:00:01,000 --> 00:00:02,000\nHello\n";
+        std::fs::write(&abs_path, content)?;
+        let media_root_str = media_root.to_string_lossy().into_owned();
+
+        let escape = serve_external_subtitle_file(
+            &HeaderMap::new(),
+            &Method::GET,
+            &media_root_str,
+            Some(&metadata_root),
+            "lux-metadata:../escape.srt",
+            None,
+        )
+        .await;
+        assert_eq!(escape.status(), StatusCode::FORBIDDEN);
+
+        let full = serve_external_subtitle_file(
+            &HeaderMap::new(),
+            &Method::GET,
+            &media_root_str,
+            Some(&metadata_root),
+            &logical_path,
+            Some("zh-CN".to_owned()),
+        )
+        .await;
+        assert_eq!(full.status(), StatusCode::OK);
+        assert_eq!(full.headers()["content-type"], "text/plain; charset=utf-8");
+        assert_eq!(full.headers()["content-language"], "zh-CN");
+        assert_eq!(
+            to_bytes(full.into_body(), usize::MAX).await?.as_ref(),
+            content.as_slice()
         );
         Ok(())
     }

@@ -40,11 +40,19 @@ impl PluginService {
         self
     }
 
+    /// Overrides the resolved metadata root directory used for `METADATA_ONLY` / mirrored sidecars.
+    pub fn with_metadata_dir(mut self, metadata_dir: PathBuf) -> Self {
+        self.host_api_handler.set_metadata_dir(metadata_dir.clone());
+        self.metadata_dir = metadata_dir;
+        self
+    }
+
     pub(super) fn build_with_proxy(
         database: Database,
         config_dir: PathBuf,
         proxy_url: Option<String>,
     ) -> Self {
+        let metadata_dir = crate::application::metadata_paths::metadata_root(&config_dir);
         let bundled_plugins_dir = default_bundled_plugins_dir();
         let mut initial_catalog = PluginCatalog::discover(&config_dir.join("plugins"));
         initial_catalog.merge_builtin_plugins(builtin::builtin_plugins());
@@ -57,6 +65,7 @@ impl PluginService {
             task_tracker.clone(),
             runtime_cache.clone(),
         ));
+        host_api_handler.set_metadata_dir(metadata_dir.clone());
         let proxy_bypass = crate::application::settings::read_plugin_proxy_bypass(&config_dir);
         let supervisor = PluginSupervisor::new_with_shared_catalog(catalog.clone())
             .with_config_dir(config_dir.clone())
@@ -78,6 +87,7 @@ impl PluginService {
         Self {
             database,
             config_dir: config_dir.clone(),
+            metadata_dir,
             bundled_plugins_dir,
             proxy_url,
             catalog,

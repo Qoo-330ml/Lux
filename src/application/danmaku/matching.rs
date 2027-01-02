@@ -183,8 +183,10 @@ mod tests {
     fn title_matching_candidates_follow_configured_order() {
         let source = StoredDanmakuSource {
             source_id: "source-1".to_owned(),
+            item_id: "item-1".to_owned(),
             root_path: "/media".to_owned(),
             relative_path: "Show/Episode 01.mkv".to_owned(),
+            track_relative_path: None,
             item_type: Some("EPISODE".to_owned()),
             season_number: None,
             episode_number: None,
@@ -217,8 +219,10 @@ mod tests {
     fn structured_episode_numbers_take_precedence_over_filename_numbers() {
         let source = StoredDanmakuSource {
             source_id: "source-1".to_owned(),
+            item_id: "item-1".to_owned(),
             root_path: "/media".to_owned(),
             relative_path: "Show/Episode 01.mkv".to_owned(),
+            track_relative_path: None,
             item_type: Some("EPISODE".to_owned()),
             season_number: Some(2),
             episode_number: Some(3),
@@ -247,8 +251,10 @@ mod tests {
     fn episode_without_season_keeps_space_and_deduplicates_non_adjacent_candidates() {
         let source = StoredDanmakuSource {
             source_id: "source-1".to_owned(),
+            item_id: "item-1".to_owned(),
             root_path: "/media".to_owned(),
             relative_path: "Show/Episode 03.mkv".to_owned(),
+            track_relative_path: None,
             item_type: Some("EPISODE".to_owned()),
             season_number: None,
             episode_number: Some(3),

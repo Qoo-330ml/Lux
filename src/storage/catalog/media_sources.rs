@@ -1593,12 +1593,28 @@ impl Database {
         .map_err(self.sqlx_err())?;
         let preserve_external_streams = update.preserve_external_streams
             && !update.streams.iter().any(|stream| stream.is_external);
-        if !preserve_external_streams {
-            self.query("DELETE FROM media_streams WHERE media_source_id = ?")
-                .bind(update.source_id)
-                .execute(&mut **transaction)
-                .await
-                .map_err(self.sqlx_err())?;
+        let preserved_external: Vec<(String, i64)> = if !preserve_external_streams {
+            // Replace embedded and media-dir external streams while preserving any
+            // metadata-dir-managed (`lux-metadata:...`) external subtitles (ADR-061 Phase 2).
+            self.query(
+                "DELETE FROM media_streams
+                 WHERE media_source_id = ?
+                   AND (is_external = 0 OR external_path IS NULL OR external_path NOT LIKE 'lux-metadata:%')",
+            )
+            .bind(update.source_id)
+            .execute(&mut **transaction)
+            .await
+            .map_err(self.sqlx_err())?;
+            self.query_as(
+                "SELECT id, stream_index FROM media_streams
+                 WHERE media_source_id = ? AND is_external = 1
+                   AND external_path LIKE 'lux-metadata:%'
+                 ORDER BY stream_index ASC, id ASC",
+            )
+            .bind(update.source_id)
+            .fetch_all(&mut **transaction)
+            .await
+            .map_err(self.sqlx_err())?
         } else {
             // Preserve sidecar/external subtitle rows when a remote STRM probe or
             // mediainfo.json import only supplies embedded streams, and shift existing
@@ -1609,27 +1625,28 @@ impl Database {
                 .execute(&mut **transaction)
                 .await
                 .map_err(self.sqlx_err())?;
-            let max_embedded_index = update
+            self.query_as(
+                "SELECT id, stream_index FROM media_streams
+                 WHERE media_source_id = ? AND is_external = 1
+                 ORDER BY stream_index ASC, id ASC",
+            )
+            .bind(update.source_id)
+            .fetch_all(&mut **transaction)
+            .await
+            .map_err(self.sqlx_err())?
+        };
+        if !preserved_external.is_empty() {
+            let max_incoming_index = update
                 .streams
                 .iter()
                 .map(|stream| stream.stream_index)
                 .max()
                 .unwrap_or(-1);
-            let existing_external: Vec<(String, i64)> = self
-                .query_as(
-                    "SELECT id, stream_index FROM media_streams
-                     WHERE media_source_id = ? AND is_external = 1
-                     ORDER BY stream_index ASC, id ASC",
-                )
-                .bind(update.source_id)
-                .fetch_all(&mut **transaction)
-                .await
-                .map_err(self.sqlx_err())?;
-            let planned_moves: Vec<(String, i64, i64)> = existing_external
+            let planned_moves: Vec<(String, i64, i64)> = preserved_external
                 .into_iter()
                 .enumerate()
                 .map(|(offset, (external_id, current_index))| {
-                    let next_index = max_embedded_index.saturating_add(1 + offset as i64);
+                    let next_index = max_incoming_index.saturating_add(1 + offset as i64);
                     (external_id, current_index, next_index)
                 })
                 .collect();
@@ -2634,9 +2651,9 @@ mod tests {
             })
             .await?;
         let probe_queries = database.query_count();
-        // 1 UPDATE media_sources + 1 DELETE media_streams + 1 DELETE media_info_chapters
-        // + 2 chunked multi-row INSERTs = 5 queries (instead of 128).
-        assert_eq!(probe_queries, 5);
+        // 1 UPDATE media_sources + 1 DELETE media_streams + 1 SELECT preserved metadata subtitles
+        // + 1 DELETE media_info_chapters + 2 chunked multi-row INSERTs = 6 queries (instead of 128).
+        assert_eq!(probe_queries, 6);
 
         let stored: Vec<(i64, i64, Option<String>)> = sqlx::query_as(
             "SELECT chapter_index, start_position_ticks, name
@@ -2681,7 +2698,7 @@ mod tests {
                 preserve_external_streams: false,
             })
             .await?;
-        assert_eq!(database.query_count(), 4);
+        assert_eq!(database.query_count(), 5);
 
         let replaced: Vec<(i64, i64, Option<String>)> = sqlx::query_as(
             "SELECT chapter_index, start_position_ticks, name
@@ -3063,9 +3080,10 @@ mod tests {
 
         database.reset_query_count();
         database.save_media_probe_batch(&updates, &failures).await?;
-        // Per ready source: UPDATE media_sources + DELETE media_streams + 1 batched INSERT = 3 queries (x2 = 6)
-        // Plus 1 UPDATE media_sources for the failure = 7 queries in one transaction.
-        assert_eq!(database.query_count(), 7);
+        // Per ready source: UPDATE media_sources + DELETE media_streams
+        // + SELECT preserved metadata subtitles + 1 batched INSERT = 4 queries (x2 = 8)
+        // Plus 1 UPDATE media_sources for the failure = 9 queries in one transaction.
+        assert_eq!(database.query_count(), 9);
 
         let statuses: Vec<(String, String, Option<String>)> = sqlx::query_as(
             "SELECT id, probe_status, probe_error FROM media_sources

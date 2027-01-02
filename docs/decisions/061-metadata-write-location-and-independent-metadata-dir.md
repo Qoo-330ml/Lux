@@ -47,11 +47,18 @@ ADR-014 建立了 `<config_dir>/metadata` 目录用于统一存放人物与 Lux 
   - 读图服务与封面服务统一放行 `metadata_root`；删除托管在 `metadata_root` 中的图片直接删除该文件与数据库记录。
 - **FFmpeg 本地截图**：
   - `METADATA_ONLY` 下仍只读读取视频源，但临时文件与最终成品均落在 `<metadata_root>/library/<shard>/<item_id>/` 中并原子重命名，不写入媒体目录或系统临时目录。
-- **弹幕 XML 与外挂字幕（Phase 2）**：
-  - 弹幕与插件外挂字幕当前以相对媒体根路径存储，保留在 Phase 2 统一扩展其存储与播放读取契约，不阻塞 Phase 1 交付。
+- **弹幕 XML 与外挂字幕（Phase 2，已落地）**：
+  - 复用既有 `danmaku_tracks.relative_path` 与 `media_streams.external_path` 列（零数据库迁移），采用可移植逻辑路径前缀 `lux-metadata:` 表示元数据目录托管文件：
+    - 弹幕 XML：`lux-metadata:library/<shard>/<item_id>/danmaku/<source_id>.xml`
+    - 外挂字幕：`lux-metadata:library/<shard>/<item_id>/subtitles/<source_id>.<language>[.forced].<format>`
+  - `LUX_METADATA_DIR` 迁移或重挂载路径后，数据库中的 `lux-metadata:` 记录无需重写即可继续解析。
+  - 弹幕自动批量匹配、管理员手动匹配、插件 RPC `host.sidecar.writeDanmaku` 均遵循 `metadataWriteTarget`：`METADATA_ONLY` 下仅原子写入 `<metadata_root>` 且绝不触碰媒体目录；非覆盖模式仍遵守本地优先（媒体目录只读 `.xml` 优先复用并跳过远程匹配）；`MEDIA_DIR_AND_METADATA` 下写入媒体目录并尽力镜像到 `<metadata_root>`。
+  - 弹幕回放（Web API 与 Emby `/api/danmu/*`）与管理员删除（`delete_for_source`）统一支持 `lux-metadata:` 路径与常规媒体目录旁车，严格校验 canonical 路径在 `<metadata_root>` 内且拒绝符号链接与路径穿越。
+  - 管理员 Web 字幕下载、Emby P1 远程字幕下载/上传与插件 RPC `host.sidecar.writeSubtitle` 共享统一写入口 `write_item_subtitle_sidecar`，全面遵循 `metadataWriteTarget`；字幕流式返回（`serve_subtitle` / `serve_external_subtitle_file`）安全解析 `lux-metadata:` 路径。
+  - 本地 `ffprobe` 更新流信息（`save_media_probe_in_transaction`）在 `preserve_external_streams == false` 时显式保留 `is_external = 1 AND external_path LIKE 'lux-metadata:%'` 的托管外挂字幕，并自动重排 `stream_index` 避免冲突。
 
 ## 后果
 
-- `:ro` 挂载的网盘媒体库可端到端完成扫描、自动/手动刮削、海报与背景图下载、手动编辑、FFmpeg 本地截图和定时评分同步，且零写入媒体目录。
-- 用户可将 `/metadata` 独立挂载至大容量存储卷，同时保持 `/config` 精简。
-- 选择 `METADATA_ONLY` 时元数据仅保存在数据目录（按 Lux 内部条目 ID 组织），备份与迁移需同时包含配置目录与元数据目录；Web 管理界面须给出明确提示。
+- `:ro` 挂载的网盘媒体库可端到端完成扫描、自动/手动刮削、海报与背景图下载、手动编辑、FFmpeg 本地截图、定时评分同步、弹幕匹配/回放/删除以及外挂字幕下载/上传/播放，且零写入媒体目录。
+- 用户可将 `/metadata` 独立挂载至大容量存储卷，同时保持 `/config` 精简；`lux-metadata:` 逻辑路径确保迁移 `LUX_METADATA_DIR` 时弹幕与外挂字幕索引保持有效。
+- 选择 `METADATA_ONLY` 时元数据、弹幕与外挂字幕仅保存在数据目录（按 Lux 内部条目 ID 组织），备份与迁移需同时包含配置目录与元数据目录；Web 管理界面须给出明确提示。

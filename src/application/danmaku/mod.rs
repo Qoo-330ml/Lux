@@ -44,7 +44,7 @@ use crate::{
     observability::resources::ResourceMetrics,
     storage::Database,
 };
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 /// Danmaku application service.
 ///
@@ -54,6 +54,7 @@ use std::sync::Arc;
 pub struct DanmakuService {
     database: Database,
     plugins: Option<PluginService>,
+    metadata_dir: Option<PathBuf>,
     resources: ResourceMetrics,
     validation_cache: Arc<sidecar::DanmakuValidationCache>,
     plugin_concurrency: Arc<tokio::sync::Semaphore>,
@@ -67,6 +68,7 @@ impl DanmakuService {
         Self {
             database,
             plugins: None,
+            metadata_dir: None,
             resources: ResourceMetrics::new(),
             validation_cache: Arc::new(sidecar::DanmakuValidationCache::default()),
             plugin_concurrency: Arc::new(tokio::sync::Semaphore::new(
@@ -82,6 +84,11 @@ impl DanmakuService {
 
     pub fn with_plugins(mut self, plugins: PluginService) -> Self {
         self.plugins = Some(plugins);
+        self
+    }
+
+    pub fn with_metadata_dir(mut self, metadata_dir: PathBuf) -> Self {
+        self.metadata_dir = Some(metadata_dir);
         self
     }
 

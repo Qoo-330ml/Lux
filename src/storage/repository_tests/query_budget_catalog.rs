@@ -4212,9 +4212,10 @@ async fn media_probe_streams_are_replaced_in_bounded_batches() {
         })
         .await
         .expect("save probe result");
-    // 1 UPDATE media_sources + 1 DELETE media_streams + 3 batched INSERTs (205 / 75);
-    // empty chapters intentionally preserves existing rows without issuing a chapter DELETE.
-    assert_eq!(database.query_count(), 5);
+    // 1 UPDATE media_sources + 1 DELETE media_streams + 1 SELECT preserved metadata-dir external
+    // subtitles + 3 batched INSERTs (205 / 75); empty chapters intentionally preserves existing
+    // rows without issuing a chapter DELETE.
+    assert_eq!(database.query_count(), 6);
 
     let stored_indices: Vec<i64> = sqlx::query_scalar(
         "SELECT stream_index FROM media_streams
@@ -4283,7 +4284,7 @@ async fn media_probe_streams_are_replaced_in_bounded_batches() {
             .await
             .is_err()
     );
-    assert_eq!(database.query_count(), 5);
+    assert_eq!(database.query_count(), 6);
     let retained_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM media_streams WHERE media_source_id = 'probe-batch-source'",
     )
@@ -4329,8 +4330,9 @@ async fn media_probe_streams_are_replaced_in_bounded_batches() {
         })
         .await
         .expect("save probe result with no streams");
-    // 1 UPDATE media_sources + 1 DELETE media_streams (empty chapters preserves existing rows).
-    assert_eq!(database.query_count(), 2);
+    // 1 UPDATE media_sources + 1 DELETE media_streams + 1 SELECT preserved metadata-dir external
+    // subtitles (empty chapters preserves existing rows).
+    assert_eq!(database.query_count(), 3);
     let empty_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM media_streams WHERE media_source_id = 'probe-batch-source'",
     )
@@ -4487,6 +4489,52 @@ async fn save_media_probe_preserves_and_reindexes_external_subtitles_without_col
             (0, 0, None),
             (1, 1, Some("movie.zh.srt".to_owned())),
             (2, 1, Some("movie.en.srt".to_owned())),
+        ]
+    );
+
+    // Local-file probe (`preserve_external_streams: false`) replaces media-dir external subtitles
+    // while preserving metadata-dir-managed (`lux-metadata:...`) subtitles and reindexing them
+    // cleanly past the newly probed streams (ADR-061 Phase 2).
+    let managed_path =
+        "lux-metadata:library/aa/strm-preserve-item/subtitles/strm-preserve-source.zh-CN.srt";
+    sqlx::query(
+        "INSERT INTO media_streams (
+             id, media_source_id, stream_index, stream_type, codec, language, external_path, is_external
+         ) VALUES ('ext-managed', 'strm-preserve-source', 3, 'SUBTITLE', 'srt', 'zh-CN', ?, 1)",
+    )
+    .bind(managed_path)
+    .execute(database.pool())
+    .await
+    .expect("seed metadata-managed subtitle");
+    database
+        .save_media_probe(MediaProbeUpdate {
+            source_id: "strm-preserve-source",
+            container: Some("mkv"),
+            source_size: Some(1024),
+            duration_ticks: Some(10_000_000),
+            bitrate: Some(2_000_000),
+            streams: &embedded_three,
+            chapters: &[],
+            preserve_external_streams: false,
+        })
+        .await
+        .expect("preserve metadata-managed subtitles on local re-probe");
+    let after_local_probe: Vec<(i64, i64, Option<String>)> = sqlx::query_as(
+        "SELECT stream_index, is_external, external_path
+         FROM media_streams
+         WHERE media_source_id = 'strm-preserve-source'
+         ORDER BY stream_index ASC",
+    )
+    .fetch_all(database.pool())
+    .await
+    .expect("read streams after local probe");
+    assert_eq!(
+        after_local_probe,
+        vec![
+            (0, 0, None),
+            (1, 0, None),
+            (2, 0, None),
+            (3, 1, Some(managed_path.to_owned())),
         ]
     );
 

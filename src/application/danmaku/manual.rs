@@ -217,17 +217,57 @@ impl DanmakuService {
         if is_user_sidecar && !confirm_user_sidecar {
             return Err(DanmakuServiceError::UserSidecarConfirmationRequired);
         }
-        match safe_danmaku_source_paths(&tracked.root_path, &tracked.relative_path).await {
-            Ok((_, sidecar_path)) => {
-                self.remove_sidecar_file(&sidecar_path).await?;
+        if crate::application::metadata_paths::is_metadata_managed_path(
+            &tracked.track_relative_path,
+        ) {
+            let metadata_root = self
+                .metadata_dir
+                .as_deref()
+                .ok_or(DanmakuServiceError::InvalidSidecarPath)?;
+            match crate::application::metadata_paths::resolve_existing_metadata_managed_file(
+                metadata_root,
+                &tracked.track_relative_path,
+            )
+            .await
+            {
+                Ok(sidecar_path) => {
+                    self.remove_sidecar_file(&sidecar_path).await?;
+                }
+                Err(crate::application::metadata_paths::MetadataManagedFileError::UnsafePath) => {
+                    return Err(DanmakuServiceError::InvalidSidecarPath);
+                }
+                Err(crate::application::metadata_paths::MetadataManagedFileError::Missing) => {}
             }
-            // The path is unsafe: refuse and keep everything as it is.
-            Err(DanmakuSourcePathError::UnsafePath) => {
-                return Err(DanmakuServiceError::InvalidSidecarPath);
+        } else {
+            match safe_danmaku_source_paths(&tracked.root_path, &tracked.relative_path).await {
+                Ok((_, sidecar_path)) => {
+                    self.remove_sidecar_file(&sidecar_path).await?;
+                }
+                // The path is unsafe: refuse and keep everything as it is.
+                Err(DanmakuSourcePathError::UnsafePath) => {
+                    return Err(DanmakuServiceError::InvalidSidecarPath);
+                }
+                // The media file (or its root) is gone, so no file can be proven safe to unlink;
+                // the registration itself can still be cleaned up.
+                Err(DanmakuSourcePathError::Missing) => {}
             }
-            // The media file (or its root) is gone, so no file can be proven safe to unlink; the
-            // registration itself can still be cleaned up.
-            Err(DanmakuSourcePathError::Missing) => {}
+            // Best-effort cleanup of any mirrored copy in metadata_dir (MEDIA_DIR_AND_METADATA).
+            if let Some(metadata_root) = self.metadata_dir.as_deref()
+                && let Ok((_, logical_path)) =
+                    crate::application::metadata_paths::metadata_managed_danmaku_path(
+                        metadata_root,
+                        &tracked.item_id,
+                        &tracked.source_id,
+                    )
+                && let Ok(mirror_path) =
+                    crate::application::metadata_paths::resolve_existing_metadata_managed_file(
+                        metadata_root,
+                        &logical_path,
+                    )
+                    .await
+            {
+                let _ = self.remove_sidecar_file(&mirror_path).await;
+            }
         }
         self.database
             .delete_danmaku_track(&tracked.source_id)
@@ -335,8 +375,10 @@ mod tests {
     fn source(item_type: &str) -> StoredDanmakuSource {
         StoredDanmakuSource {
             source_id: "source-1".to_owned(),
+            item_id: "item-1".to_owned(),
             root_path: "/media".to_owned(),
             relative_path: "Show/Episode 01.mkv".to_owned(),
+            track_relative_path: None,
             item_type: Some(item_type.to_owned()),
             season_number: Some(1),
             episode_number: Some(1),

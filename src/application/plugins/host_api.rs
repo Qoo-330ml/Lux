@@ -1059,6 +1059,7 @@ pub(crate) struct PluginHostApiHandler {
     catalog: Arc<RwLock<Arc<PluginCatalog>>>,
     task_tracker: Arc<PluginTaskTracker>,
     runtime_cache: Arc<RwLock<super::PluginRuntimeCache>>,
+    metadata_dir: Arc<std::sync::RwLock<Option<PathBuf>>>,
     strm_scan_trigger: Arc<std::sync::RwLock<Option<Arc<dyn HostStrmScanTrigger>>>>,
     metadata_searcher: Arc<std::sync::RwLock<Option<Arc<dyn HostMetadataSearcher>>>>,
     user_lifecycle: Arc<std::sync::RwLock<Option<Arc<dyn HostUserLifecycleBridge>>>>,
@@ -1079,6 +1080,7 @@ impl PluginHostApiHandler {
             catalog,
             task_tracker,
             runtime_cache,
+            metadata_dir: Arc::new(std::sync::RwLock::new(None)),
             strm_scan_trigger: Arc::new(std::sync::RwLock::new(None)),
             metadata_searcher: Arc::new(std::sync::RwLock::new(None)),
             user_lifecycle: Arc::new(std::sync::RwLock::new(None)),
@@ -1086,6 +1088,19 @@ impl PluginHostApiHandler {
             runtime_config_reader: Arc::new(std::sync::RwLock::new(None)),
             hexgate: Arc::new(std::sync::RwLock::new(None)),
         }
+    }
+
+    pub(crate) fn set_metadata_dir(&self, metadata_dir: PathBuf) {
+        if let Ok(mut guard) = self.metadata_dir.write() {
+            *guard = Some(metadata_dir);
+        }
+    }
+
+    fn metadata_dir(&self) -> Option<PathBuf> {
+        self.metadata_dir
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
     }
 
     pub(crate) fn set_strm_scan_trigger(&self, trigger: Option<Arc<dyn HostStrmScanTrigger>>) {
@@ -1618,8 +1633,10 @@ impl PluginHostApiHandler {
         params: Value,
     ) -> Result<Value, PluginRpcError> {
         let request: HostSidecarWriteSubtitleRequest = parse_params(params)?;
+        let metadata_dir = self.metadata_dir();
         let written = write_item_subtitle_sidecar(
             &self.database,
+            metadata_dir.as_deref(),
             SubtitleSidecarWriteInput {
                 item_id: &request.item_id,
                 media_source_id: None,
@@ -1669,8 +1686,56 @@ impl PluginHostApiHandler {
                 rpc_error("HOST_NOT_FOUND", "media item has no writable media source")
             })?;
 
-        let (sidecar_abs, sidecar_rel) =
-            resolve_safe_danmaku_sidecar_path(&source.root_path, &source.relative_path).await?;
+        let write_target = crate::application::metadata_writeback::item_metadata_write_target(
+            &self.database,
+            item_id,
+        )
+        .await
+        .map_err(|_| {
+            rpc_error(
+                "HOST_STORAGE_ERROR",
+                "failed to resolve metadata write target",
+            )
+        })?;
+        let metadata_dir = self.metadata_dir();
+
+        let (sidecar_abs, sidecar_rel, mirror_path) = if write_target.is_metadata_only() {
+            let _ = resolve_safe_media_root_and_parent(&source.root_path, &source.relative_path)
+                .await?;
+            let metadata_root = metadata_dir.as_deref().ok_or_else(|| {
+                rpc_error("HOST_IO_ERROR", "metadata directory is not configured")
+            })?;
+            let (abs, logical) = crate::application::metadata_paths::metadata_managed_danmaku_path(
+                metadata_root,
+                item_id,
+                &source.source_id,
+            )
+            .map_err(|_| rpc_error("HOST_UNSAFE_PATH", "danmaku metadata path is invalid"))?;
+            crate::application::metadata_paths::ensure_safe_metadata_write_target(
+                metadata_root,
+                &abs,
+            )
+            .await
+            .map_err(|_| rpc_error("HOST_IO_ERROR", "failed to prepare danmaku metadata path"))?;
+            (abs, logical, None)
+        } else {
+            let (abs, rel) =
+                resolve_safe_danmaku_sidecar_path(&source.root_path, &source.relative_path).await?;
+            let mirror = if write_target.mirrors_to_metadata_dir() {
+                metadata_dir.as_deref().and_then(|root| {
+                    crate::application::metadata_paths::metadata_managed_danmaku_path(
+                        root,
+                        item_id,
+                        &source.source_id,
+                    )
+                    .ok()
+                    .map(|(mirror_abs, _)| (root.to_path_buf(), mirror_abs))
+                })
+            } else {
+                None
+            };
+            (abs, rel, mirror)
+        };
 
         atomic_write_danmaku_xml(&sidecar_abs, bytes, request.overwrite)
             .await
@@ -1690,6 +1755,16 @@ impl PluginHostApiHandler {
                     rpc_error("HOST_IO_ERROR", "failed to write danmaku sidecar")
                 }
             })?;
+        if let Some((metadata_root, mirror_abs)) = mirror_path
+            && crate::application::metadata_paths::ensure_safe_metadata_write_target(
+                &metadata_root,
+                &mirror_abs,
+            )
+            .await
+            .is_ok()
+        {
+            let _ = atomic_write_danmaku_xml(&mirror_abs, bytes, true).await;
+        }
 
         let digest = fingerprint(bytes);
         let track_id = Uuid::now_v7().to_string();
@@ -3491,6 +3566,7 @@ impl SubtitleSidecarWriteError {
 
 pub(crate) async fn write_item_subtitle_sidecar(
     database: &Database,
+    metadata_dir: Option<&Path>,
     input: SubtitleSidecarWriteInput<'_>,
 ) -> Result<HostSidecarWriteSubtitleResult, SubtitleSidecarWriteError> {
     let item_id = validate_id("itemId", input.item_id)
@@ -3530,19 +3606,73 @@ pub(crate) async fn write_item_subtitle_sidecar(
             "media item has no writable media source",
         ))?;
 
-    let (sidecar_abs, sidecar_rel) = resolve_safe_subtitle_sidecar_path(
-        &source.root_path,
-        &source.relative_path,
-        &language,
-        &format,
-        input.is_forced,
-    )
-    .await
-    .map_err(|err| match err.code.as_str() {
-        "HOST_IO_ERROR" => SubtitleSidecarWriteError::Io(err.message),
-        "INVALID_PARAMS" => SubtitleSidecarWriteError::InvalidParams(err.message),
-        _ => SubtitleSidecarWriteError::UnsafePath(err.message),
-    })?;
+    let write_target =
+        crate::application::metadata_writeback::item_metadata_write_target(database, item_id)
+            .await
+            .map_err(|_| {
+                SubtitleSidecarWriteError::Storage("failed to resolve metadata write target")
+            })?;
+
+    let (sidecar_abs, sidecar_rel, mirror_path) = if write_target.is_metadata_only() {
+        resolve_safe_media_root_and_parent(&source.root_path, &source.relative_path)
+            .await
+            .map_err(|err| match err.code.as_str() {
+                "HOST_IO_ERROR" => SubtitleSidecarWriteError::Io(err.message),
+                "INVALID_PARAMS" => SubtitleSidecarWriteError::InvalidParams(err.message),
+                _ => SubtitleSidecarWriteError::UnsafePath(err.message),
+            })?;
+        let metadata_root = metadata_dir.ok_or_else(|| {
+            SubtitleSidecarWriteError::Io("metadata directory is not configured".to_owned())
+        })?;
+        let (abs, logical) = crate::application::metadata_paths::metadata_managed_subtitle_path(
+            metadata_root,
+            item_id,
+            &source.source_id,
+            &language,
+            &format,
+            input.is_forced,
+        )
+        .map_err(|_| {
+            SubtitleSidecarWriteError::UnsafePath("subtitle metadata path is invalid".to_owned())
+        })?;
+        crate::application::metadata_paths::ensure_safe_metadata_write_target(metadata_root, &abs)
+            .await
+            .map_err(|_| {
+                SubtitleSidecarWriteError::Io("failed to prepare subtitle metadata path".to_owned())
+            })?;
+        (abs, logical, None)
+    } else {
+        let (abs, rel) = resolve_safe_subtitle_sidecar_path(
+            &source.root_path,
+            &source.relative_path,
+            &language,
+            &format,
+            input.is_forced,
+        )
+        .await
+        .map_err(|err| match err.code.as_str() {
+            "HOST_IO_ERROR" => SubtitleSidecarWriteError::Io(err.message),
+            "INVALID_PARAMS" => SubtitleSidecarWriteError::InvalidParams(err.message),
+            _ => SubtitleSidecarWriteError::UnsafePath(err.message),
+        })?;
+        let mirror = if write_target.mirrors_to_metadata_dir() {
+            metadata_dir.and_then(|root| {
+                crate::application::metadata_paths::metadata_managed_subtitle_path(
+                    root,
+                    item_id,
+                    &source.source_id,
+                    &language,
+                    &format,
+                    input.is_forced,
+                )
+                .ok()
+                .map(|(mirror_abs, _)| (root.to_path_buf(), mirror_abs))
+            })
+        } else {
+            None
+        };
+        (abs, rel, mirror)
+    };
 
     let bytes = input.content.as_bytes();
     write_file_atomically(
@@ -3571,6 +3701,27 @@ pub(crate) async fn write_item_subtitle_sidecar(
             SubtitleSidecarWriteError::Io("failed to write subtitle sidecar".to_owned())
         }
     })?;
+    if let Some((metadata_root, mirror_abs)) = mirror_path
+        && crate::application::metadata_paths::ensure_safe_metadata_write_target(
+            &metadata_root,
+            &mirror_abs,
+        )
+        .await
+        .is_ok()
+    {
+        let _ = write_file_atomically(
+            &mirror_abs,
+            bytes,
+            AtomicWriteOptions {
+                temp_suffix: "subtitle.tmp",
+                reject_symlink_target: true,
+                overwrite: true,
+                private_mode_0600: false,
+                require_parent_and_name: true,
+            },
+        )
+        .await;
+    }
 
     let codec = subtitle_codec_for_format(&format);
     let stream_index = database
@@ -4810,6 +4961,224 @@ mod strm_and_metadata_host_api_tests {
             .expect_err("out-of-range expiresAt must fail before calling bridge");
         assert_eq!(err.code, "INVALID_PARAMS");
         assert_eq!(bridge.create_calls.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn metadata_only_writes_plugin_subtitle_and_danmaku_to_custom_metadata_dir_on_readonly_media()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::application::{
+            metadata_paths::{is_metadata_managed_path, resolve_existing_metadata_managed_file},
+            metadata_writeback::MetadataWriteTarget,
+            plugin_protocol::{
+                HOST_API_SIDECAR_DANMAKU_WRITE, HOST_API_SIDECAR_SUBTITLE_WRITE,
+                HostSidecarWriteDanmakuResult,
+            },
+            settings::MediaStrategySettings,
+        };
+
+        #[cfg(unix)]
+        struct RestoreModeOnDrop(PathBuf);
+        #[cfg(unix)]
+        impl Drop for RestoreModeOnDrop {
+            fn drop(&mut self) {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        let plugin_id = "org.example.sidecar-ro";
+        let (tmp, media_root, library_id, handler, _, _) = setup_host_api_fixture(
+            plugin_id,
+            &[
+                HOST_API_SIDECAR_SUBTITLE_WRITE,
+                HOST_API_SIDECAR_DANMAKU_WRITE,
+            ],
+            &[
+                HOST_API_SIDECAR_SUBTITLE_WRITE,
+                HOST_API_SIDECAR_DANMAKU_WRITE,
+            ],
+        )
+        .await?;
+
+        let custom_metadata_dir = tmp.path().join("custom-metadata");
+        tokio::fs::create_dir_all(&custom_metadata_dir).await?;
+        handler.set_metadata_dir(custom_metadata_dir.clone());
+
+        let strategy_json = serde_json::to_string(&MediaStrategySettings {
+            metadata_write_target: Some(MetadataWriteTarget::MetadataOnly.as_str().to_owned()),
+            ..MediaStrategySettings::default()
+        })?;
+        sqlx::query("UPDATE libraries SET media_strategy_json = ? WHERE id = ?")
+            .bind(&strategy_json)
+            .bind(library_id.to_string())
+            .execute(handler.database.pool())
+            .await?;
+
+        let root_id: String =
+            sqlx::query_scalar("SELECT id FROM library_roots WHERE library_id = ?")
+                .bind(library_id.to_string())
+                .fetch_one(handler.database.pool())
+                .await?;
+        tokio::fs::write(media_root.join("Movie.mkv"), b"video").await?;
+        sqlx::query(
+            "INSERT INTO filesystem_entries (
+                 id, library_root_id, relative_path, entry_kind, size, modified_at,
+                 last_seen_generation, is_missing
+             ) VALUES ('ro-entry-1', ?, 'Movie.mkv', 'FILE', 5, 1, 'g1', 0)",
+        )
+        .bind(&root_id)
+        .execute(handler.database.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO media_items (
+                 id, library_id, item_type, title, sort_title, identification_status,
+                 has_available_source
+             ) VALUES ('ro-item-1', ?, 'MOVIE', 'Readonly Movie', 'readonly movie',
+                       'LOCAL_CONFIRMED', 1)",
+        )
+        .bind(library_id.to_string())
+        .execute(handler.database.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO media_sources (id, item_id, source_kind, filesystem_entry_id, is_default)
+             VALUES ('ro-source-1', 'ro-item-1', 'LOCAL_FILE', 'ro-entry-1', 1)",
+        )
+        .execute(handler.database.pool())
+        .await?;
+
+        #[cfg(unix)]
+        let _restore_guard = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&media_root, std::fs::Permissions::from_mode(0o555))?;
+            RestoreModeOnDrop(media_root.clone())
+        };
+
+        // 1. Subtitle write via host.sidecar.writeSubtitle goes to custom_metadata_dir.
+        let subtitle_v1 = "1\n00:00:01,000 --> 00:00:03,000\n你好世界\n";
+        let sub_written: HostSidecarWriteSubtitleResult = serde_json::from_value(
+            handler
+                .dispatch(
+                    plugin_id,
+                    HOST_SIDECAR_WRITE_SUBTITLE_METHOD,
+                    json!({
+                        "itemId": "ro-item-1",
+                        "language": "zh-CN",
+                        "format": "srt",
+                        "content": subtitle_v1,
+                        "overwrite": false
+                    }),
+                )
+                .await
+                .expect("subtitle write in METADATA_ONLY must succeed on :ro media"),
+        )?;
+        assert!(sub_written.ok);
+        assert_eq!(sub_written.media_source_id, "ro-source-1");
+        let external_path: String = sqlx::query_scalar(
+            "SELECT external_path FROM media_streams
+             WHERE media_source_id = 'ro-source-1' AND stream_index = ?",
+        )
+        .bind(sub_written.stream_index)
+        .fetch_one(handler.database.pool())
+        .await?;
+        assert!(is_metadata_managed_path(&external_path));
+        assert!(external_path.ends_with("/subtitles/ro-source-1.zh-cn.srt"));
+        let resolved_sub =
+            resolve_existing_metadata_managed_file(&custom_metadata_dir, &external_path)
+                .await
+                .expect("written subtitle should resolve inside custom metadata dir");
+        assert_eq!(tokio::fs::read_to_string(&resolved_sub).await?, subtitle_v1);
+
+        // overwrite=false conflicts, overwrite=true updates.
+        let sub_conflict = handler
+            .dispatch(
+                plugin_id,
+                HOST_SIDECAR_WRITE_SUBTITLE_METHOD,
+                json!({
+                    "itemId": "ro-item-1",
+                    "language": "zh-CN",
+                    "format": "srt",
+                    "content": "1\n00:00:01,000 --> 00:00:02,000\nupdated\n",
+                    "overwrite": false
+                }),
+            )
+            .await
+            .expect_err("duplicate subtitle without overwrite must conflict");
+        assert_eq!(sub_conflict.code, "HOST_CONFLICT");
+
+        let subtitle_v2 = "1\n00:00:01,000 --> 00:00:04,000\n更新后的字幕\n";
+        let _: HostSidecarWriteSubtitleResult = serde_json::from_value(
+            handler
+                .dispatch(
+                    plugin_id,
+                    HOST_SIDECAR_WRITE_SUBTITLE_METHOD,
+                    json!({
+                        "itemId": "ro-item-1",
+                        "language": "zh-CN",
+                        "format": "srt",
+                        "content": subtitle_v2,
+                        "overwrite": true
+                    }),
+                )
+                .await
+                .expect("subtitle overwrite=true must succeed"),
+        )?;
+        assert_eq!(tokio::fs::read_to_string(&resolved_sub).await?, subtitle_v2);
+
+        // 2. Danmaku write via host.sidecar.writeDanmaku goes to custom_metadata_dir.
+        let danmaku_xml = r#"<i><d p="1.5,1,25,16777215,0,0,0,0">plugin danmaku</d></i>"#;
+        let danmaku_written: HostSidecarWriteDanmakuResult = serde_json::from_value(
+            handler
+                .dispatch(
+                    plugin_id,
+                    HOST_SIDECAR_WRITE_DANMAKU_METHOD,
+                    json!({
+                        "itemId": "ro-item-1",
+                        "xml": danmaku_xml,
+                        "overwrite": false
+                    }),
+                )
+                .await
+                .expect("danmaku write in METADATA_ONLY must succeed on :ro media"),
+        )?;
+        assert!(danmaku_written.ok);
+        let track_rel: String = sqlx::query_scalar(
+            "SELECT relative_path FROM danmaku_tracks WHERE media_source_id = 'ro-source-1'",
+        )
+        .fetch_one(handler.database.pool())
+        .await?;
+        assert!(is_metadata_managed_path(&track_rel));
+        assert!(track_rel.ends_with("/danmaku/ro-source-1.xml"));
+        let resolved_danmaku =
+            resolve_existing_metadata_managed_file(&custom_metadata_dir, &track_rel)
+                .await
+                .expect("written danmaku should resolve inside custom metadata dir");
+        assert_eq!(
+            tokio::fs::read_to_string(&resolved_danmaku).await?,
+            danmaku_xml
+        );
+
+        let danmaku_conflict = handler
+            .dispatch(
+                plugin_id,
+                HOST_SIDECAR_WRITE_DANMAKU_METHOD,
+                json!({
+                    "itemId": "ro-item-1",
+                    "xml": danmaku_xml,
+                    "overwrite": false
+                }),
+            )
+            .await
+            .expect_err("duplicate danmaku without overwrite must conflict");
+        assert_eq!(danmaku_conflict.code, "HOST_CONFLICT");
+
+        // 3. Media directory remained completely untouched (only Movie.mkv exists).
+        let mut entries = tokio::fs::read_dir(&media_root).await?;
+        let mut names = Vec::new();
+        while let Some(entry) = entries.next_entry().await? {
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+        assert_eq!(names, vec!["Movie.mkv".to_owned()]);
         Ok(())
     }
 }

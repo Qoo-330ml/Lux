@@ -445,6 +445,7 @@ pub(super) fn json_encoded_size_within<T: serde::Serialize + ?Sized>(
 pub struct PluginService {
     database: Database,
     config_dir: PathBuf,
+    metadata_dir: PathBuf,
     bundled_plugins_dir: PathBuf,
     proxy_url: Option<String>,
     catalog: Arc<RwLock<Arc<PluginCatalog>>>,

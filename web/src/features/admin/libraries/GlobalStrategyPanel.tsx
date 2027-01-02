@@ -301,20 +301,20 @@ const metadataWriteTargets: Array<[MetadataWriteTarget, string, string, string]>
   [
     "MEDIA_DIR",
     "媒体目录",
-    "将 NFO、图片和截图写入媒体文件所在目录",
+    "将 NFO、图片、截图、弹幕和外挂字幕写入媒体文件所在目录",
     "默认写入媒体文件所在目录；若媒体目录为只读网盘挂载，请切换为“仅元数据目录”。",
   ],
   [
     "MEDIA_DIR_AND_METADATA",
     "媒体目录 + 元数据目录",
     "写入媒体目录，同时在元数据目录保存镜像备份",
-    "同时写入媒体目录与 Lux 元数据目录，保留一份 NFO 与图片镜像备份。",
+    "同时写入媒体目录与 Lux 元数据目录，保留一份 NFO、图片、弹幕与外挂字幕镜像备份。",
   ],
   [
     "METADATA_ONLY",
     "仅元数据目录",
     "只写入 Lux 元数据目录，不修改媒体目录（适合网盘只读挂载）",
-    "仅写入 Lux 元数据目录（不向媒体目录写入任何 NFO、图片或截图），适合 rclone / 网盘只读挂载；可通过环境变量 LUX_METADATA_DIR 指定独立目录，请注意定期备份该目录。",
+    "仅写入 Lux 元数据目录（不向媒体目录写入任何 NFO、图片、截图、弹幕或外挂字幕），适合 rclone / 网盘只读挂载；可通过环境变量 LUX_METADATA_DIR 指定独立目录，请注意定期备份该目录。",
   ],
 ];
 
@@ -359,7 +359,7 @@ export function MetadataWriteTargetControl({
   const activeOption = metadataWriteTargets.find(([target]) => target === value) ?? metadataWriteTargets[0];
   const selected = activeOption[0];
   return <div className="lux-thumbnail-scraping-mode-field">
-    <div><strong>元数据保存位置</strong><small>控制 NFO、刮削/上传图片与本地截图的写入位置。</small></div>
+    <div><strong>元数据保存位置</strong><small>控制 NFO、刮削/上传图片、本地截图、弹幕与外挂字幕的写入位置。</small></div>
     <div className="lux-thumbnail-scraping-mode" role="radiogroup" aria-label="元数据保存位置">
       {metadataWriteTargets.map(([target, label, description]) => (
         <LuxRadio
