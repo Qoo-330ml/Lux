@@ -7,6 +7,7 @@ import { Switch } from "@/components/ui/switch"
 import { apiFetch } from "@/lib/utils"
 import { useToast } from "@/lib/toast"
 import { useServerEvent } from "@/lib/sse"
+import { type AutoSaveStatus } from "@/lib/autoSave"
 import { type ConfigData, getErrorMessage } from "@/lib/config"
 
 interface LifeEventAccountState {
@@ -24,11 +25,13 @@ interface LifeEventAccountState {
 interface LifeEventsStatusResponse {
   enabled: boolean
   running: boolean
+  not_running_reason?: string | null
   poll_interval_seconds: number
   error_backoff_seconds: number
   init_mode: string
   binding_generation_high_water: number
   accounts: LifeEventAccountState[]
+  eligible_accounts?: Array<{ account_key: string; account_name: string }>
 }
 
 function formatTime(iso?: string): string {
@@ -40,9 +43,11 @@ function formatTime(iso?: string): string {
 
 export default function LifeEventsCard({
   config,
+  autoSaveStatus,
   onUpdateLifeEvents,
 }: {
   config: ConfigData
+  autoSaveStatus?: AutoSaveStatus
   onUpdateLifeEvents: (patch: Partial<ConfigData["strm"]["life_events"]>) => void
 }) {
   const { toast } = useToast()
@@ -50,6 +55,7 @@ export default function LifeEventsCard({
   const [pollingNow, setPollingNow] = useState(false)
   const [resettingAccount, setResettingAccount] = useState<string | null>(null)
   const [draftMinutes, setDraftMinutes] = useState<string | null>(null)
+  const [draftBackoffSeconds, setDraftBackoffSeconds] = useState<string | null>(null)
 
   const loadStatus = useCallback(async () => {
     try {
@@ -64,7 +70,13 @@ export default function LifeEventsCard({
 
   useEffect(() => {
     loadStatus()
-  }, [loadStatus, config.strm.life_events.enabled])
+  }, [loadStatus])
+
+  useEffect(() => {
+    if (autoSaveStatus === "saved") {
+      loadStatus()
+    }
+  }, [autoSaveStatus, loadStatus])
 
   useServerEvent(["strm"], () => {
     loadStatus()
@@ -76,7 +88,16 @@ export default function LifeEventsCard({
       const res = await apiFetch("/api/strm/life-events/poll", { method: "POST" })
       const body = await res.json().catch(() => ({}))
       if (!res.ok) throw new Error(body?.error || "115 变动检查失败")
-      toast({ text: body?.message || "已完成 115 变动检查", variant: "success" })
+      const accountsFailed = Number(body?.accounts_failed ?? 0)
+      const accountsPolled = Number(body?.accounts_polled ?? 0)
+      const orphanGuardTriggered = Boolean(body?.orphan_guard_triggered)
+      if (accountsFailed > 0 && accountsFailed >= accountsPolled) {
+        toast({ text: body?.message || body?.first_error || "115 变动检查失败", variant: "error" })
+      } else if (accountsFailed > 0 || orphanGuardTriggered) {
+        toast({ text: body?.message || "115 变动检查存在异常，请查看状态明细", variant: "info" })
+      } else {
+        toast({ text: body?.message || "已完成 115 变动检查", variant: "success" })
+      }
       await loadStatus()
     } catch (err) {
       toast({ text: getErrorMessage(err, "115 变动检查失败"), variant: "error" })
@@ -114,8 +135,8 @@ export default function LifeEventsCard({
           <div className="flex flex-wrap items-center gap-2">
             <Activity className="h-4 w-4 shrink-0 text-primary" />
             <h2 className="text-[14.5px] font-semibold text-foreground">115 网盘变动监听</h2>
-            <Badge variant={status?.running ? "success" : "default"} className="text-[11px]">
-              {status?.running ? "监听中" : lifeCfg.enabled ? "已开启" : "未开启"}
+            <Badge variant={status?.running ? "success" : lifeCfg.enabled && status?.not_running_reason ? "warning" : "default"} className="text-[11px]">
+              {status?.running ? "监听中" : lifeCfg.enabled ? (status?.not_running_reason ? "待就绪" : "已开启") : "未开启"}
             </Badge>
             <Badge
               variant="outline"
@@ -129,6 +150,9 @@ export default function LifeEventsCard({
           <p className="text-xs text-muted-foreground">
             定时检查 115 网盘的新增、移动、重命名和删除动态，有变动时仅增量更新对应 STRM，无需全盘扫描；更换 115 账号或修改源目录时自动清理旧缓存，防止串号。
           </p>
+          {lifeCfg.enabled && status?.not_running_reason ? (
+            <p className="text-xs text-warning">{status.not_running_reason}</p>
+          ) : null}
         </div>
         <div className="flex shrink-0 items-center gap-2 pt-0.5">
           <Switch
@@ -181,11 +205,24 @@ export default function LifeEventsCard({
             min={10}
             max={3600}
             className="h-9 w-24 shrink-0 px-2 py-1 text-right font-mono text-xs"
-            value={lifeCfg.error_backoff_seconds}
+            value={draftBackoffSeconds ?? String(lifeCfg.error_backoff_seconds)}
             onChange={e => {
-              const raw = Number(e.target.value)
-              const clamped = Number.isFinite(raw) ? Math.min(3600, Math.max(10, Math.round(raw))) : 30
-              onUpdateLifeEvents({ error_backoff_seconds: clamped })
+              const text = e.target.value
+              setDraftBackoffSeconds(text)
+              if (text.trim() === "") return
+              const raw = Number(text)
+              if (Number.isFinite(raw) && raw >= 10) {
+                const clamped = Math.min(3600, Math.max(10, Math.round(raw)))
+                onUpdateLifeEvents({ error_backoff_seconds: clamped })
+              }
+            }}
+            onBlur={() => {
+              if (draftBackoffSeconds !== null) {
+                const raw = Number(draftBackoffSeconds)
+                const clamped = Number.isFinite(raw) && raw >= 10 ? Math.min(3600, Math.max(10, Math.round(raw))) : 30
+                onUpdateLifeEvents({ error_backoff_seconds: clamped })
+                setDraftBackoffSeconds(null)
+              }
             }}
           />
         </div>

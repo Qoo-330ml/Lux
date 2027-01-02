@@ -24,6 +24,8 @@ use crate::baseline::{
 const SIDECAR_USER_AGENT: &str = "Hexgate-Rust/1.0";
 const NON_115_SIDECAR_CONCURRENCY: usize = 4;
 const REMOTE_CACHE_BATCH_SIZE: usize = 500;
+const MAX_BASELINE_ORPHANS_PER_RUN: usize = 500;
+const MAX_UNTRACKED_ORPHANS_PER_RUN: usize = 200;
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -53,6 +55,8 @@ pub struct StrmRunReport {
     pub metadata_skipped: usize,
     pub orphans_deleted: usize,
     pub orphan_guard_triggered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orphan_guard_reason: Option<String>,
     pub pickcodes_cached: usize,
     #[serde(default)]
     pub remote_files_cached: usize,
@@ -74,6 +78,9 @@ impl StrmRunReport {
         self.metadata_skipped += other.metadata_skipped;
         self.orphans_deleted += other.orphans_deleted;
         self.orphan_guard_triggered |= other.orphan_guard_triggered;
+        if self.orphan_guard_reason.is_none() {
+            self.orphan_guard_reason = other.orphan_guard_reason;
+        }
         self.pickcodes_cached += other.pickcodes_cached;
         self.remote_files_cached += other.remote_files_cached;
         self.observed_files.extend(other.observed_files);
@@ -701,6 +708,7 @@ impl StrmGenerator {
         let entry_driver_name = effective_cache_driver_name(task, Some(driver.as_ref()));
         let entry_media_type = task.media_type.trim().to_owned();
         let mut expected_strm_paths = HashSet::new();
+        let mut expected_sidecar_paths = HashSet::new();
         let mut strm_jobs: Vec<(PathBuf, String, bool, StrmGeneratedEntry)> = Vec::new();
         let mut meta_jobs: Vec<(VfsFile, PathBuf)> = Vec::new();
         let mut file_map: HashMap<String, BaselineFileEntry> = HashMap::with_capacity(files.len());
@@ -786,6 +794,7 @@ impl StrmGenerator {
                     task.strip_prefix,
                 ) {
                     Ok(Some((_rel, out_path))) => {
+                        expected_sidecar_paths.insert(out_path.clone());
                         meta_jobs.push((f, out_path));
                     }
                     Ok(None) => {}
@@ -849,106 +858,6 @@ impl StrmGenerator {
                 .await;
         }
 
-        // 5. Safe orphan cleanup with multi-layer circuit breaker + multi-task shared/nested guards:
-        //    - Shared output_dir guard: if >= 2 configured tasks share the same output_dir, skip deletion
-        //    - Nested output_dir guard: exclude subdirectories owned by sibling tasks
-        //    - Generation fencing: if binding_generation advanced mid-run, skip deletion
-        //    - Never clean when scan had errors, was cancelled, or remote returned zero files
-        //    - Coverage guard: require >= 80% retention on non-trivial libraries (>= 5 files)
-        //    - Per-run hard cap: refuse automatic deletion if > 50 orphans in a single pass
-        //    - Symlink escape guard: canonicalize and confirm every target stays strictly inside output_root
-        if task.clean_orphans && !opts.is_cancelled() {
-            let configured_dirs = collect_configured_output_dirs(global_cfg, &opts.all_output_dirs);
-            let (is_shared_dir, excluded_nested) =
-                collect_excluded_nested_roots(&output_root, &configured_dirs);
-
-            let latest_gen = self
-                .store
-                .get_binding_generation_high_water()
-                .await
-                .unwrap_or(effective_gen);
-            let gen_changed = latest_gen > effective_gen;
-
-            if is_shared_dir || gen_changed {
-                let existing_strms =
-                    collect_local_strm_files_excluding(&output_root, &excluded_nested).await?;
-                let has_orphans = existing_strms
-                    .iter()
-                    .any(|p| !expected_strm_paths.contains(p));
-                if has_orphans || is_shared_dir {
-                    report.orphan_guard_triggered = true;
-                    warn!(
-                        task = %task.name,
-                        shared_dir = is_shared_dir,
-                        gen_changed,
-                        output_dir = %output_root.display(),
-                        "orphan deletion guard triggered (shared output_dir or generation fence)"
-                    );
-                }
-            } else {
-                let existing_strms =
-                    collect_local_strm_files_excluding(&output_root, &excluded_nested).await?;
-                let orphans: Vec<PathBuf> = existing_strms
-                    .iter()
-                    .filter(|p| !expected_strm_paths.contains(*p))
-                    .cloned()
-                    .collect();
-
-                if !orphans.is_empty() {
-                    let retained = existing_strms.len().saturating_sub(orphans.len());
-                    let low_coverage =
-                        existing_strms.len() >= 5 && (retained * 100 < existing_strms.len() * 80);
-                    let over_cap = orphans.len() > 50;
-                    let scan_unhealthy =
-                        !report.errors.is_empty() || report.total_remote_files == 0;
-
-                    if scan_unhealthy || low_coverage || over_cap {
-                        report.orphan_guard_triggered = true;
-                        warn!(
-                            task = %task.name,
-                            existing = existing_strms.len(),
-                            orphans = orphans.len(),
-                            remote = report.total_remote_files,
-                            errors = report.errors.len(),
-                            "orphan deletion guard triggered, skipping deletion"
-                        );
-                    } else {
-                        let canon_root = std::fs::canonicalize(&output_root)
-                            .unwrap_or_else(|_| output_root.clone());
-                        let canon_excluded: Vec<PathBuf> = excluded_nested
-                            .iter()
-                            .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
-                            .collect();
-                        for p in orphans {
-                            let Ok(meta) = fs::symlink_metadata(&p).await else {
-                                continue;
-                            };
-                            if !meta.file_type().is_file() {
-                                continue;
-                            }
-                            let Ok(canon_p) = std::fs::canonicalize(&p) else {
-                                continue;
-                            };
-                            if !canon_p.starts_with(&canon_root) || canon_p == canon_root {
-                                warn!(path = %p.display(), "skipping orphan outside output_root");
-                                continue;
-                            }
-                            if canon_excluded.iter().any(|ex| canon_p.starts_with(ex)) {
-                                warn!(path = %p.display(), "skipping orphan owned by nested sibling task");
-                                continue;
-                            }
-                            if fs::remove_file(&canon_p).await.is_ok() {
-                                report.orphans_deleted += 1;
-                                report.removed_paths.push(p.to_string_lossy().into_owned());
-                            }
-                        }
-                        report.removed_paths.sort();
-                    }
-                }
-            }
-        }
-
-        let processed = (report.strm_written + report.strm_unchanged) as i64;
         let account_key = opts
             .account_key
             .as_deref()
@@ -974,6 +883,279 @@ impl StrmGenerator {
                     name.to_owned()
                 }
             });
+
+        // 5. Safe orphan cleanup with baseline-ownership tracking + multi-layer circuit breaker:
+        //    - Generation fencing: if binding_generation advanced mid-run, skip all deletion
+        //    - Shared output_dir: safely delete orphans provably owned by THIS task's previous
+        //      baseline (protecting sibling tasks' files), while reporting guard if untracked
+        //      foreign/unindexed orphans remain on disk
+        //    - Dedicated output_dir: partition orphans into baseline-owned vs untracked so pure
+        //      folder moves/renames cleanly delete old `.strm` files without tripping a naive 20%
+        //      or 50-file ceiling, while preserving protection against misconfigured output dirs
+        //    - Nested output_dir guard: exclude subdirectories owned by sibling tasks
+        //    - Symlink escape guard: canonicalize and confirm every target stays strictly inside
+        //      output_root, then prune newly emptied parent directories up to output_root
+        if task.clean_orphans && !opts.is_cancelled() {
+            let configured_dirs = collect_configured_output_dirs(global_cfg, &opts.all_output_dirs);
+            let (is_shared_dir, excluded_nested) =
+                collect_excluded_nested_roots(&output_root, &configured_dirs);
+
+            let latest_gen = self
+                .store
+                .get_binding_generation_high_water()
+                .await
+                .unwrap_or(effective_gen);
+            let gen_changed = latest_gen > effective_gen;
+
+            if gen_changed {
+                let existing_strms =
+                    collect_local_strm_files_excluding(&output_root, &excluded_nested).await?;
+                let has_orphans = existing_strms
+                    .iter()
+                    .any(|p| !expected_strm_paths.contains(p));
+                if has_orphans {
+                    report.orphan_guard_triggered = true;
+                    report.orphan_guard_reason =
+                        Some("绑定代际变更，已跳过孤儿清理".to_owned());
+                    warn!(
+                        task = %task.name,
+                        gen_changed,
+                        output_dir = %output_root.display(),
+                        "orphan deletion guard triggered (generation fence)"
+                    );
+                }
+            } else {
+                let (prev_owned_strms, prev_owned_sidecars) =
+                    collect_previous_baseline_owned_paths(
+                        &self.store,
+                        &baseline_key,
+                        effective_gen,
+                        &root_path,
+                        &output_root,
+                        task.strip_prefix,
+                        &meta_exts,
+                    )
+                    .await;
+                let canon_root = std::fs::canonicalize(&output_root)
+                    .unwrap_or_else(|_| output_root.clone());
+                let canon_excluded: Vec<PathBuf> = excluded_nested
+                    .iter()
+                    .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+                    .collect();
+
+                if is_shared_dir {
+                    let scan_unhealthy = !report.errors.is_empty()
+                        || (report.total_remote_files == 0 && prev_owned_strms.len() >= 5);
+                    let mut baseline_orphans: Vec<PathBuf> = prev_owned_strms
+                        .iter()
+                        .filter(|p| !expected_strm_paths.contains(*p))
+                        .cloned()
+                        .collect();
+                    baseline_orphans.sort();
+
+                    if !baseline_orphans.is_empty() {
+                        let is_move_like = report.strm_written >= baseline_orphans.len();
+                        let over_cap =
+                            baseline_orphans.len() > MAX_BASELINE_ORPHANS_PER_RUN && !is_move_like;
+                        if scan_unhealthy || over_cap {
+                            report.orphan_guard_triggered = true;
+                            report.orphan_guard_reason = Some(if !report.errors.is_empty() {
+                                "扫描存在错误，已跳过孤儿清理".to_owned()
+                            } else if report.total_remote_files == 0 {
+                                "远端目录返回 0 个文件，已触发安全保护跳过孤儿清理".to_owned()
+                            } else {
+                                format!(
+                                    "单次待清理旧 STRM 过多（{} 个），已触发安全保护",
+                                    baseline_orphans.len()
+                                )
+                            });
+                            warn!(
+                                task = %task.name,
+                                shared_dir = true,
+                                baseline_orphans = baseline_orphans.len(),
+                                remote = report.total_remote_files,
+                                errors = report.errors.len(),
+                                "orphan deletion guard triggered in shared output_dir"
+                            );
+                        } else {
+                            for p in baseline_orphans {
+                                if delete_confined_orphan_file(
+                                    &p,
+                                    &canon_root,
+                                    &canon_excluded,
+                                    &output_root,
+                                )
+                                .await
+                                {
+                                    report.orphans_deleted += 1;
+                                    report.removed_paths.push(p.to_string_lossy().into_owned());
+                                }
+                            }
+                            if task.download_metadata {
+                                for sp in prev_owned_sidecars {
+                                    if !expected_sidecar_paths.contains(&sp) {
+                                        let _ = delete_confined_orphan_file(
+                                            &sp,
+                                            &canon_root,
+                                            &canon_excluded,
+                                            &output_root,
+                                        )
+                                        .await;
+                                    }
+                                }
+                            }
+                            report.removed_paths.sort();
+                        }
+                    }
+
+                    // Check if untracked .strm files remain on disk (e.g., sibling tasks' files
+                    // or pre-existing files without baseline ownership).
+                    let existing_strms =
+                        collect_local_strm_files_excluding(&output_root, &excluded_nested).await?;
+                    let has_remaining_untracked = existing_strms
+                        .iter()
+                        .any(|p| !expected_strm_paths.contains(p));
+                    if has_remaining_untracked {
+                        report.orphan_guard_triggered = true;
+                        if report.orphan_guard_reason.is_none() {
+                            report.orphan_guard_reason = Some(
+                                "多任务共用输出目录，仅清理本任务基线已追踪的旧 STRM（其余文件已保留）"
+                                    .to_owned(),
+                            );
+                        }
+                        warn!(
+                            task = %task.name,
+                            shared_dir = true,
+                            deleted = report.orphans_deleted,
+                            output_dir = %output_root.display(),
+                            "shared output_dir contains untracked .strm files; preserved non-baseline files"
+                        );
+                    }
+                } else {
+                    let existing_strms =
+                        collect_local_strm_files_excluding(&output_root, &excluded_nested).await?;
+                    let orphans: Vec<PathBuf> = existing_strms
+                        .iter()
+                        .filter(|p| !expected_strm_paths.contains(*p))
+                        .cloned()
+                        .collect();
+
+                    if !orphans.is_empty() {
+                        let scan_unhealthy = !report.errors.is_empty()
+                            || (report.total_remote_files == 0 && existing_strms.len() >= 5);
+                        if scan_unhealthy {
+                            report.orphan_guard_triggered = true;
+                            report.orphan_guard_reason = Some(if !report.errors.is_empty() {
+                                "扫描存在错误，已跳过孤儿清理".to_owned()
+                            } else {
+                                "远端目录返回 0 个文件，已触发安全保护跳过孤儿清理".to_owned()
+                            });
+                            warn!(
+                                task = %task.name,
+                                existing = existing_strms.len(),
+                                orphans = orphans.len(),
+                                remote = report.total_remote_files,
+                                errors = report.errors.len(),
+                                "orphan deletion guard triggered (unhealthy scan), skipping deletion"
+                            );
+                        } else {
+                            let mut baseline_orphans = Vec::new();
+                            let mut untracked_orphans = Vec::new();
+                            for p in orphans {
+                                if prev_owned_strms.contains(&p) {
+                                    baseline_orphans.push(p);
+                                } else {
+                                    untracked_orphans.push(p);
+                                }
+                            }
+
+                            let mut to_delete = Vec::new();
+                            if !baseline_orphans.is_empty() {
+                                let is_move_like = report.strm_written >= baseline_orphans.len();
+                                if baseline_orphans.len() > MAX_BASELINE_ORPHANS_PER_RUN
+                                    && !is_move_like
+                                {
+                                    report.orphan_guard_triggered = true;
+                                    report.orphan_guard_reason = Some(format!(
+                                        "单次待清理旧 STRM 过多（{} 个），已触发安全保护",
+                                        baseline_orphans.len()
+                                    ));
+                                    warn!(
+                                        task = %task.name,
+                                        baseline_orphans = baseline_orphans.len(),
+                                        written = report.strm_written,
+                                        "baseline orphan deletion guard triggered"
+                                    );
+                                } else {
+                                    to_delete.extend(baseline_orphans);
+                                }
+                            }
+
+                            if !untracked_orphans.is_empty() {
+                                let is_move_like =
+                                    report.strm_written >= untracked_orphans.len().div_ceil(2);
+                                let total_vs_untracked =
+                                    expected_strm_paths.len() + untracked_orphans.len();
+                                let low_coverage = untracked_orphans.len() >= 10
+                                    && !is_move_like
+                                    && expected_strm_paths.len() * 100 < total_vs_untracked * 50;
+                                let over_cap = untracked_orphans.len()
+                                    > MAX_UNTRACKED_ORPHANS_PER_RUN
+                                    && report.strm_written < untracked_orphans.len();
+                                if low_coverage || over_cap {
+                                    report.orphan_guard_triggered = true;
+                                    if report.orphan_guard_reason.is_none() {
+                                        report.orphan_guard_reason = Some(format!(
+                                            "存在 {} 个非本任务基线记录的旧 STRM，已触发安全保护跳过清理",
+                                            untracked_orphans.len()
+                                        ));
+                                    }
+                                    warn!(
+                                        task = %task.name,
+                                        untracked_orphans = untracked_orphans.len(),
+                                        expected = expected_strm_paths.len(),
+                                        written = report.strm_written,
+                                        "untracked orphan deletion guard triggered"
+                                    );
+                                } else {
+                                    to_delete.extend(untracked_orphans);
+                                }
+                            }
+
+                            for p in to_delete {
+                                if delete_confined_orphan_file(
+                                    &p,
+                                    &canon_root,
+                                    &canon_excluded,
+                                    &output_root,
+                                )
+                                .await
+                                {
+                                    report.orphans_deleted += 1;
+                                    report.removed_paths.push(p.to_string_lossy().into_owned());
+                                }
+                            }
+                            if task.download_metadata && !report.orphan_guard_triggered {
+                                for sp in prev_owned_sidecars {
+                                    if !expected_sidecar_paths.contains(&sp) {
+                                        let _ = delete_confined_orphan_file(
+                                            &sp,
+                                            &canon_root,
+                                            &canon_excluded,
+                                            &output_root,
+                                        )
+                                        .await;
+                                    }
+                                }
+                            }
+                            report.removed_paths.sort();
+                        }
+                    }
+                }
+            }
+        }
+
+        let processed = (report.strm_written + report.strm_unchanged) as i64;
 
         if !baseline_key.is_empty() && !opts.is_cancelled() {
             let now_ts = chrono::Utc::now().timestamp();
@@ -1297,6 +1479,64 @@ impl StrmGenerator {
             return Ok(false);
         };
         remove_confined_file(&output_root, &out_path).await
+    }
+
+    /// Relocate an existing local sidecar file from `old_cloud_path` to `new_cloud_path`
+    /// inside `output_root` without re-downloading from cloud storage, pruning empty old parent
+    /// directories afterward. Returns `Ok(true)` if the local file was moved.
+    pub(crate) async fn move_single_sidecar(
+        &self,
+        global_cfg: &StrmConfig,
+        task: &StrmTaskConfig,
+        old_cloud_path: &str,
+        new_cloud_path: &str,
+    ) -> Result<bool> {
+        let output_root = PathBuf::from(effective_output_dir(task, global_cfg));
+        if !fs::try_exists(&output_root).await.unwrap_or(false) {
+            return Ok(false);
+        }
+        let root_path = normalize_cloud_path(&task.path);
+        let Some((_old_rel, old_out)) = resolve_sidecar_output_path(
+            &output_root,
+            old_cloud_path,
+            &root_path,
+            task.strip_prefix,
+        )?
+        else {
+            return Ok(false);
+        };
+        let Some((_new_rel, new_out)) = resolve_sidecar_output_path(
+            &output_root,
+            new_cloud_path,
+            &root_path,
+            task.strip_prefix,
+        )?
+        else {
+            return Ok(false);
+        };
+        if old_out == new_out {
+            return Ok(false);
+        }
+        let Ok(meta) = fs::symlink_metadata(&old_out).await else {
+            return Ok(false);
+        };
+        if !meta.file_type().is_file() {
+            return Ok(false);
+        }
+        let canon_root =
+            std::fs::canonicalize(&output_root).unwrap_or_else(|_| output_root.clone());
+        let Ok(canon_old) = std::fs::canonicalize(&old_out) else {
+            return Ok(false);
+        };
+        if !canon_old.starts_with(&canon_root) || canon_old == canon_root {
+            return Ok(false);
+        }
+        if let Some(parent) = new_out.parent() {
+            fs::create_dir_all(parent).await?;
+        }
+        fs::rename(&canon_old, &new_out).await?;
+        prune_empty_parent_dirs(&canon_root, &canon_old).await;
+        Ok(true)
     }
 
     /// Targeted STRM refresh for a known set of newly organized/uploaded cloud paths without
@@ -2522,7 +2762,120 @@ async fn remove_confined_file(output_root: &Path, out_path: &Path) -> Result<boo
         return Ok(false);
     }
     fs::remove_file(&canon_p).await?;
+    prune_empty_parent_dirs(&canon_root, &canon_p).await;
     Ok(true)
+}
+
+async fn prune_empty_parent_dirs(canon_root: &Path, removed_file: &Path) {
+    let mut cur = removed_file.parent().map(Path::to_path_buf);
+    while let Some(dir) = cur {
+        if dir == canon_root || !dir.starts_with(canon_root) {
+            break;
+        }
+        let Ok(meta) = fs::symlink_metadata(&dir).await else {
+            break;
+        };
+        if !meta.file_type().is_dir() {
+            break;
+        }
+        if fs::remove_dir(&dir).await.is_err() {
+            break;
+        }
+        cur = dir.parent().map(Path::to_path_buf);
+    }
+}
+
+async fn delete_confined_orphan_file(
+    p: &Path,
+    canon_root: &Path,
+    canon_excluded: &[PathBuf],
+    _output_root: &Path,
+) -> bool {
+    let Ok(meta) = fs::symlink_metadata(p).await else {
+        return false;
+    };
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    let Ok(canon_p) = std::fs::canonicalize(p) else {
+        return false;
+    };
+    if !canon_p.starts_with(canon_root) || canon_p == canon_root {
+        warn!(path = %p.display(), "skipping orphan outside output_root");
+        return false;
+    }
+    if canon_excluded.iter().any(|ex| canon_p.starts_with(ex)) {
+        warn!(path = %p.display(), "skipping orphan owned by nested sibling task");
+        return false;
+    }
+    if fs::remove_file(&canon_p).await.is_ok() {
+        prune_empty_parent_dirs(canon_root, &canon_p).await;
+        true
+    } else {
+        false
+    }
+}
+
+async fn collect_previous_baseline_owned_paths(
+    store: &Store,
+    baseline_key: &str,
+    effective_gen: i64,
+    root_path: &str,
+    output_root: &Path,
+    strip_prefix: usize,
+    meta_exts: &HashSet<String>,
+) -> (HashSet<PathBuf>, HashSet<PathBuf>) {
+    let mut owned_strms = HashSet::new();
+    let mut owned_sidecars = HashSet::new();
+    if baseline_key.trim().is_empty() {
+        return (owned_strms, owned_sidecars);
+    }
+    let Ok(Some(loaded)) = load_baseline_snapshot_with_meta(store, baseline_key).await else {
+        return (owned_strms, owned_sidecars);
+    };
+    if loaded.binding_generation > 0 && loaded.binding_generation != effective_gen {
+        return (owned_strms, owned_sidecars);
+    }
+    if !loaded.snapshot.root_path.trim().is_empty()
+        && normalize_cloud_path(&loaded.snapshot.root_path) != root_path
+    {
+        return (owned_strms, owned_sidecars);
+    }
+    if !loaded.output_dir.trim().is_empty()
+        && normalize_dir_for_compare(Path::new(&loaded.output_dir))
+            != normalize_dir_for_compare(output_root)
+    {
+        return (owned_strms, owned_sidecars);
+    }
+    for obs in &loaded.snapshot.files {
+        if let Ok(Some((_rel, out_path))) =
+            resolve_strm_output_path(output_root, &obs.path, root_path, strip_prefix)
+        {
+            owned_strms.insert(out_path);
+        }
+    }
+    for entry in loaded.snapshot.file_map.values() {
+        if entry.is_media {
+            if let Ok(Some((_rel, out_path))) =
+                resolve_strm_output_path(output_root, &entry.path, root_path, strip_prefix)
+            {
+                owned_strms.insert(out_path);
+            }
+        } else {
+            let ext = Path::new(&entry.name)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| format!(".{}", e.to_ascii_lowercase()))
+                .unwrap_or_default();
+            if meta_exts.contains(&ext)
+                && let Ok(Some((_rel, out_path))) =
+                    resolve_sidecar_output_path(output_root, &entry.path, root_path, strip_prefix)
+            {
+                owned_sidecars.insert(out_path);
+            }
+        }
+    }
+    (owned_strms, owned_sidecars)
 }
 
 fn collect_configured_output_dirs(global_cfg: &StrmConfig, explicit: &[String]) -> Vec<String> {
@@ -4721,5 +5074,198 @@ mod tests {
             let content = tokio::fs::read_to_string(&out_file).await.unwrap();
             assert!(content.contains("pickcode=pc_ep5_fresh"), "got: {content}");
         }
+    }
+
+    #[tokio::test]
+    async fn shared_output_dir_cleans_own_moved_and_deleted_strms_while_preserving_sibling() {
+        let db = Database::open_in_memory().await.unwrap();
+        let generator = StrmGenerator::new(db.store().clone(), EventBus::new(16));
+        let tmp = tempfile::tempdir().unwrap();
+        let shared_root = tmp.path().join("strm");
+        tokio::fs::create_dir_all(&shared_root).await.unwrap();
+
+        let task_movies = StrmTaskConfig {
+            name: "movies".into(),
+            path: "/Movies".into(),
+            output_dir: String::new(),
+            clean_orphans: true,
+            enabled: true,
+            ..Default::default()
+        };
+        let task_tv = StrmTaskConfig {
+            name: "tv".into(),
+            path: "/TV".into(),
+            output_dir: String::new(),
+            clean_orphans: true,
+            enabled: true,
+            ..Default::default()
+        };
+        let global = StrmConfig {
+            output_dir: shared_root.to_string_lossy().into_owned(),
+            tasks: vec![task_movies.clone(), task_tv],
+            ..Default::default()
+        };
+
+        // Run 1: Task "movies" generates OldDir/Matrix.strm and saves its baseline
+        let drv_v1 = Arc::new(MockDriver {
+            files: vec![
+                VfsFile {
+                    id: "f1".into(),
+                    parent_id: "d_old".into(),
+                    name: "Matrix.mkv".into(),
+                    path: "/Movies/OldDir/Matrix.mkv".into(),
+                    size: 2048,
+                    is_dir: false,
+                    pick_code: "pc_matrix".into(),
+                    ..Default::default()
+                },
+                VfsFile {
+                    id: "f2".into(),
+                    parent_id: "d_del".into(),
+                    name: "Deleted.mkv".into(),
+                    path: "/Movies/ToDelete/Deleted.mkv".into(),
+                    size: 1024,
+                    is_dir: false,
+                    pick_code: "pc_deleted".into(),
+                    ..Default::default()
+                },
+            ],
+        });
+        let rep1 = generator
+            .run_task(drv_v1, &global, &task_movies, 1)
+            .await
+            .unwrap();
+        assert_eq!(rep1.strm_written, 2);
+        let old_moved = shared_root.join("OldDir/Matrix.strm");
+        let old_deleted = shared_root.join("ToDelete/Deleted.strm");
+        assert!(old_moved.exists());
+        assert!(old_deleted.exists());
+
+        // Sibling task "tv" also owns a file in the exact same shared output_dir
+        let sibling_file = shared_root.join("SiblingShow/S01E01.strm");
+        tokio::fs::create_dir_all(sibling_file.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&sibling_file, "sibling-strm")
+            .await
+            .unwrap();
+
+        // Run 2: User moved Matrix.mkv -> NewDir/Matrix.mkv and deleted Deleted.mkv in 115
+        let drv_v2 = Arc::new(MockDriver {
+            files: vec![VfsFile {
+                id: "f1".into(),
+                parent_id: "d_new".into(),
+                name: "Matrix.mkv".into(),
+                path: "/Movies/NewDir/Matrix.mkv".into(),
+                size: 2048,
+                is_dir: false,
+                pick_code: "pc_matrix".into(),
+                ..Default::default()
+            }],
+        });
+        let rep2 = generator
+            .run_task(drv_v2, &global, &task_movies, 1)
+            .await
+            .unwrap();
+        assert_eq!(rep2.strm_written, 1);
+        assert_eq!(
+            rep2.orphans_deleted, 2,
+            "shared output_dir must delete moved & deleted .strm files owned by this task's baseline"
+        );
+        assert!(shared_root.join("NewDir/Matrix.strm").exists());
+        assert!(!old_moved.exists(), "old moved .strm must be removed");
+        assert!(!old_deleted.exists(), "deleted .strm must be removed");
+        assert!(
+            !shared_root.join("OldDir").exists(),
+            "empty OldDir must be pruned"
+        );
+        assert!(
+            !shared_root.join("ToDelete").exists(),
+            "empty ToDelete dir must be pruned"
+        );
+        assert!(
+            sibling_file.exists(),
+            "sibling task's .strm in shared output_dir must remain untouched"
+        );
+        assert!(
+            rep2.orphan_guard_triggered,
+            "remaining untracked sibling file should still report guard notice"
+        );
+        assert!(rep2.orphan_guard_reason.is_some());
+    }
+
+    #[tokio::test]
+    async fn moving_large_folder_exceeding_old_50_file_and_20_percent_caps_cleans_all_old_strms() {
+        let db = Database::open_in_memory().await.unwrap();
+        let generator = StrmGenerator::new(db.store().clone(), EventBus::new(16));
+        let tmp = tempfile::tempdir().unwrap();
+        let out_dir = tmp.path().join("tv-strm");
+        let task = StrmTaskConfig {
+            name: "tv-show".into(),
+            path: "/TV".into(),
+            output_dir: out_dir.to_string_lossy().into_owned(),
+            clean_orphans: true,
+            enabled: true,
+            ..Default::default()
+        };
+        let global = StrmConfig {
+            tasks: vec![task.clone()],
+            ..Default::default()
+        };
+
+        let make_files = |prefix: &str| -> Vec<VfsFile> {
+            (1..=60)
+                .map(|ep| VfsFile {
+                    id: format!("ep_{ep}"),
+                    parent_id: "d_s01".into(),
+                    name: format!("Show S01E{ep:02}.mkv"),
+                    path: format!("/TV/{prefix}/S01/Show S01E{ep:02}.mkv"),
+                    size: 1024,
+                    is_dir: false,
+                    pick_code: format!("pc_{ep}"),
+                    ..Default::default()
+                })
+                .collect()
+        };
+
+        // Run 1: 60 episodes under /TV/OldFolder/S01
+        let rep1 = generator
+            .run_task(
+                Arc::new(MockDriver {
+                    files: make_files("OldFolder"),
+                }),
+                &global,
+                &task,
+                1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rep1.strm_written, 60);
+        assert!(out_dir.join("OldFolder/S01/Show S01E01.strm").exists());
+
+        // Run 2: User moved the entire 60-episode folder to /TV/Archive/ShowA/S01
+        let rep2 = generator
+            .run_task(
+                Arc::new(MockDriver {
+                    files: make_files("Archive/ShowA"),
+                }),
+                &global,
+                &task,
+                1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rep2.strm_written, 60);
+        assert_eq!(
+            rep2.orphans_deleted, 60,
+            "pure folder move of 60 files must delete all 60 old .strm files without tripping old 50-file/20% cap"
+        );
+        assert!(!rep2.orphan_guard_triggered);
+        assert!(out_dir.join("Archive/ShowA/S01/Show S01E60.strm").exists());
+        assert!(!out_dir.join("OldFolder/S01/Show S01E01.strm").exists());
+        assert!(
+            !out_dir.join("OldFolder").exists(),
+            "empty OldFolder tree must be pruned after deleting all old .strm files"
+        );
     }
 }

@@ -523,6 +523,59 @@ impl Store {
         .await
     }
 
+    /// Clear historical processed-event dedupe records and incremental baselines for
+    /// `account_key` and advance any ALREADY-EXISTING `strm_life_event_state` row to
+    /// `generation` without inserting phantom rows for virtual scopes (`115:global`,
+    /// `strm:task:*`, etc.).
+    pub async fn invalidate_existing_cursor_for_generation(
+        &self,
+        account_key: &str,
+        generation: i64,
+    ) -> Result<()> {
+        let account_key = account_key.trim();
+        if account_key.is_empty() {
+            return Ok(());
+        }
+        let task_like = task_scoped_life_event_like_pattern(account_key);
+        let effective_gen = generation.max(1);
+        let now = now_iso();
+        crate::with_busy_retry(|| async {
+            let mut tx = self.begin_immediate().await?;
+            sqlx::query(
+                "DELETE FROM strm_life_event_processed WHERE account_key = ? OR account_key LIKE ? ESCAPE '\\'",
+            )
+            .bind(account_key)
+            .bind(&task_like)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            sqlx::query("DELETE FROM strm_incremental_baselines WHERE account_key = ?")
+                .bind(account_key)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+            sqlx::query(
+                r#"UPDATE strm_life_event_state
+                   SET binding_generation = ?,
+                       cursor = '',
+                       init_mode = 'latest',
+                       last_error = '',
+                       consecutive_failures = 0,
+                       updated_at = ?
+                   WHERE account_key = ?"#,
+            )
+            .bind(effective_gen)
+            .bind(&now)
+            .bind(account_key)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            tx.commit().await.map_err(db_err)?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn upsert_life_event_state(
         &self,
         account_key: &str,
@@ -2875,5 +2928,48 @@ mod tests {
             .try_claim_episode_for_wanted("tmdb:42:s1", 3, 20, Some(101), None, 3600)
             .await
             .unwrap());
+    }
+
+    #[tokio::test]
+    async fn invalidate_existing_cursor_for_generation_does_not_insert_phantom_rows() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+
+        // Real account already has a life-event state row
+        store
+            .upsert_life_event_state("uid:12345", 1, "id:500", 3, "")
+            .await
+            .unwrap();
+        store
+            .mark_life_event_processed("uid:12345", "500", "2", "f1", "a.mkv")
+            .await
+            .unwrap();
+
+        // Invalidating virtual scopes must NOT insert phantom rows into strm_life_event_state
+        store
+            .invalidate_existing_cursor_for_generation("115:global", 2)
+            .await
+            .unwrap();
+        store
+            .invalidate_existing_cursor_for_generation("strm:task:0", 2)
+            .await
+            .unwrap();
+        store
+            .invalidate_existing_cursor_for_generation("uid:12345", 2)
+            .await
+            .unwrap();
+
+        let states = store.list_life_event_states().await.unwrap();
+        assert_eq!(states.len(), 1, "virtual scopes must not create phantom state rows");
+        assert_eq!(states[0].account_key, "uid:12345");
+        assert_eq!(states[0].binding_generation, 2);
+        assert!(states[0].cursor.is_empty());
+        assert!(
+            !store
+                .is_life_event_processed("uid:12345", "500")
+                .await
+                .unwrap(),
+            "processed dedupe events must be cleared"
+        );
     }
 }

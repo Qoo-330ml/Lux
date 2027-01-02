@@ -4692,13 +4692,28 @@ async fn spawn_strm_task_inner(state: AppState, index: usize) -> Response {
                     )
                     .await;
                     spawn_strm_hexpool_ingest_if_enabled(&bg_state, std::slice::from_ref(&report));
+                    let guard_suffix = if report.orphan_guard_triggered {
+                        match report.orphan_guard_reason.as_deref() {
+                            Some(reason) if !reason.trim().is_empty() => {
+                                format!("（注意：{reason}）")
+                            }
+                            _ => "（注意：已触发孤儿清理安全保护）".to_owned(),
+                        }
+                    } else {
+                        String::new()
+                    };
                     let summary = format!(
-                        "STRM 任务「{bg_task_name}」完成：新增 {}，未变 {}，清理孤儿 {}",
+                        "STRM 任务「{bg_task_name}」完成：新增 {}，未变 {}，清理孤儿 {}{guard_suffix}",
                         report.strm_written, report.strm_unchanged, report.orphans_deleted
                     );
                     handle.complete(&summary);
+                    let log_level = if report.orphan_guard_triggered {
+                        "warn"
+                    } else {
+                        "info"
+                    };
                     bg_state.emit_system_log(
-                        "info",
+                        log_level,
                         "strm",
                         &summary,
                         Some(json!({
@@ -4707,6 +4722,8 @@ async fn spawn_strm_task_inner(state: AppState, index: usize) -> Response {
                             "written": report.strm_written,
                             "unchanged": report.strm_unchanged,
                             "orphans_deleted": report.orphans_deleted,
+                            "orphan_guard_triggered": report.orphan_guard_triggered,
+                            "orphan_guard_reason": report.orphan_guard_reason,
                         })),
                     );
                 }
@@ -5518,8 +5535,13 @@ async fn sync_life_events(_auth: AdminAuth, State(state): State<AppState>) -> Re
     let mut all_removed_paths: Vec<String> = Vec::new();
     let mut total_polled_events = 0usize;
     let mut total_new_events = 0usize;
+    let mut total_strm_written = 0usize;
+    let mut total_orphans_deleted = 0usize;
+    let mut orphan_guard_reasons: Vec<String> = Vec::new();
     let mut failed_accounts = 0usize;
+    let mut first_error: Option<String> = None;
     let mut first_report: Option<Value> = None;
+    let enabled_tasks_count = tasks.iter().filter(|t| t.enabled).count();
 
     for target in &targets {
         let acct_lock = state
@@ -5537,6 +5559,17 @@ async fn sync_life_events(_auth: AdminAuth, State(state): State<AppState>) -> Re
             Ok(rep) => {
                 total_polled_events += rep.polled_events;
                 total_new_events += rep.new_events;
+                for sr in &rep.strm_reports {
+                    total_strm_written += sr.strm_written;
+                    total_orphans_deleted += sr.orphans_deleted;
+                    if sr.orphan_guard_triggered
+                        && let Some(reason) = sr.orphan_guard_reason.as_deref()
+                        && !reason.trim().is_empty()
+                        && !orphan_guard_reasons.iter().any(|r| r == reason)
+                    {
+                        orphan_guard_reasons.push(reason.to_owned());
+                    }
+                }
                 all_added_entries.extend(rep.added_entries.iter().cloned());
                 all_removed_paths.extend(rep.removed_paths.iter().cloned());
                 all_strm_reports.extend(rep.strm_reports.iter().cloned());
@@ -5565,13 +5598,17 @@ async fn sync_life_events(_auth: AdminAuth, State(state): State<AppState>) -> Re
             }
             Err(e) => {
                 failed_accounts += 1;
+                let err_str = e.to_string();
+                if first_error.is_none() {
+                    first_error = Some(format!("{}：{}", target.account_name, err_str));
+                }
                 results.push(json!({
                     "account_key": target.account_key,
                     "account_name": target.account_name,
                     "binding_generation": target.binding_generation,
                     "polled_events": 0,
                     "new_events": 0,
-                    "error": e.to_string(),
+                    "error": err_str,
                 }));
             }
         }
@@ -5589,16 +5626,56 @@ async fn sync_life_events(_auth: AdminAuth, State(state): State<AppState>) -> Re
         json!({
             "life_events_polled": true,
             "accounts_polled": targets.len(),
+            "accounts_failed": failed_accounts,
             "new_events": total_new_events,
         }),
     );
 
+    let orphan_guard_triggered = !orphan_guard_reasons.is_empty()
+        || all_strm_reports.iter().any(|r| r.orphan_guard_triggered);
+    let message = if failed_accounts == targets.len() {
+        format!(
+            "115 变动检查失败：{}",
+            first_error.as_deref().unwrap_or("请检查 115 账号登录态")
+        )
+    } else if failed_accounts > 0 {
+        format!(
+            "115 变动检查部分失败（{} / {} 个账号失败）：{}",
+            failed_accounts,
+            targets.len(),
+            first_error.as_deref().unwrap_or("请查看账号状态")
+        )
+    } else if enabled_tasks_count == 0 {
+        "当前没有已启用的 STRM 任务，已跳过变动同步".to_owned()
+    } else if total_new_events > 0 || total_strm_written > 0 || total_orphans_deleted > 0 {
+        let mut msg = format!(
+            "已完成 115 变动检查：处理 {} 条变动，新增 {}，清理孤儿 {}",
+            total_new_events, total_strm_written, total_orphans_deleted
+        );
+        if orphan_guard_triggered {
+            if let Some(reason) = orphan_guard_reasons.first() {
+                msg.push_str(&format!("（注意：{reason}）"));
+            } else {
+                msg.push_str("（注意：已触发孤儿清理安全保护）");
+            }
+        }
+        msg
+    } else {
+        "已完成 115 变动检查，暂无新增变更".to_owned()
+    };
+
     Json(json!({
-        "message": "已完成 115 变动检查",
+        "message": message,
         "accounts_polled": targets.len(),
         "accounts_failed": failed_accounts,
+        "enabled_tasks": enabled_tasks_count,
+        "first_error": first_error,
         "polled_events": total_polled_events,
         "new_events": total_new_events,
+        "strm_written": total_strm_written,
+        "orphans_deleted": total_orphans_deleted,
+        "orphan_guard_triggered": orphan_guard_triggered,
+        "orphan_guard_reasons": orphan_guard_reasons,
         "strm_reports": all_strm_reports,
         "results": results,
         "report": first_report,
@@ -5606,18 +5683,34 @@ async fn sync_life_events(_auth: AdminAuth, State(state): State<AppState>) -> Re
     .into_response()
 }
 
+fn is_virtual_binding_scope_key(key: &str) -> bool {
+    let k = key.trim();
+    k == "115:global" || k.starts_with("115:account:") || k.starts_with("strm:task:")
+}
+
 async fn life_events_status(_auth: AdminAuth, State(state): State<AppState>) -> Response {
-    let life_cfg = state.config.read().strm.life_events.clone();
+    let (life_cfg, has_enabled_task) = {
+        let cfg = state.config.read();
+        (
+            cfg.strm.life_events.clone(),
+            cfg.strm.tasks.iter().any(|t| t.enabled),
+        )
+    };
     let high_water = state
         .store
         .get_binding_generation_high_water()
         .await
         .unwrap_or(1);
-    let states = state
+    let raw_states = state
         .store
         .list_life_event_states()
         .await
         .unwrap_or_default();
+    let states: Vec<_> = raw_states
+        .into_iter()
+        .filter(|row| !is_virtual_binding_scope_key(&row.account_key))
+        .collect();
+    let eligible_targets = collect_eligible_115_sync_targets(&state).await;
     let init_mode = life_cfg.effective_init_mode();
     let accounts: Vec<Value> = states
         .iter()
@@ -5636,17 +5729,37 @@ async fn life_events_status(_auth: AdminAuth, State(state): State<AppState>) -> 
             })
         })
         .collect();
+    let eligible_accounts: Vec<Value> = eligible_targets
+        .iter()
+        .map(|t| {
+            json!({
+                "account_key": t.account_key,
+                "account_name": t.account_name,
+            })
+        })
+        .collect();
     let primary_cursor = states.first().cloned();
-    let running = life_cfg.enabled && state.pool115.primary_driver().is_some();
+    let running = life_cfg.enabled && has_enabled_task && !eligible_targets.is_empty();
+    let not_running_reason: Option<&str> = if !life_cfg.enabled {
+        None
+    } else if eligible_targets.is_empty() {
+        Some("未检测到已启用的 115 Cookie 账号（115 变动接口暂不支持纯 Open115 令牌）")
+    } else if !has_enabled_task {
+        Some("当前没有已启用的 STRM 任务")
+    } else {
+        None
+    };
 
     Json(json!({
         "enabled": life_cfg.enabled,
         "running": running,
+        "not_running_reason": not_running_reason,
         "poll_interval_seconds": life_cfg.effective_poll_interval_secs(),
         "error_backoff_seconds": life_cfg.effective_error_backoff_secs(),
         "init_mode": init_mode,
         "binding_generation_high_water": high_water,
         "accounts": accounts,
+        "eligible_accounts": eligible_accounts,
         "cursor": primary_cursor,
     }))
     .into_response()
@@ -8579,6 +8692,56 @@ mod tests {
         assert_eq!(
             fetch_safe_remote_avatar_inner(&format!("{base}/huge.png"), true).await,
             Err(StatusCode::BAD_GATEWAY)
+        );
+    }
+
+    #[tokio::test]
+    async fn life_events_status_filters_virtual_scopes_and_explains_not_running_reason() {
+        let (_dir, state, app, tok) = setup().await;
+
+        // Seed legacy phantom virtual scope rows + one real account row
+        state
+            .store
+            .reset_cursor_for_generation("115:global", 2)
+            .await
+            .unwrap();
+        state
+            .store
+            .reset_cursor_for_generation("115:account:主账号", 2)
+            .await
+            .unwrap();
+        state
+            .store
+            .reset_cursor_for_generation("strm:task:0", 2)
+            .await
+            .unwrap();
+        state
+            .store
+            .upsert_life_event_state("uid:99999", 2, "id:42", 1, "")
+            .await
+            .unwrap();
+
+        {
+            let mut cfg = state.config.write();
+            cfg.strm.life_events.enabled = true;
+            cfg.strm.tasks.clear();
+        }
+
+        let (st, raw) =
+            call_api_raw(&app, "GET", "/api/strm/life-events/status", Some(&tok), None).await;
+        assert_eq!(st, StatusCode::OK, "raw={raw}");
+        let body: Value = serde_json::from_str(&raw).unwrap();
+        let accounts = body["accounts"].as_array().unwrap();
+        assert_eq!(
+            accounts.len(),
+            1,
+            "virtual binding scopes must be excluded from life-events status: {accounts:?}"
+        );
+        assert_eq!(accounts[0]["account_key"], "uid:99999");
+        assert_eq!(body["running"], false);
+        assert!(
+            body["not_running_reason"].as_str().is_some_and(|s| !s.is_empty()),
+            "should explain why listener is not running: {body:?}"
         );
     }
 }

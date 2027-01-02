@@ -5665,13 +5665,13 @@ impl AppState {
             for (scope, new_gen) in &bumped {
                 let _ = self
                     .store
-                    .reset_cursor_for_generation(scope, *new_gen)
+                    .invalidate_existing_cursor_for_generation(scope, *new_gen)
                     .await;
             }
             for (drv_name, new_gen) in &bumped_driver_names {
                 let _ = self
                     .store
-                    .reset_cursor_for_generation(drv_name, *new_gen)
+                    .invalidate_existing_cursor_for_generation(drv_name, *new_gen)
                     .await;
             }
             for baseline_key in &bumped_baseline_keys {

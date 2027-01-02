@@ -1416,6 +1416,261 @@ impl IncrementalSyncer {
     }
 
     #[allow(clippy::too_many_arguments)]
+    async fn remove_tracked_dir_from_snapshot(
+        &self,
+        global_cfg: &StrmConfig,
+        task: &StrmTaskConfig,
+        cache_driver_name: &str,
+        meta_exts: &HashSet<String>,
+        snap: &mut crate::baseline::BaselineSnapshot,
+        old_dir_path: &str,
+        task_report: &mut StrmRunReport,
+        incremental_applied: &mut usize,
+    ) {
+        let old_dir_norm = normalize_cloud_path(old_dir_path);
+        let old_prefix = format!("{}/", old_dir_norm.trim_end_matches('/'));
+
+        let removed_file_ids: Vec<String> = snap
+            .file_map
+            .iter()
+            .filter(|(_, entry)| entry.path.starts_with(&old_prefix))
+            .map(|(fid, _)| fid.clone())
+            .collect();
+
+        let mut removed_paths_seen = HashSet::new();
+        for fid in removed_file_ids {
+            if let Some(old) = snap.file_map.remove(&fid) {
+                removed_paths_seen.insert(old.path.clone());
+                let _ = self
+                    .store
+                    .delete_remote_file_by_path(cache_driver_name, &old.path)
+                    .await;
+                let _ = self.store.delete_path_pickcode_by_path(&old.path).await;
+                if old.is_media {
+                    if let Ok(Some(removed_path)) = self
+                        .generator
+                        .remove_single_file_with_path(global_cfg, task, &old.path)
+                        .await
+                    {
+                        task_report.orphans_deleted += 1;
+                        *incremental_applied += 1;
+                        record_incremental_removed_path(
+                            task_report,
+                            removed_path.to_string_lossy().into_owned(),
+                        );
+                    }
+                } else if task.download_metadata && matches_ext_set(&old.name, meta_exts) {
+                    let _ = self
+                        .generator
+                        .remove_single_sidecar(global_cfg, task, &old.path)
+                        .await;
+                }
+            }
+        }
+
+        // Also clean any observed media files under the deleted directory not present in file_map.
+        let orphan_obs_paths: Vec<String> = snap
+            .files
+            .iter()
+            .filter(|obs| {
+                obs.path.starts_with(&old_prefix) && !removed_paths_seen.contains(&obs.path)
+            })
+            .map(|obs| obs.path.clone())
+            .collect();
+        for old_path in orphan_obs_paths {
+            let _ = self
+                .store
+                .delete_remote_file_by_path(cache_driver_name, &old_path)
+                .await;
+            let _ = self.store.delete_path_pickcode_by_path(&old_path).await;
+            if let Ok(Some(removed_path)) = self
+                .generator
+                .remove_single_file_with_path(global_cfg, task, &old_path)
+                .await
+            {
+                task_report.orphans_deleted += 1;
+                *incremental_applied += 1;
+                record_incremental_removed_path(
+                    task_report,
+                    removed_path.to_string_lossy().into_owned(),
+                );
+            }
+        }
+
+        snap.files.retain(|x| !x.path.starts_with(&old_prefix));
+        snap.dir_map
+            .retain(|_, dpath| dpath != &old_dir_norm && !dpath.starts_with(&old_prefix));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn relocate_tracked_dir_in_snapshot(
+        &self,
+        driver: &Arc<dyn StorageDriver>,
+        global_cfg: &StrmConfig,
+        task: &StrmTaskConfig,
+        effective_gen: i64,
+        cache_driver_name: &str,
+        meta_exts: &HashSet<String>,
+        snap: &mut crate::baseline::BaselineSnapshot,
+        old_dir_path: &str,
+        new_dir_path: &str,
+        task_report: &mut StrmRunReport,
+        incremental_applied: &mut usize,
+    ) -> std::result::Result<bool, String> {
+        let old_dir_norm = normalize_cloud_path(old_dir_path);
+        let new_dir_norm = normalize_cloud_path(new_dir_path);
+        if old_dir_norm == new_dir_norm {
+            return Ok(true);
+        }
+        let old_prefix = format!("{}/", old_dir_norm.trim_end_matches('/'));
+        if new_dir_norm.starts_with(&old_prefix) {
+            return Ok(false);
+        }
+
+        for dpath in snap.dir_map.values_mut() {
+            if *dpath == old_dir_norm {
+                *dpath = new_dir_norm.clone();
+            } else if let Some(suffix) = dpath.strip_prefix(&old_prefix) {
+                *dpath = format!("{}/{}", new_dir_norm.trim_end_matches('/'), suffix);
+            }
+        }
+
+        let dir_path_to_id: HashMap<String, String> = snap
+            .dir_map
+            .iter()
+            .map(|(id, p)| (p.clone(), id.clone()))
+            .collect();
+
+        let affected_ids: Vec<String> = snap
+            .file_map
+            .iter()
+            .filter(|(_, entry)| entry.path.starts_with(&old_prefix))
+            .map(|(fid, _)| fid.clone())
+            .collect();
+
+        let sys_host = self.generator.system_host();
+        for fid in affected_ids {
+            let Some(mut entry) = snap.file_map.remove(&fid) else {
+                continue;
+            };
+            let old_path = entry.path.clone();
+            let suffix = &old_path[old_prefix.len()..];
+            let new_path = format!("{}/{}", new_dir_norm.trim_end_matches('/'), suffix);
+
+            let _ = self
+                .store
+                .delete_remote_file_by_path(cache_driver_name, &old_path)
+                .await;
+            let _ = self.store.delete_path_pickcode_by_path(&old_path).await;
+
+            let parent_id = parent_cloud_path(&new_path)
+                .and_then(|pp| dir_path_to_id.get(&pp).cloned())
+                .unwrap_or_default();
+            let vf = VfsFile {
+                id: fid.clone(),
+                parent_id,
+                name: entry.name.clone(),
+                path: new_path.clone(),
+                size: entry.size,
+                sha1: entry.sha1.clone(),
+                pick_code: entry.pick_code.clone(),
+                is_dir: false,
+                ..Default::default()
+            };
+            if let Some(row) = vfs_file_to_remote_cache_row(cache_driver_name, &vf)
+                && self.store.upsert_remote_file(&row).await.is_ok()
+            {
+                task_report.remote_files_cached += 1;
+            }
+
+            if entry.is_media {
+                if let Ok(Some(removed_path)) = self
+                    .generator
+                    .remove_single_file_with_path(global_cfg, task, &old_path)
+                    .await
+                {
+                    task_report.orphans_deleted += 1;
+                    *incremental_applied += 1;
+                    record_incremental_removed_path(
+                        task_report,
+                        removed_path.to_string_lossy().into_owned(),
+                    );
+                }
+                match self
+                    .generator
+                    .apply_single_file_with_path(
+                        global_cfg,
+                        task,
+                        &vf,
+                        effective_gen,
+                        &sys_host,
+                        0,
+                    )
+                    .await
+                {
+                    Ok(Some(out_path)) => {
+                        task_report.strm_written += 1;
+                        *incremental_applied += 1;
+                        record_incremental_added_entry(
+                            task_report,
+                            build_generated_entry(
+                                out_path.to_string_lossy().into_owned(),
+                                &vf,
+                                cache_driver_name,
+                                task,
+                            ),
+                        );
+                    }
+                    Ok(None) => task_report.strm_unchanged += 1,
+                    Err(e) => {
+                        entry.path = old_path;
+                        snap.file_map.insert(fid, entry);
+                        return Err(format!("apply {new_path}: {e}"));
+                    }
+                }
+                let obs = ObservedFile {
+                    file_id: fid.clone(),
+                    path: new_path.clone(),
+                    name: entry.name.clone(),
+                    size: entry.size,
+                    sha1: entry.sha1.clone(),
+                    pick_code: entry.pick_code.clone(),
+                };
+                snap.files.retain(|x| x.path != old_path && x.path != new_path);
+                snap.files.push(obs.clone());
+                task_report.observed_files.push(obs);
+            } else if task.download_metadata && matches_ext_set(&entry.name, meta_exts) {
+                let moved = self
+                    .generator
+                    .move_single_sidecar(global_cfg, task, &old_path, &new_path)
+                    .await
+                    .unwrap_or(false);
+                if moved {
+                    *incremental_applied += 1;
+                } else if let Ok(true) = self
+                    .generator
+                    .download_single_sidecar(driver, global_cfg, task, &vf)
+                    .await
+                {
+                    task_report.metadata_downloaded += 1;
+                    *incremental_applied += 1;
+                }
+            }
+
+            entry.path = new_path;
+            snap.file_map.insert(fid, entry);
+        }
+
+        // Update any remaining observed files under old_dir that were not in file_map.
+        for obs in &mut snap.files {
+            if let Some(suffix) = obs.path.strip_prefix(&old_prefix) {
+                obs.path = format!("{}/{}", new_dir_norm.trim_end_matches('/'), suffix);
+            }
+        }
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn apply_events_to_task_snapshot(
         &self,
         driver: &Arc<dyn StorageDriver>,
@@ -1654,9 +1909,72 @@ impl IncrementalSyncer {
                         }
                         // Move
                         5 | 6 => {
-                            if snap.dir_map.contains_key(&ev.file_id) {
-                                needs_full_rescan = true;
-                                break;
+                            if let Some(old_dir_path) = snap.dir_map.get(&ev.file_id).cloned() {
+                                if ev.file_id == snap.root_dir_id {
+                                    needs_full_rescan = true;
+                                    break;
+                                }
+                                if let Some(new_parent_path) = snap.dir_map.get(&ev.parent_id).cloned() {
+                                    let dir_name = if ev.file_name.trim().is_empty() {
+                                        old_dir_path
+                                            .rsplit('/')
+                                            .next()
+                                            .unwrap_or_default()
+                                            .to_owned()
+                                    } else {
+                                        ev.file_name.clone()
+                                    };
+                                    if dir_name.is_empty() {
+                                        needs_full_rescan = true;
+                                        break;
+                                    }
+                                    let new_dir_path = join_cloud_path(&new_parent_path, &dir_name);
+                                    match self
+                                        .relocate_tracked_dir_in_snapshot(
+                                            driver,
+                                            global_cfg,
+                                            task,
+                                            effective_gen,
+                                            &cache_driver_name,
+                                            meta_exts,
+                                            snap,
+                                            &old_dir_path,
+                                            &new_dir_path,
+                                            task_report,
+                                            &mut report.incremental_applied,
+                                        )
+                                        .await
+                                    {
+                                        Ok(true) => {
+                                            snap_dirty = true;
+                                            continue;
+                                        }
+                                        Ok(false) => {
+                                            needs_full_rescan = true;
+                                            break;
+                                        }
+                                        Err(err_msg) => {
+                                            task_report.errors.push(err_msg);
+                                            failed_event_ids.push(ev_id.clone());
+                                            continue;
+                                        }
+                                    }
+                                } else {
+                                    // Tracked subdirectory moved OUT of this task's monitored scope
+                                    self.remove_tracked_dir_from_snapshot(
+                                        global_cfg,
+                                        task,
+                                        &cache_driver_name,
+                                        meta_exts,
+                                        snap,
+                                        &old_dir_path,
+                                        task_report,
+                                        &mut report.incremental_applied,
+                                    )
+                                    .await;
+                                    snap_dirty = true;
+                                    continue;
+                                }
                             }
                             let old_entry = snap.file_map.remove(&ev.file_id);
                             let new_parent = snap.dir_map.get(&ev.parent_id).cloned();
@@ -1942,9 +2260,51 @@ impl IncrementalSyncer {
                         }
                         // Rename
                         24 => {
-                            if snap.dir_map.contains_key(&ev.file_id) {
-                                needs_full_rescan = true;
-                                break;
+                            if let Some(old_dir_path) = snap.dir_map.get(&ev.file_id).cloned() {
+                                if ev.file_id == snap.root_dir_id || ev.file_name.trim().is_empty() {
+                                    needs_full_rescan = true;
+                                    break;
+                                }
+                                let parent_path = snap
+                                    .dir_map
+                                    .get(&ev.parent_id)
+                                    .cloned()
+                                    .or_else(|| parent_cloud_path(&old_dir_path));
+                                let Some(parent_path) = parent_path else {
+                                    needs_full_rescan = true;
+                                    break;
+                                };
+                                let new_dir_path = join_cloud_path(&parent_path, &ev.file_name);
+                                match self
+                                    .relocate_tracked_dir_in_snapshot(
+                                        driver,
+                                        global_cfg,
+                                        task,
+                                        effective_gen,
+                                        &cache_driver_name,
+                                        meta_exts,
+                                        snap,
+                                        &old_dir_path,
+                                        &new_dir_path,
+                                        task_report,
+                                        &mut report.incremental_applied,
+                                    )
+                                    .await
+                                {
+                                    Ok(true) => {
+                                        snap_dirty = true;
+                                        continue;
+                                    }
+                                    Ok(false) => {
+                                        needs_full_rescan = true;
+                                        break;
+                                    }
+                                    Err(err_msg) => {
+                                        task_report.errors.push(err_msg);
+                                        failed_event_ids.push(ev_id.clone());
+                                        continue;
+                                    }
+                                }
                             }
                             if let Some(old) = snap.file_map.remove(&ev.file_id) {
                                 snap_dirty = true;
@@ -2104,9 +2464,24 @@ impl IncrementalSyncer {
                         }
                         // Delete
                         22 => {
-                            if snap.dir_map.contains_key(&ev.file_id) {
-                                needs_full_rescan = true;
-                                break;
+                            if let Some(old_dir_path) = snap.dir_map.get(&ev.file_id).cloned() {
+                                if ev.file_id == snap.root_dir_id {
+                                    needs_full_rescan = true;
+                                    break;
+                                }
+                                self.remove_tracked_dir_from_snapshot(
+                                    global_cfg,
+                                    task,
+                                    &cache_driver_name,
+                                    meta_exts,
+                                    snap,
+                                    &old_dir_path,
+                                    task_report,
+                                    &mut report.incremental_applied,
+                                )
+                                .await;
+                                snap_dirty = true;
+                                continue;
                             }
                             if let Some(old) = snap.file_map.remove(&ev.file_id) {
                                 snap_dirty = true;
@@ -2176,6 +2551,58 @@ impl IncrementalSyncer {
                                         .remove_single_sidecar(global_cfg, task, &full_path)
                                         .await;
                                     snap_dirty = true;
+                                }
+                            }
+                        }
+                        // Directory rename (type 20): relocate tracked subdirs incrementally,
+                        // fall back to full rescan when root dir itself is renamed or unknown.
+                        20 if snap.dir_map.contains_key(&ev.file_id) => {
+                            let old_dir_path = snap.dir_map.get(&ev.file_id).cloned().unwrap_or_default();
+                            if ev.file_id == snap.root_dir_id
+                                || old_dir_path.is_empty()
+                                || ev.file_name.trim().is_empty()
+                            {
+                                needs_full_rescan = true;
+                                break;
+                            }
+                            let parent_path = snap
+                                .dir_map
+                                .get(&ev.parent_id)
+                                .cloned()
+                                .or_else(|| parent_cloud_path(&old_dir_path));
+                            let Some(parent_path) = parent_path else {
+                                needs_full_rescan = true;
+                                break;
+                            };
+                            let new_dir_path = join_cloud_path(&parent_path, &ev.file_name);
+                            match self
+                                .relocate_tracked_dir_in_snapshot(
+                                    driver,
+                                    global_cfg,
+                                    task,
+                                    effective_gen,
+                                    &cache_driver_name,
+                                    meta_exts,
+                                    snap,
+                                    &old_dir_path,
+                                    &new_dir_path,
+                                    task_report,
+                                    &mut report.incremental_applied,
+                                )
+                                .await
+                            {
+                                Ok(true) => {
+                                    snap_dirty = true;
+                                    continue;
+                                }
+                                Ok(false) => {
+                                    needs_full_rescan = true;
+                                    break;
+                                }
+                                Err(err_msg) => {
+                                    task_report.errors.push(err_msg);
+                                    failed_event_ids.push(ev_id.clone());
+                                    continue;
                                 }
                             }
                         }
@@ -4549,5 +4976,205 @@ mod tests {
         .unwrap();
         assert_eq!(k1, path_key);
         assert_eq!(hit1.unwrap().snapshot.cursor, "id:30");
+    }
+
+    #[tokio::test]
+    async fn incremental_subdir_move_rename_and_delete_clean_old_strms_without_full_rescan() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+        let generator = Arc::new(StrmGenerator::new(store.clone(), EventBus::new(16)));
+        let syncer = IncrementalSyncer::new(store.clone(), generator.clone());
+
+        let out_dir = tempfile::tempdir().unwrap();
+        let out_str = out_dir.path().to_string_lossy().into_owned();
+        let task = StrmTaskConfig {
+            name: "movies".into(),
+            path: "/Movies".into(),
+            output_dir: out_str.clone(),
+            enabled: true,
+            clean_orphans: true,
+            ..Default::default()
+        };
+        let cfg = StrmConfig {
+            redirect_host: "http://127.0.0.1:2083".into(),
+            tasks: vec![task.clone()],
+            ..Default::default()
+        };
+
+        // Seed initial local .strm files and baseline snapshot with tracked subdirectories
+        let f_action = VfsFile {
+            id: "f_diehard".into(),
+            parent_id: "cid-action".into(),
+            name: "DieHard.mkv".into(),
+            path: "/Movies/Action/DieHard.mkv".into(),
+            size: 4096,
+            pick_code: "pc_diehard".into(),
+            is_dir: false,
+            ..Default::default()
+        };
+        let f_comedy = VfsFile {
+            id: "f_mask".into(),
+            parent_id: "cid-comedy".into(),
+            name: "Mask.mkv".into(),
+            path: "/Movies/Comedy/Mask.mkv".into(),
+            size: 2048,
+            pick_code: "pc_mask".into(),
+            is_dir: false,
+            ..Default::default()
+        };
+        generator
+            .apply_single_file(&cfg, &task, &f_action, 1)
+            .await
+            .unwrap();
+        generator
+            .apply_single_file(&cfg, &task, &f_comedy, 1)
+            .await
+            .unwrap();
+        assert!(out_dir.path().join("Action/DieHard.strm").exists());
+        assert!(out_dir.path().join("Comedy/Mask.strm").exists());
+
+        let mut dir_map = HashMap::new();
+        dir_map.insert("cid-1".into(), "/Movies".into());
+        dir_map.insert("cid-action".into(), "/Movies/Action".into());
+        dir_map.insert("cid-archive".into(), "/Movies/Archive".into());
+        dir_map.insert("cid-comedy".into(), "/Movies/Comedy".into());
+
+        let mut file_map = HashMap::new();
+        file_map.insert(
+            "f_diehard".into(),
+            BaselineFileEntry {
+                path: f_action.path.clone(),
+                pick_code: f_action.pick_code.clone(),
+                name: f_action.name.clone(),
+                size: f_action.size,
+                sha1: String::new(),
+                is_media: true,
+            },
+        );
+        file_map.insert(
+            "f_mask".into(),
+            BaselineFileEntry {
+                path: f_comedy.path.clone(),
+                pick_code: f_comedy.pick_code.clone(),
+                name: f_comedy.name.clone(),
+                size: f_comedy.size,
+                sha1: String::new(),
+                is_media: true,
+            },
+        );
+        let snap = crate::baseline::BaselineSnapshot {
+            task_key: "movies".into(),
+            root_path: "/Movies".into(),
+            root_dir_id: "cid-1".into(),
+            cursor: "id:100".into(),
+            captured_at: chrono::Utc::now().timestamp(),
+            files: vec![
+                ObservedFile {
+                    file_id: f_action.id.clone(),
+                    path: f_action.path.clone(),
+                    name: f_action.name.clone(),
+                    size: f_action.size,
+                    sha1: String::new(),
+                    pick_code: f_action.pick_code.clone(),
+                },
+                ObservedFile {
+                    file_id: f_comedy.id.clone(),
+                    path: f_comedy.path.clone(),
+                    name: f_comedy.name.clone(),
+                    size: f_comedy.size,
+                    sha1: String::new(),
+                    pick_code: f_comedy.pick_code.clone(),
+                },
+            ],
+            dir_map,
+            file_map,
+        };
+        save_baseline_snapshot(&store, "acct1", &out_str, 1, "cid-1", &snap)
+            .await
+            .unwrap();
+        store
+            .upsert_life_event_state("acct1", 1, "id:100", 0, "")
+            .await
+            .unwrap();
+
+        let driver = Arc::new(MockIncrementalDriver::new("acct1"));
+
+        // 1. Move subdir /Movies/Action -> /Movies/Archive/Action (event_type 5)
+        *driver.events.lock().unwrap() = vec![BehaviorEvent {
+            id: 101,
+            event_type: 5,
+            file_id: "cid-action".into(),
+            parent_id: "cid-archive".into(),
+            file_name: "Action".into(),
+            update_time: 1_700_000_101,
+            ..Default::default()
+        }];
+        let r_move = syncer
+            .poll_and_sync("acct1", 1, driver.clone(), &cfg, std::slice::from_ref(&task))
+            .await
+            .unwrap();
+        assert!(!r_move.triggered_full_fallback);
+        assert_eq!(driver.scan_calls.load(Ordering::SeqCst), 0);
+        assert!(!out_dir.path().join("Action/DieHard.strm").exists());
+        assert!(!out_dir.path().join("Action").exists(), "old empty Action dir must be pruned");
+        assert!(out_dir.path().join("Archive/Action/DieHard.strm").exists());
+
+        // 2. Rename subdir /Movies/Archive/Action -> /Movies/Archive/Classics (event_type 20)
+        *driver.events.lock().unwrap() = vec![BehaviorEvent {
+            id: 102,
+            event_type: 20,
+            file_id: "cid-action".into(),
+            parent_id: "cid-archive".into(),
+            file_name: "Classics".into(),
+            update_time: 1_700_000_102,
+            ..Default::default()
+        }];
+        let r_rename = syncer
+            .poll_and_sync("acct1", 1, driver.clone(), &cfg, std::slice::from_ref(&task))
+            .await
+            .unwrap();
+        assert!(!r_rename.triggered_full_fallback);
+        assert_eq!(driver.scan_calls.load(Ordering::SeqCst), 0);
+        assert!(!out_dir.path().join("Archive/Action/DieHard.strm").exists());
+        assert!(!out_dir.path().join("Archive/Action").exists());
+        assert!(out_dir.path().join("Archive/Classics/DieHard.strm").exists());
+
+        // 3. Move subdir OUT of monitored scope (/Movies/Archive/Classics -> outside cid-trash)
+        *driver.events.lock().unwrap() = vec![BehaviorEvent {
+            id: 103,
+            event_type: 5,
+            file_id: "cid-action".into(),
+            parent_id: "cid-outside".into(),
+            file_name: "Classics".into(),
+            update_time: 1_700_000_103,
+            ..Default::default()
+        }];
+        let r_move_out = syncer
+            .poll_and_sync("acct1", 1, driver.clone(), &cfg, std::slice::from_ref(&task))
+            .await
+            .unwrap();
+        assert!(!r_move_out.triggered_full_fallback);
+        assert_eq!(driver.scan_calls.load(Ordering::SeqCst), 0);
+        assert!(!out_dir.path().join("Archive/Classics/DieHard.strm").exists());
+        assert!(!out_dir.path().join("Archive").exists());
+
+        // 4. Delete subdir /Movies/Comedy (event_type 22)
+        *driver.events.lock().unwrap() = vec![BehaviorEvent {
+            id: 104,
+            event_type: 22,
+            file_id: "cid-comedy".into(),
+            parent_id: "cid-1".into(),
+            file_name: "Comedy".into(),
+            update_time: 1_700_000_104,
+            ..Default::default()
+        }];
+        let r_del = syncer
+            .poll_and_sync("acct1", 1, driver.clone(), &cfg, std::slice::from_ref(&task))
+            .await
+            .unwrap();
+        assert!(!r_del.triggered_full_fallback);
+        assert_eq!(driver.scan_calls.load(Ordering::SeqCst), 0);
+        assert!(!out_dir.path().join("Comedy/Mask.strm").exists());
+        assert!(!out_dir.path().join("Comedy").exists());
     }
 }

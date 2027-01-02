@@ -2039,12 +2039,21 @@ fn spawn_scheduled_strm_task_inner(
         match res {
             Ok((report, used_incremental)) => {
                 let mode_label = if used_incremental { "增量" } else { "全量" };
+                let guard_suffix = if report.orphan_guard_triggered {
+                    match report.orphan_guard_reason.as_deref() {
+                        Some(reason) if !reason.trim().is_empty() => format!("（注意：{reason}）"),
+                        _ => "（注意：已触发孤儿清理安全保护）".to_owned(),
+                    }
+                } else {
+                    String::new()
+                };
                 let summary = format!(
-                    "定时 STRM 任务「{}」({mode_label})完成：写入 {}、未变 {}、清理孤儿 {}",
+                    "定时 STRM 任务「{}」({mode_label})完成：写入 {}、未变 {}、清理孤儿 {}{}",
                     display_name,
                     report.strm_written,
                     report.strm_unchanged,
-                    report.orphans_deleted
+                    report.orphans_deleted,
+                    guard_suffix
                 );
                 handle.complete(&summary);
                 notify_media_servers_if_changed(&state, std::slice::from_ref(&report)).await;
@@ -2056,11 +2065,18 @@ fn spawn_scheduled_strm_task_inner(
                         "task_name": display_name,
                         "strm_written": report.strm_written,
                         "orphans_deleted": report.orphans_deleted,
+                        "orphan_guard_triggered": report.orphan_guard_triggered,
+                        "orphan_guard_reason": report.orphan_guard_reason,
                         "incremental": used_incremental,
                         "scheduled": true,
                     }),
                 );
-                state.emit_system_log("info", "strm", summary, None);
+                let log_level = if report.orphan_guard_triggered {
+                    "warn"
+                } else {
+                    "info"
+                };
+                state.emit_system_log(log_level, "strm", summary, None);
             }
             Err(e) => {
                 if handle.is_cancelled() {
@@ -7134,8 +7150,9 @@ fn collect_multi_account_sync_targets(state: &AppState) -> Vec<AccountSyncTarget
 }
 
 async fn run_incremental_life_events_loop(state: AppState, mut cancel_rx: watch::Receiver<bool>) {
-    let mut last_poll = Instant::now();
+    let mut last_poll_by_account: HashMap<String, Instant> = HashMap::new();
     let mut backoff_by_account: HashMap<String, Instant> = HashMap::new();
+    let mut was_enabled = false;
 
     let mut tick = tokio::time::interval(Duration::from_secs(30));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -7161,26 +7178,42 @@ async fn run_incremental_life_events_loop(state: AppState, mut cancel_rx: watch:
                 };
                 // Wave 5 minimal-request principle: 0 calls when disabled or no enabled tasks.
                 if !life_enabled || !tasks.iter().any(|t| t.enabled) {
+                    if !life_enabled {
+                        was_enabled = false;
+                        last_poll_by_account.clear();
+                        backoff_by_account.clear();
+                    }
                     continue;
                 }
-                if last_poll.elapsed() < Duration::from_secs(poll_secs) {
-                    continue;
+                if !was_enabled {
+                    // Freshly enabled (or startup): allow immediate poll on this tick instead of
+                    // waiting a full poll interval (default 30 min).
+                    was_enabled = true;
+                    last_poll_by_account.clear();
+                    backoff_by_account.clear();
                 }
+
                 let targets = collect_multi_account_sync_targets(&state);
                 if targets.is_empty() {
                     continue;
                 }
-                last_poll = Instant::now();
 
+                let now = Instant::now();
                 let mut all_strm_reports = Vec::new();
                 let mut total_new_events = 0usize;
+                let mut polled_any = false;
+
                 for target in &targets {
-                    if backoff_by_account
-                        .get(&target.account_key)
-                        .is_some_and(|until| Instant::now() < *until)
+                    if let Some(retry_at) = backoff_by_account.get(&target.account_key) {
+                        if now < *retry_at {
+                            continue;
+                        }
+                    } else if let Some(last_ok) = last_poll_by_account.get(&target.account_key)
+                        && last_ok.elapsed() < Duration::from_secs(poll_secs)
                     {
                         continue;
                     }
+
                     let acct_lock = state
                         .life_events_locks
                         .entry(target.account_key.clone())
@@ -7191,6 +7224,7 @@ async fn run_incremental_life_events_loop(state: AppState, mut cancel_rx: watch:
                     if !idle_tasks.iter().any(|t| t.enabled) {
                         continue;
                     }
+                    polled_any = true;
                     match state
                         .incremental
                         .poll_and_sync_account(target, &strm_cfg, &idle_tasks)
@@ -7198,6 +7232,7 @@ async fn run_incremental_life_events_loop(state: AppState, mut cancel_rx: watch:
                     {
                         Ok(rep) => {
                             backoff_by_account.remove(&target.account_key);
+                            last_poll_by_account.insert(target.account_key.clone(), Instant::now());
                             total_new_events += rep.new_events;
                             all_strm_reports.extend(rep.strm_reports);
                         }
@@ -7208,6 +7243,7 @@ async fn run_incremental_life_events_loop(state: AppState, mut cancel_rx: watch:
                                 backoff_secs = err_backoff_secs,
                                 "115 incremental sync failed for account; backing off this account only"
                             );
+                            last_poll_by_account.remove(&target.account_key);
                             backoff_by_account.insert(
                                 target.account_key.clone(),
                                 Instant::now() + Duration::from_secs(err_backoff_secs),
@@ -7215,11 +7251,16 @@ async fn run_incremental_life_events_loop(state: AppState, mut cancel_rx: watch:
                         }
                     }
                 }
-                if total_new_events > 0 {
-                    debug!(total_new_events, "115 multi-account incremental sync processed events");
+                if polled_any {
+                    if total_new_events > 0 {
+                        debug!(total_new_events, "115 multi-account incremental sync processed events");
+                    }
                     state.emit_topic_event(
                         "strm",
-                        json!({ "incremental_events": total_new_events }),
+                        json!({
+                            "life_events_polled": true,
+                            "incremental_events": total_new_events,
+                        }),
                     );
                 }
                 if !all_strm_reports.is_empty() {

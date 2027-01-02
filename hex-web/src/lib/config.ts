@@ -219,6 +219,7 @@ export interface StrmTask {
   media_type: string
   redirect_port: number
   download_metadata: boolean
+  clean_orphans?: boolean
   hexpool_exclude?: boolean
 }
 
@@ -534,6 +535,7 @@ const defaultStrmTask: StrmTask = {
   media_type: "auto",
   redirect_port: 0,
   download_metadata: false,
+  clean_orphans: true,
   hexpool_exclude: false,
 }
 
@@ -907,6 +909,7 @@ export function mergeDefaults(data: ConfigInput = {}): ConfigData {
           output_dir: task.output_dir ?? defaultStrmTask.output_dir,
           strip_prefix: task.strip_prefix ?? 0,
           download_metadata: task.download_metadata ?? defaultStrmTask.download_metadata,
+          clean_orphans: task.clean_orphans ?? true,
           hexpool_exclude: Boolean(task.hexpool_exclude),
           strm_format: task?.strm_format || "pickcode",
           media_type: task?.media_type || "auto",

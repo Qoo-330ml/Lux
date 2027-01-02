@@ -46,6 +46,7 @@ const defaultStrmTask: StrmTask = {
   media_type: "auto",
   redirect_port: 0,
   download_metadata: false,
+  clean_orphans: true,
   hexpool_exclude: false,
 }
 
@@ -63,6 +64,7 @@ function normalizeStrmTasks(config: ConfigData): ConfigData {
     ...t,
     strm_format: t.strm_format || "pickcode",
     driver_name: t.driver_name ?? "",
+    clean_orphans: t.clean_orphans ?? true,
   }))
   return normalized
 }
@@ -321,7 +323,13 @@ export default function StrmTaskPage({ embedded = false, configVersion = 0 }: { 
         <div className="hg-inset-group divide-y divide-border">
           {config.strm.tasks.map((task, i) => {
             const isThisRunning = singleTaskRunning === i && strmRunning
-            const outputPreview = task.output_dir?.trim() || `${defaultOutRoot}/${task.name || `STRM任务${i + 1}`}`
+            const outputPreview = task.output_dir?.trim() || defaultOutRoot
+            const normalizedSelfOut = outputPreview.replace(/\/+$/, "")
+            const isSharedOutputDir =
+              normalizedSelfOut.length > 0 &&
+              config.strm.tasks.filter(
+                t => (t.output_dir?.trim() || defaultOutRoot).replace(/\/+$/, "") === normalizedSelfOut,
+              ).length > 1
             return (
               <div
                 key={i}
@@ -370,6 +378,17 @@ export default function StrmTaskPage({ embedded = false, configVersion = 0 }: { 
                           </Link>
                         )
                       })()}
+                      {isSharedOutputDir && (
+                        <Badge
+                          variant="outline"
+                          title="多个 STRM 任务共用同一输出目录；系统会自动清理本任务基线已记录的旧 STRM，建议为各任务设置独立输出子目录以获得完整目录对账"
+                        >
+                          共用输出目录
+                        </Badge>
+                      )}
+                      {task.clean_orphans === false && (
+                        <Badge variant="outline">不清理旧 STRM</Badge>
+                      )}
                       {task.hexpool_exclude && (
                         <Badge variant="outline">不共享至 HexPool</Badge>
                       )}
@@ -421,6 +440,7 @@ export default function StrmTaskPage({ embedded = false, configVersion = 0 }: { 
 
       <LifeEventsCard
         config={config}
+        autoSaveStatus={autoSaveStatus}
         onUpdateLifeEvents={patch =>
           setConfig(prev => ({
             ...prev,
@@ -546,9 +566,12 @@ export default function StrmTaskPage({ embedded = false, configVersion = 0 }: { 
               <Input
                 value={editingTask.output_dir}
                 onChange={e => updateTask(editingIndex, "output_dir", e.target.value)}
-                placeholder={`留空默认使用 ${defaultOutRoot}/${editingTask.name || "任务名"}`}
+                placeholder={`留空默认直接输出到 ${defaultOutRoot}（多任务建议填写独立子目录，如 ${defaultOutRoot}/${editingTask.name || "任务名"}）`}
                 className="font-mono"
               />
+              <p className="text-[11px] text-muted-foreground">
+                留空时会直接输出到全局目录 <span className="font-mono text-foreground">{defaultOutRoot}</span>。若配置了多个 STRM 任务，建议各自填写独立子目录，避免目录互相重叠。
+              </p>
             </div>
 
             <AdvancedSection
@@ -612,6 +635,18 @@ export default function StrmTaskPage({ embedded = false, configVersion = 0 }: { 
               </div>
 
               <div className="divide-y divide-border overflow-hidden rounded-xl border border-border bg-secondary/25">
+                <label className="flex cursor-pointer items-center justify-between gap-3 px-3.5 py-2.5 text-sm">
+                  <div className="min-w-0 flex-1">
+                    <div>自动清理已移走或删除的旧 STRM</div>
+                    <div className="text-[11px] text-muted-foreground">
+                      在 115 移动、重命名或删除媒体文件后，自动移除本地残留的旧 .strm 文件并清理空目录
+                    </div>
+                  </div>
+                  <Switch
+                    checked={editingTask.clean_orphans !== false}
+                    onCheckedChange={v => updateTask(editingIndex, "clean_orphans", v)}
+                  />
+                </label>
                 <label className="flex cursor-pointer items-center justify-between gap-3 px-3.5 py-2.5 text-sm">
                   <span>同步下载元数据（字幕 / NFO / 海报）</span>
                   <Switch
