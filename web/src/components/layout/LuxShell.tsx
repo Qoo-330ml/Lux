@@ -308,8 +308,8 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
   };
 
   const collapsedTitle = useMemo(
-    () => resolveRouteCollapsedTitle(location.pathname, libraries),
-    [location.pathname, libraries],
+    () => resolveRouteCollapsedTitle(location.pathname, libraries, userPortalMounts),
+    [location.pathname, libraries, userPortalMounts],
   );
 
   const isAdminConsoleActive = isAdminConsoleRoute(location.pathname);
@@ -712,13 +712,28 @@ function isAdminConsoleRoute(pathname: string): boolean {
   );
 }
 
-function resolveRouteCollapsedTitle(pathname: string, libraries: LuxLibrary[]): string {
+function resolveRouteCollapsedTitle(
+  pathname: string,
+  libraries: LuxLibrary[],
+  userPortalMounts: PluginUiMountView[],
+): string {
   if (pathname === "/") return "首页";
   if (pathname === "/discover" || pathname.startsWith("/discover/")) return "发现";
   if (pathname === "/libraries") return "媒体库";
   if (pathname === "/favorites") return "收藏";
   if (pathname === "/history") return "观看历史";
-  if (pathname === "/portal" || pathname.startsWith("/portal/")) return "扩展服务";
+  if (pathname === "/portal" || pathname.startsWith("/portal/")) {
+    if (pathname.startsWith("/portal/p/")) {
+      const [rawPluginId = "", rawMountId = ""] = pathname.slice("/portal/p/".length).split("/");
+      const pluginId = safeDecodeURIComponent(rawPluginId);
+      const mountId = safeDecodeURIComponent(rawMountId);
+      const match = userPortalMounts.find(
+        (entry) => entry.pluginId === pluginId && entry.mountId === mountId,
+      );
+      if (match) return match.label;
+    }
+    return "扩展服务";
+  }
   if (pathname === "/search") return "搜索";
   if (pathname.startsWith("/account")) return "账户与偏好";
   if (pathname.startsWith("/libraries/")) {

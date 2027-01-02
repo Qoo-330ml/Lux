@@ -2,6 +2,7 @@ import "./account.css";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ChevronDown,
+  ChevronRight,
   ChevronUp,
   GripVertical,
   Heart,
@@ -14,19 +15,23 @@ import {
   UserRound,
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { useLocation, useNavigate } from "react-router-dom";
+import { Link, useLocation, useNavigate } from "react-router-dom";
 import { LuxButton, LuxSelect, LuxTextField } from "../../components/ui";
 import { ApiError, api } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
 import { clearSessionCaches } from "../../lib/api/session";
-import type { AccountPreferences, AuthSession, LuxUser } from "../../lib/api/types";
+import type { AccountPreferences, AuthSession, LuxUser, PluginUiMountView } from "../../lib/api/types";
 import { useAvatar } from "../../lib/auth/avatar-context";
+import { resolvePluginMountIcon } from "../plugins/plugin-mount-icons";
+import { userPluginMountRoute } from "../plugins/plugin-mount-url";
 import { moveLibrary, orderLibraries } from "./account-settings";
 import { AccentOption, libraryKindLabel, SettingsSection, ToggleRow } from "./sections/AccountSectionPrimitives";
 import { AvatarEditorSection } from "./sections/AvatarEditorSection";
 import { MyMediaRequestsSection } from "./sections/MyMediaRequestsSection";
 import { PasswordChangeForm } from "./sections/PasswordChangeForm";
 import { useAccountPreferencesSync } from "./sections/useAccountPreferencesSync";
+
+const EMPTY_PLUGIN_MOUNTS: PluginUiMountView[] = [];
 
 export function AccountPage({ user }: { user: LuxUser }) {
   const location = useLocation();
@@ -35,6 +40,21 @@ export function AccountPage({ user }: { user: LuxUser }) {
   const accountProfile = useQuery({ queryKey: queryKeys.accountProfile, queryFn: () => api.accountProfile() });
   const libraries = useQuery({ queryKey: queryKeys.libraries, queryFn: () => api.libraries() });
   const playbackSettings = useQuery({ queryKey: queryKeys.userSettings, queryFn: () => api.userSettings() });
+  const userPluginMountsQuery = useQuery({
+    queryKey: queryKeys.userPluginUiMounts,
+    queryFn: () =>
+      typeof api.userPluginUiMounts === "function"
+        ? api.userPluginUiMounts()
+        : Promise.resolve({ mounts: EMPTY_PLUGIN_MOUNTS }),
+    staleTime: 60_000,
+    retry: false,
+  });
+  const userPortalMounts = useMemo(
+    () => (userPluginMountsQuery.data?.mounts ?? EMPTY_PLUGIN_MOUNTS).filter(
+      (mount) => mount.placement === "user_portal_nav",
+    ),
+    [userPluginMountsQuery.data?.mounts],
+  );
   const { avatarUrl, setAvatarUrl } = useAvatar();
   const [playedPercent, setPlayedPercent] = useState("95");
   const {
@@ -399,6 +419,35 @@ export function AccountPage({ user }: { user: LuxUser }) {
             </LuxButton>
             {logout.error ? <p className="lux-error-copy lux-account-logout-error" role="alert">{logout.error.message}</p> : null}
           </div>
+
+          {userPortalMounts.length > 0 ? (
+            <section className="lux-account-extensions-card" aria-label="扩展服务">
+              <span className="lux-account-extensions-title">扩展服务</span>
+              <div className="lux-account-extensions-list">
+                {userPortalMounts.map((mount) => {
+                  const Icon = resolvePluginMountIcon(mount.icon);
+                  return (
+                    <Link
+                      key={`${mount.pluginId}:${mount.mountId}`}
+                      className="lux-account-extension-link"
+                      to={userPluginMountRoute(mount.pluginId, mount.mountId)}
+                    >
+                      <span className="lux-account-extension-icon" aria-hidden="true">
+                        <Icon size={17} strokeWidth={1.9} />
+                      </span>
+                      <span className="lux-account-extension-copy">
+                        <strong>{mount.label}</strong>
+                        {mount.pluginName && mount.pluginName !== mount.label ? (
+                          <small>{mount.pluginName}</small>
+                        ) : null}
+                      </span>
+                      <ChevronRight className="lux-account-extension-chevron" size={16} aria-hidden="true" />
+                    </Link>
+                  );
+                })}
+              </div>
+            </section>
+          ) : null}
         </aside>
 
         <nav className="lux-account-settings-nav" aria-label="账户设置导航">

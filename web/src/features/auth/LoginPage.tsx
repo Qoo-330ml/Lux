@@ -1,13 +1,16 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { FormEvent, type CSSProperties, useEffect, useRef, useState } from "react";
+import { FormEvent, type CSSProperties, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
-import type { PluginLoginBackgroundResponse } from "../../lib/api/types";
+import type { PluginLoginBackgroundResponse, PluginUiMountView } from "../../lib/api/types";
 import { LuxButton, LuxTextField } from "../../components/ui";
+import { resolvePluginMountIcon } from "../plugins/plugin-mount-icons";
+import { publicPluginMountRoute } from "../plugins/plugin-mount-url";
 
 const POSTER_WIDTH_PERCENT = 78;
 const POSTER_COLUMN_COUNT = 5;
 const POSTER_COLUMN_WIDTH_PERCENT = POSTER_WIDTH_PERCENT / 3;
+const EMPTY_PUBLIC_MOUNTS: PluginUiMountView[] = [];
 
 export function LoginPage() {
   const queryClient = useQueryClient();
@@ -17,6 +20,21 @@ export function LoginPage() {
     retry: false,
     staleTime: 5 * 60 * 1000,
   });
+  const publicPluginMountsQuery = useQuery({
+    queryKey: queryKeys.publicPluginUiMounts,
+    queryFn: () =>
+      typeof api.publicPluginUiMounts === "function"
+        ? api.publicPluginUiMounts()
+        : Promise.resolve({ mounts: EMPTY_PUBLIC_MOUNTS }),
+    retry: false,
+    staleTime: 60_000,
+  });
+  const publicPageMounts = useMemo(
+    () => (publicPluginMountsQuery.data?.mounts ?? EMPTY_PUBLIC_MOUNTS).filter(
+      (mount) => mount.placement === "public_page",
+    ),
+    [publicPluginMountsQuery.data?.mounts],
+  );
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
@@ -309,6 +327,24 @@ export function LoginPage() {
             <p className="lux-error-copy" role="alert">
               {login.error.message}
             </p>
+          ) : null}
+
+          {publicPageMounts.length > 0 ? (
+            <div className="lux-auth-secondary-actions">
+              {publicPageMounts.map((mount) => {
+                const Icon = resolvePluginMountIcon(mount.icon);
+                return (
+                  <a
+                    key={`${mount.pluginId}:${mount.mountId}`}
+                    className="lux-auth-extension-link"
+                    href={publicPluginMountRoute(mount.pluginId, mount.publicSlug || mount.mountId)}
+                  >
+                    <Icon size={15} strokeWidth={1.9} aria-hidden="true" />
+                    <span>{mount.label}</span>
+                  </a>
+                );
+              })}
+            </div>
           ) : null}
         </div>
       </section>

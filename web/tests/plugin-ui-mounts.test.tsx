@@ -7,16 +7,20 @@ import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ShellContext } from "../src/components/layout/shell-context";
+import { AccountPage } from "../src/features/account/AccountPage";
 import { AdminLayout } from "../src/features/admin/AdminLayout";
-import { AdminPluginMountPage } from "../src/features/plugins/PluginMountPages";
+import { LoginPage } from "../src/features/auth/LoginPage";
+import { AdminPluginMountPage, UserPluginMountPage } from "../src/features/plugins/PluginMountPages";
 import { PluginUiFrame } from "../src/features/plugins/PluginUiFrame";
 import { resolvePluginMountIcon } from "../src/features/plugins/plugin-mount-icons";
 import {
   adminPluginMountRoute,
   buildPluginMountFrameUrl,
+  publicPluginMountRoute,
   userPluginMountRoute,
 } from "../src/features/plugins/plugin-mount-url";
 import { api } from "../src/lib/api/client";
+import { queryKeys } from "../src/lib/api/query-keys";
 import type { PluginUiMountView } from "../src/lib/api/types";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -75,6 +79,7 @@ describe("plugin UI mount helpers", () => {
 
     expect(adminPluginMountRoute("org.example.ext", "main")).toBe("/admin/p/org.example.ext/main");
     expect(userPluginMountRoute("org.example.ext", "portal")).toBe("/portal/p/org.example.ext/portal");
+    expect(publicPluginMountRoute("org.example.ext", "pay")).toBe("/p/org.example.ext/pay");
   });
 
   it("maps allowlisted icon names and falls back to Puzzle", () => {
@@ -283,5 +288,166 @@ describe("AdminLayout dynamic plugin navigation", () => {
     expect(container.querySelector("iframe")?.getAttribute("src")).toBe(
       "/api/v1/admin/plugins/org.lux.payment-economy/ui/admin",
     );
+  });
+});
+
+describe("User and public plugin UI mount entry points", () => {
+  it("mounts UserPluginMountPage inside .lux-page with the user-scoped proxy iframe", async () => {
+    vi.spyOn(api, "userPluginUiMounts").mockResolvedValue({
+      mounts: [
+        {
+          pluginId: "org.lux.payment-economy",
+          pluginName: "支付与积分体系",
+          mountId: "member-portal",
+          placement: "user_portal_nav",
+          label: "会员中心",
+          icon: "wallet",
+          order: 30,
+          entryPath: "/portal",
+          publicSlug: null,
+          proxyBasePath: "/api/v1/user/plugins/org.lux.payment-economy/ui",
+        },
+      ],
+    });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/portal/p/org.lux.payment-economy/member-portal"]}>
+            <Routes>
+              <Route path="/portal/p/:pluginId/:mountId" element={<UserPluginMountPage />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flushMicrotasks();
+
+    expect(container.querySelector(".lux-page")).not.toBeNull();
+    expect(container.querySelector(".lux-admin-page")).toBeNull();
+    expect(container.querySelector("iframe")?.getAttribute("src")).toBe(
+      "/api/v1/user/plugins/org.lux.payment-economy/ui/portal",
+    );
+  });
+
+  it("surfaces active user_portal_nav mounts on AccountPage and omits section when empty", async () => {
+    vi.spyOn(api, "accountProfile").mockResolvedValue({
+      user: { id: "user-1", usernameNormalized: "alice", displayName: "Alice", email: null },
+    } as never);
+    vi.spyOn(api, "libraries").mockResolvedValue({ libraries: [] });
+    vi.spyOn(api, "userSettings").mockResolvedValue({ playedPercent: 95 } as never);
+    vi.spyOn(api, "accountPreferences").mockResolvedValue({
+      theme: "dark",
+      accentColor: "silver",
+      showMediaLibraries: true,
+      showContinueWatching: true,
+      audioLanguage: "auto",
+      subtitleLanguage: "auto",
+      autoPlayNextEpisode: true,
+      libraryOrder: [],
+      playedPercent: 95,
+      version: 1,
+      updatedAt: null,
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify({ items: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      })),
+    );
+    const mountsSpy = vi.spyOn(api, "userPluginUiMounts").mockResolvedValue({
+      mounts: [
+        {
+          pluginId: "org.lux.payment-economy",
+          pluginName: "支付与积分体系",
+          mountId: "member-portal",
+          placement: "user_portal_nav",
+          label: "会员中心",
+          icon: "wallet",
+          order: 30,
+          entryPath: "/portal",
+          publicSlug: null,
+          proxyBasePath: "/api/v1/user/plugins/org.lux.payment-economy/ui",
+        },
+      ],
+    });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/account/user-1"]}>
+            <Routes>
+              <Route
+                path="/account/:userId"
+                element={<AccountPage user={{ id: "user-1", usernameNormalized: "alice", displayName: "Alice" }} />}
+              />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flushMicrotasks();
+
+    const portalLink = container.querySelector<HTMLAnchorElement>(
+      'a[href="/portal/p/org.lux.payment-economy/member-portal"]',
+    );
+    expect(portalLink).not.toBeNull();
+    expect(portalLink?.textContent).toContain("会员中心");
+
+    mountsSpy.mockResolvedValue({ mounts: [] });
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: queryKeys.userPluginUiMounts });
+    });
+    await flushMicrotasks();
+
+    expect(container.querySelector(".lux-account-extensions-card")).toBeNull();
+    vi.unstubAllGlobals();
+  });
+
+  it("renders active public_page mounts on LoginPage and stays empty when none exist", async () => {
+    vi.spyOn(api, "loginBackground").mockResolvedValue({ source: "STATIC", images: [] });
+    const publicSpy = vi.spyOn(api, "publicPluginUiMounts").mockResolvedValue({
+      mounts: [
+        {
+          pluginId: "org.lux.payment-economy",
+          pluginName: "支付与积分体系",
+          mountId: "public-checkout",
+          placement: "public_page",
+          label: "自助续费与购买",
+          icon: "shopping-bag",
+          order: 10,
+          entryPath: "/public/pay",
+          publicSlug: "pay",
+          proxyBasePath: "/api/v1/public/plugins/org.lux.payment-economy/ui",
+        },
+      ],
+    });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <LoginPage />
+        </QueryClientProvider>,
+      );
+    });
+    await flushMicrotasks();
+
+    const publicLink = container.querySelector<HTMLAnchorElement>(
+      'a[href="/p/org.lux.payment-economy/pay"]',
+    );
+    expect(publicLink).not.toBeNull();
+    expect(publicLink?.textContent).toContain("自助续费与购买");
+
+    publicSpy.mockResolvedValue({ mounts: [] });
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: queryKeys.publicPluginUiMounts });
+    });
+    await flushMicrotasks();
+
+    expect(container.querySelector(".lux-auth-secondary-actions")).toBeNull();
   });
 });

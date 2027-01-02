@@ -498,11 +498,11 @@
 
 .lux-auth-submit-btn:disabled { opacity: .56; cursor: not-allowed; }
 
-.lux-auth-secondary-actions { margin-top: 20px; padding-top: 16px; border-top: 1px solid rgba(255,255,255,.08); }
+.lux-auth-secondary-actions { display: grid; gap: 8px; margin-top: 20px; padding-top: 16px; border-top: 1px solid rgba(255,255,255,.08); }
 
-.lux-auth-pay-link { display: flex; align-items: center; justify-content: center; gap: 7px; min-height: 40px; padding: 0 14px; border: 0; border-radius: 999px; background: rgba(255,255,255,.07); color: rgba(245,245,247,.88); font-size: 13px; font-weight: 560; transition: background .18s ease, color .18s ease; }
+.lux-auth-extension-link, .lux-auth-pay-link { display: flex; align-items: center; justify-content: center; gap: 7px; min-height: 40px; padding: 0 14px; border: 0; border-radius: 999px; background: rgba(255,255,255,.07); color: rgba(245,245,247,.88); font-size: 13px; font-weight: 560; text-decoration: none; transition: background .18s ease, color .18s ease; }
 
-.lux-auth-pay-link:hover, .lux-auth-pay-link:focus-visible { background: rgba(255,255,255,.13); color: #ffffff; }
+.lux-auth-extension-link:hover, .lux-auth-extension-link:focus-visible, .lux-auth-pay-link:hover, .lux-auth-pay-link:focus-visible { background: rgba(255,255,255,.13); color: #ffffff; }
 
 @media (max-width: 1024px) {
   .lux-auth-screen { min-height: 100dvh; align-items: center; overflow-y: auto; padding-top: max(24px, env(safe-area-inset-top)); padding-right: max(24px, env(safe-area-inset-right)); padding-bottom: max(24px, env(safe-area-inset-bottom)); padding-left: max(24px, env(safe-area-inset-left)); }

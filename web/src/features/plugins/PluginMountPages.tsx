@@ -60,7 +60,7 @@ export function UserPluginMountPage() {
 
   if (mountsQuery.isPending) {
     return (
-      <div className="lux-admin-page">
+      <div className="lux-page">
         <div className="lux-plugin-mount-empty" role="status">正在加载扩展页面…</div>
       </div>
     );
@@ -75,7 +75,7 @@ export function UserPluginMountPage() {
 
   if (!mount) {
     return (
-      <div className="lux-admin-page">
+      <div className="lux-page">
         <div className="lux-plugin-mount-empty" role="status">
           <h2>扩展页面不可用</h2>
           <p>该服务插件当前未启用或未提供此入口。</p>
@@ -85,7 +85,7 @@ export function UserPluginMountPage() {
   }
 
   return (
-    <div className="lux-admin-page">
+    <div className="lux-page">
       <PluginUiFrame mount={mount} extraSearch={location.search} />
     </div>
   );

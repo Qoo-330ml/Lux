@@ -46,3 +46,7 @@ export function adminPluginMountRoute(pluginId: string, mountId: string): string
 export function userPluginMountRoute(pluginId: string, mountId: string): string {
   return `/portal/p/${encodeURIComponent(pluginId)}/${encodeURIComponent(mountId)}`;
 }
+
+export function publicPluginMountRoute(pluginId: string, slug: string): string {
+  return `/p/${encodeURIComponent(pluginId)}/${encodeURIComponent(slug)}`;
+}
