@@ -1,14 +1,14 @@
 /* 用户与权限工作区：分区栏、卡片、工具条、表格、批量条、抽屉。 */
 
-.lux-users-page { display: grid; }
+.lux-users-page { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; }
 
-.lux-users-shell { display: grid; gap: 18px; }
+.lux-users-shell { display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; min-width: 0; }
 
 .lux-users-heading { margin-bottom: 0; }
 
 .lux-users-heading-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; }
 
-.lux-users-nav-stack { display: grid; gap: 10px; justify-items: start; min-width: 0; }
+.lux-users-nav-stack { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; justify-items: start; min-width: 0; }
 
 .lux-users-tabs,
 .lux-users-subnav {
@@ -132,7 +132,7 @@
 
 .lux-users-note { margin: 0; padding: 12px 16px 0; color: var(--lux-muted); font-size: .74rem; }
 
-.lux-users-pane { display: grid; gap: 16px; min-width: 0; }
+.lux-users-pane { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; min-width: 0; }
 
 .lux-users-card {
   position: relative;
@@ -142,13 +142,15 @@
   background: var(--lux-canvas-card);
 }
 
-.lux-users-card-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding: 20px 22px 0; }
+.lux-users-card-heading { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: 10px 14px; padding: 20px 22px 0; }
+
+.lux-users-card-heading > div:first-child { flex: 1 1 200px; min-width: 0; }
 
 .lux-users-card-heading h2 { margin: 0; color: var(--lux-text); font-size: 1.02rem; font-weight: 700; letter-spacing: -.02em; }
 
 .lux-users-card-heading p { margin: 6px 0 0; color: var(--lux-muted); font-size: .78rem; line-height: 1.55; }
 
-.lux-users-card-body { padding: 16px 22px 22px; }
+.lux-users-card-body { min-width: 0; padding: 16px 22px 22px; }
 
 /* ---------- 工具条 ---------- */
 
@@ -920,25 +922,25 @@ html[data-lux-theme="light"] .lux-users-avatar { background: linear-gradient(145
 
 /* ---------- 用户详情 ---------- */
 
-.lux-users-detail { display: grid; gap: 4px; }
+.lux-users-detail { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; min-width: 0; }
 
-.lux-users-detail-back { display: inline-flex; align-items: center; gap: 6px; width: fit-content; color: var(--lux-muted); font-size: .76rem; }
+.lux-users-detail-back { display: inline-flex; align-items: center; gap: 6px; width: fit-content; min-height: 30px; color: var(--lux-muted); font-size: .76rem; }
 
 .lux-users-detail-back:hover { color: var(--lux-text); }
 
-.lux-users-detail-head { display: grid; gap: 14px; padding: 12px 0 18px; border-bottom: 1px solid var(--lux-hairline); }
+.lux-users-detail-head { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; min-width: 0; padding: 12px 0 18px; border-bottom: 1px solid var(--lux-hairline); }
 
 .lux-users-detail-identity { display: flex; align-items: center; gap: 16px; min-width: 0; }
 
-.lux-users-avatar.is-large { width: 56px; height: 56px; border-radius: 16px; font-size: 1.15rem; }
+.lux-users-avatar.is-large { flex: 0 0 auto; width: 56px; height: 56px; border-radius: 16px; font-size: 1.15rem; }
 
-.lux-users-detail-copy { min-width: 0; }
+.lux-users-detail-copy { flex: 1 1 0; min-width: 0; }
 
-.lux-users-detail-name { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; }
+.lux-users-detail-name { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 9px; min-width: 0; }
 
-.lux-users-detail-name h1 { margin: 0; color: var(--lux-text); font-size: clamp(1.6rem, 2.6vw, 2.15rem); letter-spacing: -.045em; }
+.lux-users-detail-name h1 { margin: 0; color: var(--lux-text); font-size: clamp(1.6rem, 2.6vw, 2.15rem); letter-spacing: -.045em; overflow-wrap: anywhere; }
 
-.lux-users-detail-facts { display: flex; flex-wrap: wrap; gap: 4px 0; margin: 7px 0 0; color: var(--lux-muted); font-size: .76rem; line-height: 1.5; }
+.lux-users-detail-facts { display: flex; flex-wrap: wrap; gap: 4px 0; min-width: 0; margin: 7px 0 0; color: var(--lux-muted); font-size: .76rem; line-height: 1.5; }
 
 .lux-users-detail-tags { margin-top: 10px; }
 
@@ -995,8 +997,10 @@ html[data-lux-theme="light"] .lux-users-avatar { background: linear-gradient(145
 .lux-users-segments {
   display: inline-flex;
   align-items: center;
+  justify-self: start;
   width: fit-content;
   max-width: 100%;
+  box-sizing: border-box;
   flex-wrap: nowrap;
   gap: 3px;
   margin: 16px 0 20px;
@@ -1055,7 +1059,7 @@ html[data-lux-theme="light"] .lux-users-avatar { background: linear-gradient(145
   }
 }
 
-.lux-users-detail-body, .lux-users-policy-body { display: grid; gap: 18px; max-width: 1120px; min-width: 0; }
+.lux-users-detail-body, .lux-users-policy-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; width: 100%; max-width: 1120px; min-width: 0; }
 
 .lux-users-detail-body .lux-admin-panel, .lux-users-policy-body .lux-admin-panel {
   max-width: none;
@@ -1109,7 +1113,11 @@ html[data-lux-theme="light"] .lux-users-avatar { background: linear-gradient(145
 
 @media (max-width: 639px) {
   .lux-users-preset-grid { grid-template-columns: minmax(0, 1fr); }
-  .lux-users-detail-body .lux-admin-panel, .lux-users-policy-body .lux-admin-panel { padding: 18px 16px; }
+  .lux-users-detail-body, .lux-users-policy-body { gap: 14px; }
+  .lux-users-detail-body .lux-admin-panel, .lux-users-policy-body .lux-admin-panel { padding: 16px; }
+  .lux-users-detail-body .lux-admin-panel-heading { flex-wrap: wrap; gap: 10px 14px; margin-bottom: 14px; }
+  .lux-users-card-heading { padding: 16px 16px 0; }
+  .lux-users-card-body { padding: 14px 16px 16px; }
 }
 
 .lux-users-detail-body .lux-admin-user-content-section { max-width: none; }
@@ -1123,9 +1131,70 @@ html[data-lux-theme="light"] .lux-users-avatar { background: linear-gradient(145
 .lux-users-summary .lux-admin-eyebrow { margin-right: 4px; }
 
 @media (max-width: 639px) {
-  .lux-users-detail-identity { align-items: flex-start; }
-  .lux-users-detail-facts { flex-direction: column; gap: 2px; }
+  .lux-users-detail-head {
+    gap: 10px;
+    padding: 8px 0 14px;
+  }
+  .lux-users-detail-identity {
+    display: grid;
+    grid-template-columns: 46px minmax(0, 1fr);
+    align-items: center;
+    gap: 10px 12px;
+  }
+  .lux-users-avatar.is-large {
+    width: 46px;
+    height: 46px;
+    border-radius: 13px;
+    font-size: 1rem;
+  }
+  .lux-users-detail-copy {
+    display: contents;
+  }
+  .lux-users-detail-name {
+    grid-column: 2;
+    grid-row: 1;
+    align-self: center;
+    gap: 6px 8px;
+  }
+  .lux-users-detail-name h1 {
+    font-size: 1.38rem;
+  }
+  .lux-users-detail-facts {
+    grid-column: 1 / -1;
+    flex-direction: row;
+    flex-wrap: wrap;
+    gap: 4px 12px;
+    margin: 0;
+    font-size: .74rem;
+  }
+  .lux-users-detail-facts span:first-child {
+    color: var(--lux-text);
+    font-weight: 550;
+  }
   .lux-users-detail-facts span + span::before { display: none; }
+  .lux-users-detail-tags {
+    grid-column: 1 / -1;
+    margin-top: 0;
+  }
+  .lux-users-ban-banner {
+    padding: 13px 14px;
+    gap: 10px;
+  }
+  .lux-users-ban-banner-actions {
+    width: 100%;
+  }
+  .lux-users-ban-banner-actions .lux-button {
+    width: 100%;
+    justify-content: center;
+  }
+  .lux-users-segments {
+    width: 100%;
+    margin: 12px 0 14px;
+  }
+  .lux-users-segments button {
+    padding: 0 12px;
+    font-size: .78rem;
+  }
 }
 
 /* ---------- 详情页按需展开区 ---------- */
@@ -1307,19 +1376,21 @@ html[data-lux-theme="light"] .lux-users-drawer-scrim { background: rgba(20, 20, 
   font-weight: 600;
 }
 
-.lux-membership-head-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.lux-membership-head-actions { display: flex; flex-wrap: wrap; gap: 8px; flex: 0 0 auto; }
 
-.lux-membership-body { display: grid; gap: 18px; }
+.lux-membership-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; min-width: 0; }
 
 .lux-membership-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
   gap: 10px;
+  min-width: 0;
 }
 
 .lux-membership-metric {
   display: grid;
   gap: 5px;
+  min-width: 0;
   padding: 13px 15px;
   border: 1px solid var(--lux-line-soft);
   border-radius: 12px;
@@ -1331,16 +1402,19 @@ html[data-lux-theme="light"] .lux-users-drawer-scrim { background: rgba(20, 20, 
 .lux-membership-metric-value {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
+  min-width: 0;
   color: var(--lux-text);
   font-size: 1rem;
   font-weight: 680;
   font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
 }
 
 .lux-membership-metric-value.is-warn { color: var(--lux-danger); }
 
-.lux-membership-metric-sub { color: var(--lux-muted); font-size: .7rem; }
+.lux-membership-metric-sub { color: var(--lux-muted); font-size: .7rem; overflow-wrap: anywhere; }
 
 .lux-membership-metric-sub.is-warn { color: var(--lux-danger); }
 
@@ -1355,12 +1429,15 @@ html[data-lux-theme="light"] .lux-users-drawer-scrim { background: rgba(20, 20, 
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
   gap: 12px;
+  min-width: 0;
 }
 
 .lux-membership-editor-panel {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   align-content: start;
   gap: 10px;
+  min-width: 0;
   padding: 14px 15px;
   border: 1px solid var(--lux-line-soft);
   border-radius: 12px;
@@ -1379,12 +1456,46 @@ html[data-lux-theme="light"] .lux-users-drawer-scrim { background: rgba(20, 20, 
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+  min-width: 0;
 }
 
 .lux-membership-editor-controls input[type="date"],
 .lux-membership-editor-controls input[type="number"] {
-  flex: 1 1 130px;
+  flex: 1 1 150px;
   min-width: 0;
+  max-width: 100%;
+}
+
+@media (max-width: 639px) {
+  .lux-membership-body { gap: 14px; }
+  .lux-membership-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .lux-membership-metric {
+    padding: 11px 12px;
+    gap: 4px;
+  }
+  .lux-membership-metric-value {
+    font-size: .88rem;
+    line-height: 1.25;
+  }
+  .lux-membership-editors {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+  }
+  .lux-membership-editor-panel {
+    padding: 14px;
+  }
+  .lux-membership-editor-actions .lux-button {
+    min-height: 36px;
+  }
+}
+
+@media (max-width: 359px) {
+  .lux-membership-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 .lux-membership-editor-actions {

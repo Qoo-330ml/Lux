@@ -61,3 +61,16 @@ test("卡片列表覆盖「角色与访问」信息", () => {
   assert.match(cardsBlock, /lux-users-tags/, "手机卡片必须渲染角色与访问标签，避免切到卡片后丢失该列信息");
   assert.match(cardsBlock, /view === "deleted"/, "回收站视图也要有卡片列表，否则窄屏看不到已删除账号");
 });
+
+test("用户详情页网格容器使用 minmax(0, 1fr) 防止窄屏被分段导航或宽表撑破", () => {
+  assert.match(
+    css,
+    /\.lux-users-detail\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/,
+    ".lux-users-detail 必须约束网格列宽，避免分段标签栏或宽表把整页撑出视口",
+  );
+  assert.match(
+    css,
+    /\.lux-users-detail-body,\s*\.lux-users-policy-body\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/,
+    ".lux-users-detail-body 必须约束网格列宽，防止移动端卡片与编辑器右侧被截断",
+  );
+});
