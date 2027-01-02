@@ -38,6 +38,7 @@ pub(super) fn is_catalog_aggregation_path(path: &str) -> bool {
             | ["Items"]
             | ["Items", "Counts"]
             | ["Items", "Root"]
+            | ["Items", "Filters" | "Filters2" | "Prefixes"]
             | ["Search", "Hints"]
             | ["Items", _, "Children"]
     )
@@ -373,11 +374,34 @@ pub(super) fn is_emby_transcoding_path(path: &str) -> bool {
     }
 }
 
+pub(super) fn is_emby_active_encodings_path(path: &str) -> bool {
+    let path = emby_path_without_prefix(path);
+    let mut segments = path.split('/');
+    if !matches!(segments.next(), Some("Videos" | "videos")) {
+        return false;
+    }
+    matches!(
+        (segments.next(), segments.next(), segments.next()),
+        (Some("ActiveEncodings"), None, None) | (Some("ActiveEncodings"), Some("Delete"), None)
+    )
+}
+
+pub(super) fn is_emby_additional_parts_path(path: &str) -> bool {
+    let path = emby_path_without_prefix(path);
+    let mut segments = path.split('/');
+    matches!(segments.next(), Some("Videos" | "videos"))
+        && segments.next().is_some_and(|segment| !segment.is_empty())
+        && segments.next() == Some("AdditionalParts")
+        && segments.next().is_none()
+}
+
 pub(super) fn is_registered_emby_video_path(path: &str) -> bool {
     emby_media_stream_item_id(path).is_some()
         || is_emby_subtitle_path(path)
         || is_emby_legacy_strm_path(path)
         || is_emby_transcoding_path(path)
+        || is_emby_active_encodings_path(path)
+        || is_emby_additional_parts_path(path)
 }
 
 fn emby_authorization_token_str(value: &str) -> Option<&str> {

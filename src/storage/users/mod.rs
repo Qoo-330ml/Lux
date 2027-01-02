@@ -1927,6 +1927,94 @@ impl Database {
         .map_err(self.sqlx_err())
     }
 
+    pub(crate) async fn find_user_emby_display_preferences(
+        &self,
+        user_id: &str,
+        client: &str,
+        display_preferences_id: &str,
+    ) -> Result<Option<String>, StorageError> {
+        self.query_scalar(
+            "SELECT preferences_json
+             FROM user_emby_display_preferences
+             WHERE user_id = ? AND client = ? AND display_preferences_id = ?",
+        )
+        .bind(user_id)
+        .bind(client)
+        .bind(display_preferences_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(self.sqlx_err())
+    }
+
+    pub(crate) async fn upsert_user_emby_display_preferences(
+        &self,
+        user_id: &str,
+        client: &str,
+        display_preferences_id: &str,
+        preferences_json: &str,
+        now: i64,
+        max_entries_per_user: i64,
+    ) -> Result<(), StorageError> {
+        let mut transaction = self.pool.begin().await.map_err(self.sqlx_err())?;
+        self.query(
+            "INSERT INTO user_emby_display_preferences (
+                 user_id, client, display_preferences_id, preferences_json, updated_at
+             ) VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(user_id, client, display_preferences_id) DO UPDATE SET
+                 preferences_json = excluded.preferences_json,
+                 updated_at = excluded.updated_at",
+        )
+        .bind(user_id)
+        .bind(client)
+        .bind(display_preferences_id)
+        .bind(preferences_json)
+        .bind(now)
+        .execute(&mut *transaction)
+        .await
+        .map_err(self.sqlx_err())?;
+
+        if max_entries_per_user > 0 {
+            let count: i64 = self
+                .query_scalar(
+                    "SELECT COUNT(*) FROM user_emby_display_preferences WHERE user_id = ?",
+                )
+                .bind(user_id)
+                .fetch_one(&mut *transaction)
+                .await
+                .map_err(self.sqlx_err())?;
+            let excess = count - max_entries_per_user;
+            if excess > 0 {
+                let victims: Vec<(String, String)> = self
+                    .query_as(
+                        "SELECT client, display_preferences_id
+                         FROM user_emby_display_preferences
+                         WHERE user_id = ?
+                         ORDER BY updated_at ASC, client ASC, display_preferences_id ASC
+                         LIMIT ?",
+                    )
+                    .bind(user_id)
+                    .bind(excess)
+                    .fetch_all(&mut *transaction)
+                    .await
+                    .map_err(self.sqlx_err())?;
+                for (victim_client, victim_pref_id) in victims {
+                    self.query(
+                        "DELETE FROM user_emby_display_preferences
+                         WHERE user_id = ? AND client = ? AND display_preferences_id = ?",
+                    )
+                    .bind(user_id)
+                    .bind(victim_client)
+                    .bind(victim_pref_id)
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(self.sqlx_err())?;
+                }
+            }
+        }
+
+        transaction.commit().await.map_err(self.sqlx_err())
+    }
+
     pub(crate) async fn copy_user_library_settings(
         &self,
         source_user_id: &str,

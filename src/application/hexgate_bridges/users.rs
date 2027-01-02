@@ -206,6 +206,7 @@ fn map_user_store_err(err: UserStoreError) -> HexError {
         | UserStoreError::InvalidEmail
         | UserStoreError::InvalidUserId(_)
         | UserStoreError::InvalidPlaybackPolicy
+        | UserStoreError::InvalidDisplayPreferences
         | UserStoreError::Password(_)
         | UserStoreError::SetupAlreadyCompleted => HexError::InvalidInput(err.to_string()),
         UserStoreError::LastManager => HexError::Auth(err.to_string()),

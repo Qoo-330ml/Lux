@@ -723,6 +723,7 @@ pub(crate) fn user_store_error(headers: &HeaderMap, error: UserStoreError) -> Re
         UserStoreError::InvalidUsername
         | UserStoreError::InvalidEmail
         | UserStoreError::InvalidPlaybackPolicy
+        | UserStoreError::InvalidDisplayPreferences
         | UserStoreError::Password(_) => api_error(
             headers,
             StatusCode::BAD_REQUEST,

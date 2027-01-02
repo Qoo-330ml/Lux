@@ -1177,3 +1177,223 @@ pub(in super::super) fn is_lightweight_media_source_lookup_fields(fields: &str) 
 pub(in super::super) fn emby_person_image_tag(person_id: &str) -> String {
     encode_lower_hex(&Sha256::digest(person_id.as_bytes()))
 }
+
+#[derive(Deserialize, Default)]
+pub(in super::super) struct EmbyItemAuxQuery {
+    #[serde(flatten)]
+    pub(in super::super) auth: EmbyTokenQuery,
+    #[serde(rename = "UserId", alias = "userId", alias = "userid", default)]
+    pub(in super::super) user_id: Option<String>,
+}
+
+/// Verifies that `item_id` is visible to `principal` and returns its public Emby id.
+/// Virtual catalog items (ADR-058) safely resolve without database hits.
+async fn ensure_emby_item_visible(
+    state: &ReadyAppState,
+    principal: AccessPrincipal,
+    item_id: &str,
+) -> Result<String, StatusCode> {
+    if crate::application::virtual_catalog::VirtualItemId::parse_emby_id(item_id).is_some() {
+        return Ok(item_id.to_owned());
+    }
+    let internal_id = emby_internal_id(item_id);
+    let catalog = state.catalog();
+    match catalog.find_item(principal, &internal_id).await {
+        Ok(Some(_)) => return Ok(emby_public_id(&internal_id)),
+        Ok(None) | Err(CatalogError::AccessDenied | CatalogError::LibraryNotFound) => {}
+        Err(CatalogError::Storage(_)) => return Err(StatusCode::SERVICE_UNAVAILABLE),
+    }
+    match catalog
+        .find_global_collection_card(principal, &internal_id)
+        .await
+    {
+        Ok(Some(_)) => Ok(emby_public_id(&internal_id)),
+        Ok(None) | Err(CatalogError::AccessDenied | CatalogError::LibraryNotFound) => {
+            Err(StatusCode::NOT_FOUND)
+        }
+        Err(CatalogError::Storage(_)) => Err(StatusCode::SERVICE_UNAVAILABLE),
+    }
+}
+
+async fn resolve_user_item_aux_owner(
+    headers: &HeaderMap,
+    user_id: &str,
+    item_id: &str,
+    query: &EmbyTokenQuery,
+    state: &ReadyAppState,
+) -> Result<String, StatusCode> {
+    let auth_principal = require_emby_principal(headers, state, query.api_key.as_deref()).await?;
+    let principal = emby_access_principal_for_target(state, &auth_principal, Some(user_id)).await?;
+    ensure_emby_item_visible(state, principal, item_id).await
+}
+
+async fn resolve_item_aux_owner(
+    headers: &HeaderMap,
+    item_id: &str,
+    query: &EmbyItemAuxQuery,
+    state: &ReadyAppState,
+) -> Result<String, StatusCode> {
+    let auth_principal =
+        require_emby_principal(headers, state, query.auth.api_key.as_deref()).await?;
+    let principal =
+        emby_access_principal_for_target(state, &auth_principal, query.user_id.as_deref()).await?;
+    ensure_emby_item_visible(state, principal, item_id).await
+}
+
+/// `GET /Users/{user_id}/Items/{item_id}/SpecialFeatures`: Emby returns a bare JSON array.
+pub(in super::super) async fn emby_item_special_features(
+    headers: HeaderMap,
+    Path((user_id, item_id)): Path<(String, String)>,
+    Query(query): Query<EmbyTokenQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    match resolve_user_item_aux_owner(&headers, &user_id, &item_id, &query, &state).await {
+        Ok(_) => Json(Vec::<Value>::new()).into_response(),
+        Err(status) => status.into_response(),
+    }
+}
+
+/// `GET /Users/{user_id}/Items/{item_id}/LocalTrailers`: Emby returns a bare JSON array.
+pub(in super::super) async fn emby_item_local_trailers(
+    headers: HeaderMap,
+    Path((user_id, item_id)): Path<(String, String)>,
+    Query(query): Query<EmbyTokenQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    match resolve_user_item_aux_owner(&headers, &user_id, &item_id, &query, &state).await {
+        Ok(_) => Json(Vec::<Value>::new()).into_response(),
+        Err(status) => status.into_response(),
+    }
+}
+
+/// `GET /Users/{user_id}/Items/{item_id}/Intros`: Emby returns a paged `Items` envelope.
+pub(in super::super) async fn emby_item_intros(
+    headers: HeaderMap,
+    Path((user_id, item_id)): Path<(String, String)>,
+    Query(query): Query<EmbyTokenQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    match resolve_user_item_aux_owner(&headers, &user_id, &item_id, &query, &state).await {
+        Ok(_) => Json(json!({
+            "Items": [],
+            "TotalRecordCount": 0,
+            "StartIndex": 0,
+        }))
+        .into_response(),
+        Err(status) => status.into_response(),
+    }
+}
+
+/// `GET /Videos/{item_id}/AdditionalParts`: Emby returns a paged `Items` envelope.
+pub(in super::super) async fn emby_video_additional_parts(
+    headers: HeaderMap,
+    Path(item_id): Path<String>,
+    Query(query): Query<EmbyItemAuxQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    match resolve_item_aux_owner(&headers, &item_id, &query, &state).await {
+        Ok(_) => Json(json!({
+            "Items": [],
+            "TotalRecordCount": 0,
+            "StartIndex": 0,
+        }))
+        .into_response(),
+        Err(status) => status.into_response(),
+    }
+}
+
+fn empty_theme_media_result(owner_id: &str) -> Value {
+    json!({
+        "Items": [],
+        "TotalRecordCount": 0,
+        "StartIndex": 0,
+        "OwnerId": owner_id,
+    })
+}
+
+/// `GET /Items/{item_id}/ThemeSongs`.
+pub(in super::super) async fn emby_item_theme_songs(
+    headers: HeaderMap,
+    Path(item_id): Path<String>,
+    Query(query): Query<EmbyItemAuxQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    match resolve_item_aux_owner(&headers, &item_id, &query, &state).await {
+        Ok(owner_id) => Json(empty_theme_media_result(&owner_id)).into_response(),
+        Err(status) => status.into_response(),
+    }
+}
+
+/// `GET /Items/{item_id}/ThemeVideos`.
+pub(in super::super) async fn emby_item_theme_videos(
+    headers: HeaderMap,
+    Path(item_id): Path<String>,
+    Query(query): Query<EmbyItemAuxQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    match resolve_item_aux_owner(&headers, &item_id, &query, &state).await {
+        Ok(owner_id) => Json(empty_theme_media_result(&owner_id)).into_response(),
+        Err(status) => status.into_response(),
+    }
+}
+
+/// `GET /Items/{item_id}/ThemeMedia`: returns Emby `AllThemeMediaResult`.
+pub(in super::super) async fn emby_item_theme_media(
+    headers: HeaderMap,
+    Path(item_id): Path<String>,
+    Query(query): Query<EmbyItemAuxQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    match resolve_item_aux_owner(&headers, &item_id, &query, &state).await {
+        Ok(owner_id) => Json(json!({
+            "ThemeVideosResult": empty_theme_media_result(&owner_id),
+            "ThemeSongsResult": empty_theme_media_result(&owner_id),
+            "SoundtrackSongsResult": empty_theme_media_result(&owner_id),
+        }))
+        .into_response(),
+        Err(status) => status.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod person_update_bounds_tests {
+    use super::{EmbyPersonUpdateRequest, emby_person_update_is_bounded};
+    use std::collections::BTreeMap;
+
+    fn sample_request() -> EmbyPersonUpdateRequest {
+        EmbyPersonUpdateRequest {
+            name: "Actor Name".to_owned(),
+            id: "104".to_owned(),
+            item_type: Some("Person".to_owned()),
+            overview: Some("Short bio".to_owned()),
+            birth_date: None,
+            death_date: None,
+            known_for_department: None,
+            place_of_birth: None,
+            provider_ids: BTreeMap::new(),
+            genres: Vec::new(),
+            tags: Vec::new(),
+            production_locations: Vec::new(),
+            premiere_date: None,
+            production_year: None,
+            taglines: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn person_update_bounds_accept_valid_and_reject_oversized_fields() {
+        assert!(emby_person_update_is_bounded(&sample_request()));
+
+        let mut long_name = sample_request();
+        long_name.name = "a".repeat(129);
+        assert!(!emby_person_update_is_bounded(&long_name));
+
+        let mut long_overview = sample_request();
+        long_overview.overview = Some("b".repeat(64 * 1024 + 1));
+        assert!(!emby_person_update_is_bounded(&long_overview));
+
+        let mut too_many_tags = sample_request();
+        too_many_tags.tags = vec!["tag".to_owned(); 257];
+        assert!(!emby_person_update_is_bounded(&too_many_tags));
+    }
+}

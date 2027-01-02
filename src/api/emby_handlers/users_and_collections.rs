@@ -1075,6 +1075,78 @@ pub(in super::super) async fn emby_update_user(
     }
 }
 
+pub(super) fn parse_emby_json_object_body(
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<Value, StatusCode> {
+    let content_type = emby_request_content_type(headers);
+    if !content_type.is_empty()
+        && !content_type.eq_ignore_ascii_case("application/json")
+        && !content_type.eq_ignore_ascii_case("text/plain")
+    {
+        return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+    let value: Value = serde_json::from_slice(body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    if !value.is_object() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok(value)
+}
+
+const MAX_EMBY_USER_CONFIGURATION_BYTES: usize = 64 * 1024;
+
+pub(in super::super) async fn emby_update_user_configuration(
+    headers: HeaderMap,
+    Path(user_id): Path<String>,
+    Query(query): Query<EmbyTokenQuery>,
+    State(state): State<ReadyAppState>,
+    body: Bytes,
+) -> Response {
+    if let Err(status) = check_emby_target_id(None, &user_id) {
+        return status.into_response();
+    }
+    let acting_principal =
+        match require_emby_principal(&headers, &state, query.api_key.as_deref()).await {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    if !acting_principal.can_manage_server()
+        && acting_principal
+            .user_id()
+            .is_none_or(|id| id.to_string() != user_id)
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let incoming = match parse_emby_json_object_body(&headers, &body) {
+        Ok(value) => value,
+        Err(status) => return status.into_response(),
+    };
+    let user = match state.emby_auth().user_by_id(&user_id).await {
+        Ok(Some(user)) => user,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let ordered_views = emby_ordered_views(&state, &user).await;
+    let mut configuration = emby_user_configuration(&state, &user, &ordered_views).await;
+    merge_emby_json_object(&mut configuration, incoming);
+    normalize_emby_ordered_views(&mut configuration);
+    let Ok(serialized) = serde_json::to_string(&configuration) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    if serialized.len() > MAX_EMBY_USER_CONFIGURATION_BYTES {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
+    if let Err(error) = state
+        .user_store()
+        .set_emby_configuration(&user_id, &serialized)
+        .await
+    {
+        tracing::error!(error = %error, "failed to persist emby user configuration");
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
 pub(in super::super) async fn emby_update_user_policy(
     headers: HeaderMap,
     Path(user_id): Path<String>,

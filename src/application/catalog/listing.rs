@@ -1086,6 +1086,48 @@ impl CatalogService {
             .await?)
     }
 
+    /// Distinct alphabetical title prefixes (`#` and `A`–`Z`) visible to `principal`, optionally
+    /// narrowed to one library and to item types.
+    pub(crate) async fn list_prefixes(
+        &self,
+        principal: AccessPrincipal,
+        library_id: Option<&str>,
+        item_types: &[String],
+    ) -> Result<Vec<String>, CatalogError> {
+        let library_ids = self
+            .library_scope_for_principal(principal, library_id)
+            .await?;
+        let user_id = principal.user_id_string();
+        let content_restrictions = self.content_restrictions_for_principal(principal).await?;
+        let no_values: [String; 0] = [];
+        let query = CatalogFilterQuery {
+            library_ids: &library_ids,
+            user_id: &user_id,
+            item_types,
+            excluded_item_types: &no_values,
+            item_ids: None,
+            person_id: None,
+            media_source_ids: None,
+            provider_id_equals: None,
+            years: &[],
+            genre_keys: &no_values,
+            studio_keys: &no_values,
+            is_played: None,
+            is_favorite: None,
+            is_resumable: None,
+            min_date_last_saved: None,
+            metadata_pending: false,
+            parent_id_scope: None,
+            content_restrictions: content_restrictions.as_ref(),
+            sort_by: StorageCatalogSort::Name,
+            descending: false,
+            offset: 0,
+            limit: 0,
+            include_total: false,
+        };
+        Ok(self.database.list_catalog_prefixes(&query).await?)
+    }
+
     /// Same-type items that share at least one stored genre with `item_id`, most shared genres
     /// first and then by title.
     ///

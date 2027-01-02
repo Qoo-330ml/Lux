@@ -30,6 +30,61 @@ pub(in super::super) async fn emby_user_views(
     }
 }
 
+pub(in super::super) async fn emby_user_grouping_options(
+    headers: HeaderMap,
+    Path(user_id): Path<String>,
+    Query(query): Query<EmbyTokenQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    let auth_principal =
+        match require_emby_principal(&headers, &state, query.api_key.as_deref()).await {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    let principal =
+        match emby_access_principal_for_target(&state, &auth_principal, Some(&user_id)).await {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    let accessible_library_ids = match state.access().accessible_library_ids(principal).await {
+        Ok(ids) => ids,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let (mut views, order) = match state
+        .libraries()
+        .list_libraries_and_order_for_user(
+            &principal.user_id_string(),
+            principal.is_admin,
+            &accessible_library_ids,
+        )
+        .await
+    {
+        Ok(result) => result,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let order_index = order
+        .into_iter()
+        .enumerate()
+        .map(|(index, library_id)| (library_id, index))
+        .collect::<HashMap<_, _>>();
+    views.sort_by_key(|view| {
+        order_index
+            .get(&view.library.id.to_string())
+            .copied()
+            .unwrap_or(usize::MAX)
+    });
+    let options = views
+        .into_iter()
+        .map(|view| {
+            json!({
+                "Name": view.library.name,
+                "Id": emby_public_id(&view.library.id.to_string()),
+            })
+        })
+        .collect::<Vec<_>>();
+    Json(options).into_response()
+}
+
 pub(in super::super) async fn emby_library_virtual_folders(
     headers: HeaderMap,
     Query(query): Query<EmbyTokenQuery>,
@@ -417,7 +472,7 @@ pub(in super::super) struct EmbyFacetsQuery {
     pub(in super::super) limit: Option<i64>,
 }
 
-fn emby_facet_id(kind: Option<MediaFacetKind>, name_key: &str) -> String {
+pub(in super::super) fn emby_facet_id(kind: Option<MediaFacetKind>, name_key: &str) -> String {
     let prefix = match kind {
         Some(MediaFacetKind::Genre) => "genre",
         Some(MediaFacetKind::Studio) => "studio",

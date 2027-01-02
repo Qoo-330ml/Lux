@@ -989,6 +989,11 @@
       "name": "user_disabled_reason",
       "sqlite": 267,
       "postgres": 271
+    },
+    {
+      "name": "user_emby_display_preferences",
+      "sqlite": 268,
+      "postgres": 272
     }
   ],
   "sqlite_only": [

@@ -121,10 +121,10 @@ pub(super) use emby_info::emby_playback_info;
 #[cfg(test)]
 pub(super) use emby_sessions::playback_client_label;
 pub(super) use emby_sessions::{
-    current_unix_timestamp, emby_playing, emby_playing_progress, emby_playing_stopped,
-    emby_session_entries, emby_sessions, emby_stop_session, playback_identifier_prefix,
-    playback_resumed, publish_playback_webhook, should_publish_playback_progress,
-    webhook_event_type_for_playback,
+    current_unix_timestamp, emby_delete_active_encodings, emby_playing, emby_playing_ping,
+    emby_playing_progress, emby_playing_stopped, emby_session_capabilities, emby_session_entries,
+    emby_sessions, emby_stop_session, playback_identifier_prefix, playback_resumed,
+    publish_playback_webhook, should_publish_playback_progress, webhook_event_type_for_playback,
 };
 pub(super) use emby_transcode::{emby_transcoding_asset, emby_transcoding_master};
 #[cfg(test)]

@@ -9,6 +9,32 @@ use crate::{
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Maximum serialized size of a single Emby DisplayPreferences JSON document.
+pub const MAX_EMBY_DISPLAY_PREFERENCES_BYTES: usize = 32 * 1024;
+/// Maximum stored Emby DisplayPreferences documents retained per user.
+pub const MAX_EMBY_DISPLAY_PREFERENCES_PER_USER: i64 = 128;
+const MAX_EMBY_DISPLAY_PREFERENCES_KEY_CHARS: usize = 128;
+
+fn normalize_emby_display_preferences_client(client: &str) -> Option<String> {
+    let normalized = client.trim().to_ascii_lowercase();
+    if normalized.is_empty() || normalized.chars().count() > MAX_EMBY_DISPLAY_PREFERENCES_KEY_CHARS
+    {
+        None
+    } else {
+        Some(normalized)
+    }
+}
+
+fn normalize_emby_display_preferences_id(id: &str) -> Option<String> {
+    let normalized = id.trim();
+    if normalized.is_empty() || normalized.chars().count() > MAX_EMBY_DISPLAY_PREFERENCES_KEY_CHARS
+    {
+        None
+    } else {
+        Some(normalized.to_owned())
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UserRecord {
     pub id: UserId,
@@ -836,6 +862,73 @@ impl UserStore {
         }))
     }
 
+    pub async fn set_emby_configuration(
+        &self,
+        user_id: &str,
+        configuration_json: &str,
+    ) -> Result<(), UserStoreError> {
+        self.database
+            .set_user_emby_configuration(user_id, configuration_json)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn find_emby_display_preferences(
+        &self,
+        user_id: &str,
+        client: &str,
+        display_preferences_id: &str,
+    ) -> Result<Option<String>, UserStoreError> {
+        let Some(client) = normalize_emby_display_preferences_client(client) else {
+            return Err(UserStoreError::InvalidDisplayPreferences);
+        };
+        let Some(display_preferences_id) =
+            normalize_emby_display_preferences_id(display_preferences_id)
+        else {
+            return Err(UserStoreError::InvalidDisplayPreferences);
+        };
+        self.database
+            .find_user_emby_display_preferences(user_id, &client, &display_preferences_id)
+            .await
+            .map_err(UserStoreError::Storage)
+    }
+
+    pub async fn set_emby_display_preferences(
+        &self,
+        user_id: &str,
+        client: &str,
+        display_preferences_id: &str,
+        preferences_json: &str,
+    ) -> Result<(), UserStoreError> {
+        let Some(client) = normalize_emby_display_preferences_client(client) else {
+            return Err(UserStoreError::InvalidDisplayPreferences);
+        };
+        let Some(display_preferences_id) =
+            normalize_emby_display_preferences_id(display_preferences_id)
+        else {
+            return Err(UserStoreError::InvalidDisplayPreferences);
+        };
+        if preferences_json.len() > MAX_EMBY_DISPLAY_PREFERENCES_BYTES {
+            return Err(UserStoreError::InvalidDisplayPreferences);
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|duration| i64::try_from(duration.as_secs()).ok())
+            .unwrap_or(0);
+        self.database
+            .upsert_user_emby_display_preferences(
+                user_id,
+                &client,
+                &display_preferences_id,
+                preferences_json,
+                now,
+                MAX_EMBY_DISPLAY_PREFERENCES_PER_USER,
+            )
+            .await
+            .map_err(UserStoreError::Storage)
+    }
+
     async fn find_stored_emby_authentication_target(
         &self,
         username: &str,
@@ -918,6 +1011,7 @@ pub enum UserStoreError {
     InvalidUsername,
     InvalidEmail,
     InvalidPlaybackPolicy,
+    InvalidDisplayPreferences,
     InvalidUserId(String),
     SetupAlreadyCompleted,
     Password(PasswordError),
@@ -945,6 +1039,9 @@ impl std::fmt::Display for UserStoreError {
             Self::InvalidPlaybackPolicy => {
                 formatter.write_str("simultaneous playback limit cannot be negative")
             }
+            Self::InvalidDisplayPreferences => {
+                formatter.write_str("display preferences key or payload is invalid")
+            }
             Self::InvalidUserId(error) => write!(formatter, "stored user ID is invalid: {error}"),
             Self::SetupAlreadyCompleted => {
                 formatter.write_str("initial setup has already completed")
@@ -966,6 +1063,7 @@ impl std::error::Error for UserStoreError {
             Self::InvalidUsername
             | Self::InvalidEmail
             | Self::InvalidPlaybackPolicy
+            | Self::InvalidDisplayPreferences
             | Self::InvalidUserId(_)
             | Self::SetupAlreadyCompleted
             | Self::LastManager => None,

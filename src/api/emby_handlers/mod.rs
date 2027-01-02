@@ -912,35 +912,8 @@ pub(super) struct EmbyDisplayPreferencesQuery {
     client: Option<String>,
 }
 
-pub(super) async fn emby_display_preferences(
-    headers: HeaderMap,
-    Path(display_preferences_id): Path<String>,
-    Query(query): Query<EmbyDisplayPreferencesQuery>,
-    State(state): State<ReadyAppState>,
-) -> Response {
-    let principal = match require_emby_principal_with_query(&headers, &state, &query.auth).await {
-        Ok(principal) => principal,
-        Err(status) => return status.into_response(),
-    };
-    if principal.user_id().is_none() && query.user_id.is_none() {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    let requested_user_id = query.user_id.as_deref();
-    if let Err(status) =
-        emby_access_principal_for_target(&state, &principal, requested_user_id).await
-    {
-        return status.into_response();
-    }
-    let Some(client) = query
-        .client
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-
-    Json(json!({
+fn default_emby_display_preferences(display_preferences_id: &str, client: &str) -> Value {
+    json!({
         "Id": display_preferences_id,
         "ViewType": "Poster",
         "SortBy": "SortName",
@@ -955,8 +928,151 @@ pub(super) async fn emby_display_preferences(
         "SortOrder": "Ascending",
         "ShowSidebar": false,
         "Client": client,
-    }))
-    .into_response()
+    })
+}
+
+async fn resolve_emby_display_preferences_scope(
+    headers: &HeaderMap,
+    display_preferences_id: &str,
+    query: &EmbyDisplayPreferencesQuery,
+    state: &ReadyAppState,
+) -> Result<(String, String, String), StatusCode> {
+    let principal = require_emby_principal_with_query(headers, state, &query.auth).await?;
+    if principal.user_id().is_none() && query.user_id.is_none() {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let target_principal =
+        emby_access_principal_for_target(state, &principal, query.user_id.as_deref()).await?;
+    let Some(target_user_id) = target_principal.user_id else {
+        return Err(StatusCode::UNAUTHORIZED);
+    };
+    let Some(client) = query
+        .client
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && value.chars().count() <= 128)
+    else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    let pref_id = display_preferences_id.trim();
+    if pref_id.is_empty() || pref_id.chars().count() > 128 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok((
+        target_user_id.to_string(),
+        client.to_owned(),
+        pref_id.to_owned(),
+    ))
+}
+
+pub(super) async fn emby_display_preferences(
+    headers: HeaderMap,
+    Path(display_preferences_id): Path<String>,
+    Query(query): Query<EmbyDisplayPreferencesQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    let (target_user_id, client, pref_id) = match resolve_emby_display_preferences_scope(
+        &headers,
+        &display_preferences_id,
+        &query,
+        &state,
+    )
+    .await
+    {
+        Ok(scope) => scope,
+        Err(status) => return status.into_response(),
+    };
+
+    let stored = match state
+        .user_store()
+        .find_emby_display_preferences(&target_user_id, &client, &pref_id)
+        .await
+    {
+        Ok(stored) => stored,
+        Err(UserStoreError::InvalidDisplayPreferences) => {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+
+    let mut preferences = default_emby_display_preferences(&pref_id, &client);
+    if let Some(serialized) = stored
+        && let Ok(stored_value) = serde_json::from_str::<Value>(&serialized)
+    {
+        merge_emby_json_object(&mut preferences, stored_value);
+    }
+    if let Some(object) = preferences.as_object_mut() {
+        object.insert("Id".to_owned(), Value::String(pref_id));
+        object.insert("Client".to_owned(), Value::String(client));
+    }
+
+    Json(preferences).into_response()
+}
+
+pub(super) async fn emby_update_display_preferences(
+    headers: HeaderMap,
+    Path(display_preferences_id): Path<String>,
+    Query(query): Query<EmbyDisplayPreferencesQuery>,
+    State(state): State<ReadyAppState>,
+    body: Bytes,
+) -> Response {
+    let (target_user_id, client, pref_id) = match resolve_emby_display_preferences_scope(
+        &headers,
+        &display_preferences_id,
+        &query,
+        &state,
+    )
+    .await
+    {
+        Ok(scope) => scope,
+        Err(status) => return status.into_response(),
+    };
+    let incoming = match parse_emby_json_object_body(&headers, &body) {
+        Ok(value) => value,
+        Err(status) => return status.into_response(),
+    };
+
+    let existing = match state
+        .user_store()
+        .find_emby_display_preferences(&target_user_id, &client, &pref_id)
+        .await
+    {
+        Ok(stored) => stored,
+        Err(UserStoreError::InvalidDisplayPreferences) => {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+
+    let mut preferences = default_emby_display_preferences(&pref_id, &client);
+    if let Some(serialized) = existing
+        && let Ok(stored_value) = serde_json::from_str::<Value>(&serialized)
+    {
+        merge_emby_json_object(&mut preferences, stored_value);
+    }
+    merge_emby_json_object(&mut preferences, incoming);
+    if let Some(object) = preferences.as_object_mut() {
+        object.insert("Id".to_owned(), Value::String(pref_id.clone()));
+        object.insert("Client".to_owned(), Value::String(client.clone()));
+    }
+    let Ok(serialized) = serde_json::to_string(&preferences) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    if serialized.len() > crate::auth::users::MAX_EMBY_DISPLAY_PREFERENCES_BYTES {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
+    match state
+        .user_store()
+        .set_emby_display_preferences(&target_user_id, &client, &pref_id, &serialized)
+        .await
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(UserStoreError::InvalidDisplayPreferences) => StatusCode::BAD_REQUEST.into_response(),
+        Err(error) => {
+            tracing::error!(error = %error, "failed to persist emby display preferences");
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
+    }
 }
 
 mod auth_and_session;

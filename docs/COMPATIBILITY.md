@@ -2206,3 +2206,27 @@ scripts/check-backend-branches.py`、`scripts/check-proxy-config.sh`、`bash -n 
   - 收藏即求片/订阅：`POST/DELETE /Users/{uid}/FavoriteItems/{vid}`、未入库求片在 `GET /Users/{uid}/FavoriteItems` 展示、入库自动核销并迁移收藏到 Lux 真实条目；取消收藏仅撤回 `pending` 申请（并退还预扣积分），绝不删除已生效订阅或已下载文件。
   - 安全写保护：`POST /Items/{vid}/PlaybackInfo` 返回空 `MediaSources: []`（不触发 `ffprobe`/STRM 探测）；`DELETE /Items/{vid}`、`POST /Items/{vid}`、`POST /Items/{vid}/Refresh`、`POST /Users/{uid}/PlayedItems/{vid}` 返回 `422`；`Ancestors`/`Similar`/`MediaSegments` 返回空集；`Sessions/Playing*` 返回 `204`。
 - **待真机验证项**：各第三方播放器对虚拟电影 `LocationType = "Virtual"` 与 `"FileSystem"` 两种模式的呈现差异（已在后台提供 `movie_location_mode` 可切换开关）。
+
+## Emby P0 兼容面补齐（Slice 1–5，2027-01-02）
+
+证据等级：**服务端行为、数据库迁移（SQLite）、ACL 隔离与虚拟目录边界由本地 macOS `arm64` 进程内真实 HTTP socket 集成测试覆盖（`tests/emby/emby_p0_compat.rs`）；PostgreSQL 实库迁移与第三方播放器（Infuse / VidHub / Hills / Yamby / SenPlayer / Emby Web）真机交互待部署后验证**。
+
+- **Slice 1（会话能力、播放保活与活动转码清理）**：
+  - `POST /Sessions/Capabilities`、`POST /Sessions/Capabilities/Full`：支持 query-only 或受限 JSON 对象体（上限 64 KiB），写入有界进程内缓存并刷新设备活跃度，返回 `204`；非法 JSON 返回 `400`。
+  - `POST /Sessions/Playing/Ping`：兼容 query 或 JSON 体中的 `PlaySessionId`，对 `lux-emby:<session_id>` 刷新对应 `web_playback_sessions` 心跳与准入续期，返回 `204`。
+  - `DELETE /Videos/ActiveEncodings`、`POST /Videos/ActiveEncodings/Delete`：已在 `/Videos/*` 路由白名单放行；按 `PlaySessionId` 或 `DeviceId` 停止本人或管理员可见的活动服务端 HLS 转码会话并回收 FFmpeg/临时目录；跨用户非管理员请求返回幂等 `204` 且不触碰他人会话（避免会话 ID 枚举）。
+- **Slice 2（详情页辅助查询，消除第三方客户端 404 噪声）**：
+  - `GET /Users/{user_id}/Items/{item_id}/SpecialFeatures`、`GET /Users/{user_id}/Items/{item_id}/LocalTrailers`：按条目 ACL 校验可见性，返回裸 JSON 数组 `[]`。
+  - `GET /Users/{user_id}/Items/{item_id}/Intros`、`GET /Videos/{item_id}/AdditionalParts`：返回标准分页信封 `{"Items":[],"TotalRecordCount":0,"StartIndex":0}`。
+  - `GET /Items/{item_id}/ThemeSongs`、`GET /Items/{item_id}/ThemeVideos`、`GET /Items/{item_id}/ThemeMedia`：返回含 `OwnerId` 的空主题媒体结构（`AllThemeMediaResult` / `ThemeMediaResult`）。
+  - 以上端点均执行媒体库/内容分级 ACL（不可见或不存在返回 `404`，跨用户访问返回 `403`），对 ADR-058 `VirtualItemId` 直接返回合法空结构而不查 `media_items`。
+- **Slice 3（聚合筛选与字母索引条）**：
+  - `GET /Items/Filters`（`QueryFiltersLegacy`：`Genres: string[]`、`Tags`、`OfficialRatings`、`Years`）与 `GET /Items/Filters2`（`QueryFilters`：`Genres: NameGuidPair[]`，ID 与 `GET /Genres` 一致）。
+  - `GET /Items/Prefixes`：返回可见条目按 `sort_title` 归并后的 `[{"Name":"#"}, {"Name":"A"}, ...]`（数字与 CJK 等非 ASCII 字母归入 `#`，SQL 侧最多返回 27 行且不依赖后端排序规则）。
+  - 三者均支持 `ParentId`、`IncludeItemTypes`、`Recursive` 与用户 ACL（无权限 `ParentId` 返回 `404`），并纳入目录聚合并发背压保护。
+- **Slice 4（条目图片清单）**：
+  - `GET /Items/{item_id}/Images`：返回 Emby `ImageInfo[]`（`ImageType`、`ImageTag`、可选 `ImageIndex`/`Width`/`Height`/`Size`），复用 `CatalogService` ACL，`ImageTag` 与 `GET /Items/{item_id}` 一致，刻意不暴露宿主机文件路径 `Path`；虚拟条目返回 `[]`。
+- **Slice 5（用户配置、分组选项与持久化 DisplayPreferences）**：
+  - `POST /Users/{user_id}/Configuration`：允许本人或管理员提交受限 JSON 对象（64 KiB 上限），合并持久化到既有 `user_emby_configuration` 表并返回 `204`；读取沿用 `GET /Users/{user_id}`（含 `force_admin_library_order` 约束）。
+  - `GET /Users/{user_id}/GroupingOptions`：按用户可见媒体库及排序返回 `NameIdPair[]`。
+  - `GET /DisplayPreferences/{display_preferences_id}` 与 `POST /DisplayPreferences/{display_preferences_id}`：新增双后端表 `user_emby_display_preferences`（SQLite `0268` / PostgreSQL `0272`，按 `(user_id, client, display_preferences_id)` 隔离存储，单条上限 32 KiB、每用户上限 128 条并自动淘汰最旧记录），`Client` 不区分大小写归一，读取时合并默认值并始终回显当前 `Id` 与 `Client`。

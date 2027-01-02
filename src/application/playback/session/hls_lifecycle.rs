@@ -542,6 +542,24 @@ impl WebPlaybackSessionService {
             .await
     }
 
+    /// Stops an Emby-initiated transcoding session by id on behalf of either its owner or a
+    /// server manager (used by `DELETE /Videos/ActiveEncodings`). Missing or already-stopped
+    /// sessions are treated as an idempotent no-op.
+    pub(crate) async fn stop_emby_active_encoding(
+        &self,
+        session_id: &str,
+        caller_user_id: Option<&str>,
+        can_manage_server: bool,
+    ) -> Result<(), WebPlaybackSessionError> {
+        let Some(session) = self.database.find_web_playback_session(session_id).await? else {
+            return Ok(());
+        };
+        if !can_manage_server && caller_user_id != Some(session.user_id.as_str()) {
+            return Ok(());
+        }
+        self.stop(&session.id, &session.user_id).await
+    }
+
     /// Stops a session that failed to play, recording the reason for the admin history.
     pub(crate) async fn fail(
         &self,

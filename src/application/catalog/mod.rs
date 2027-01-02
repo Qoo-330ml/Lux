@@ -1728,6 +1728,32 @@ impl CatalogService {
         )
         .await
     }
+
+    /// Lists indexed images and cached dimensions for one item visible to `principal`.
+    /// Returns `Ok(None)` when the item does not exist or is outside the caller's library scope.
+    pub(crate) async fn list_item_images_with_metadata(
+        &self,
+        principal: AccessPrincipal,
+        item_id: &str,
+    ) -> Result<
+        Option<Vec<(crate::storage::StoredItemImage, Option<i32>, Option<i32>)>>,
+        CatalogError,
+    > {
+        if self.find_item(principal, item_id).await?.is_none() {
+            return Ok(None);
+        }
+        let mut by_item = self
+            .database
+            .list_item_images_with_metadata_by_ids(&[item_id.to_owned()])
+            .await?;
+        let images = by_item
+            .remove(item_id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(image, width, height, _, _)| (image, width, height))
+            .collect();
+        Ok(Some(images))
+    }
 }
 
 #[cfg(test)]

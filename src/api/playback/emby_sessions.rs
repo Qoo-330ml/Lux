@@ -2,6 +2,7 @@ use super::*;
 
 const EMBY_HLS_HEARTBEAT_COALESCE_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
 const EMBY_SESSION_CACHE_MAX_ENTRIES: usize = 4_096;
+const EMBY_CAPABILITIES_CACHE_MAX_ENTRIES: usize = 4_096;
 
 type EmbySessionCacheKey = (String, String, String);
 
@@ -12,12 +13,24 @@ struct CachedEmbyResumeSettings {
     cached_at: std::time::Instant,
 }
 
+#[derive(Clone)]
+struct CachedEmbyCapabilities {
+    #[allow(dead_code)]
+    payload: Value,
+    #[allow(dead_code)]
+    updated_at: std::time::Instant,
+}
+
 static EMBY_HLS_HEARTBEAT_CACHE: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<EmbySessionCacheKey, std::time::Instant>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 static EMBY_RESUME_SETTINGS_CACHE: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<EmbySessionCacheKey, CachedEmbyResumeSettings>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+static EMBY_SESSION_CAPABILITIES_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<EmbySessionCacheKey, CachedEmbyCapabilities>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 fn emby_hls_heartbeat_due(
@@ -230,6 +243,295 @@ pub(in super::super) async fn emby_playing_stopped(
         Err(status) => return status.into_response(),
     };
     handle_emby_playback_event(headers, query, state, request, "STOPPED", false).await
+}
+
+#[derive(Deserialize, Default)]
+pub(in super::super) struct EmbyCapabilitiesQuery {
+    #[serde(flatten)]
+    pub(in super::super) auth: EmbyTokenQuery,
+    #[serde(rename = "Id", alias = "id", default)]
+    pub(in super::super) id: Option<String>,
+    #[serde(rename = "PlayableMediaTypes", alias = "playableMediaTypes", default)]
+    pub(in super::super) playable_media_types: Option<String>,
+    #[serde(rename = "SupportedCommands", alias = "supportedCommands", default)]
+    pub(in super::super) supported_commands: Option<String>,
+    #[serde(
+        rename = "SupportsMediaControl",
+        alias = "supportsMediaControl",
+        default,
+        deserialize_with = "deserialize_optional_bool"
+    )]
+    pub(in super::super) supports_media_control: Option<bool>,
+    #[serde(
+        rename = "SupportsSync",
+        alias = "supportsSync",
+        default,
+        deserialize_with = "deserialize_optional_bool"
+    )]
+    pub(in super::super) supports_sync: Option<bool>,
+    #[serde(
+        rename = "SupportsPersistentIdentifier",
+        alias = "supportsPersistentIdentifier",
+        default,
+        deserialize_with = "deserialize_optional_bool"
+    )]
+    pub(in super::super) supports_persistent_identifier: Option<bool>,
+}
+
+/// `POST /Sessions/Capabilities` and `POST /Sessions/Capabilities/Full`.
+///
+/// Emby clients post their client capabilities right after authentication so the server knows
+/// which media types and remote-control commands the device supports. Lux records the latest
+/// report in a bounded per-device memory cache and answers `204 No Content`.
+pub(in super::super) async fn emby_session_capabilities(
+    headers: HeaderMap,
+    Query(query): Query<EmbyCapabilitiesQuery>,
+    State(state): State<ReadyAppState>,
+    body: Bytes,
+) -> Response {
+    let auth_principal =
+        match require_emby_principal(&headers, &state, query.auth.api_key.as_deref()).await {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    let payload = if body.iter().all(u8::is_ascii_whitespace) {
+        json!({
+            "PlayableMediaTypes": query.playable_media_types,
+            "SupportedCommands": query.supported_commands,
+            "SupportsMediaControl": query.supports_media_control,
+            "SupportsSync": query.supports_sync,
+            "SupportsPersistentIdentifier": query.supports_persistent_identifier,
+        })
+    } else {
+        match serde_json::from_slice::<Value>(&body) {
+            Ok(value) if value.is_object() => value,
+            _ => return StatusCode::BAD_REQUEST.into_response(),
+        }
+    };
+    let header_device = emby_device_info_from_headers(&headers);
+    let device_key = query
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            (!header_device.device_id.trim().is_empty()).then_some(header_device.device_id.as_str())
+        })
+        .unwrap_or("unknown")
+        .to_owned();
+    let principal_key = auth_principal
+        .user_id()
+        .map(|id| id.to_string())
+        .unwrap_or_else(|| "shared-admin-api-key".to_owned());
+    let mut cache = EMBY_SESSION_CAPABILITIES_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let key = (state.server_id.clone(), principal_key, device_key);
+    if !cache.contains_key(&key) && cache.len() >= EMBY_CAPABILITIES_CACHE_MAX_ENTRIES {
+        cache.clear();
+    }
+    cache.insert(
+        key,
+        CachedEmbyCapabilities {
+            payload,
+            updated_at: std::time::Instant::now(),
+        },
+    );
+    StatusCode::NO_CONTENT.into_response()
+}
+
+#[derive(Deserialize, Default)]
+pub(in super::super) struct EmbyPlayingPingQuery {
+    #[serde(flatten)]
+    pub(in super::super) auth: EmbyTokenQuery,
+    #[serde(
+        rename = "PlaySessionId",
+        alias = "playSessionId",
+        alias = "playsessionid",
+        default
+    )]
+    pub(in super::super) play_session_id: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct EmbyPlayingPingBody {
+    #[serde(
+        rename = "PlaySessionId",
+        alias = "playSessionId",
+        alias = "playsessionid",
+        default
+    )]
+    play_session_id: Option<String>,
+}
+
+/// `POST /Sessions/Playing/Ping`: keeps an active playback / HLS transcoding session alive
+/// without writing a full progress report.
+pub(in super::super) async fn emby_playing_ping(
+    headers: HeaderMap,
+    Query(query): Query<EmbyPlayingPingQuery>,
+    State(state): State<ReadyAppState>,
+    body: Bytes,
+) -> Response {
+    let user = match require_emby_user(&headers, &state, query.auth.api_key.as_deref()).await {
+        Ok(user) => user,
+        Err(status) => return status.into_response(),
+    };
+    let body_play_session_id = if body.iter().all(u8::is_ascii_whitespace) {
+        None
+    } else {
+        match serde_json::from_slice::<EmbyPlayingPingBody>(&body) {
+            Ok(parsed) => parsed.play_session_id,
+            Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+        }
+    };
+    let play_session_id = query
+        .play_session_id
+        .as_deref()
+        .or(body_play_session_id.as_deref())
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let user_id = user.id.to_string();
+    if let Some(transcode_session_id) =
+        play_session_id.and_then(emby_transcode_session_id_from_play_session)
+    {
+        let now_instant = std::time::Instant::now();
+        if emby_hls_heartbeat_due(
+            &state.server_id,
+            &user_id,
+            transcode_session_id,
+            true,
+            now_instant,
+        ) && state
+            .web_playback()
+            .heartbeat(transcode_session_id, &user_id)
+            .await
+            .is_ok()
+        {
+            record_emby_hls_heartbeat(
+                &state.server_id,
+                &user_id,
+                transcode_session_id,
+                now_instant,
+            );
+        }
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+#[derive(Deserialize, Default)]
+pub(in super::super) struct EmbyActiveEncodingsQuery {
+    #[serde(flatten)]
+    pub(in super::super) auth: EmbyTokenQuery,
+    #[serde(rename = "DeviceId", alias = "deviceId", alias = "deviceid", default)]
+    pub(in super::super) device_id: Option<String>,
+    #[serde(
+        rename = "PlaySessionId",
+        alias = "playSessionId",
+        alias = "playsessionid",
+        default
+    )]
+    pub(in super::super) play_session_id: Option<String>,
+}
+
+/// `DELETE /Videos/ActiveEncodings` and `POST /Videos/ActiveEncodings/Delete`.
+///
+/// Clients call this when switching media sources, changing quality, or closing the player so the
+/// server immediately terminates FFmpeg and reclaims temporary HLS segments.
+pub(in super::super) async fn emby_delete_active_encodings(
+    headers: HeaderMap,
+    Query(query): Query<EmbyActiveEncodingsQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    let auth_principal =
+        match require_emby_principal(&headers, &state, query.auth.api_key.as_deref()).await {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    let caller_user_id = auth_principal.user_id().map(|id| id.to_string());
+    let can_manage_server = auth_principal.can_manage_server();
+    let play_session_id = query
+        .play_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let header_device = emby_device_info_from_headers(&headers);
+    let device_id = query
+        .device_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            (!header_device.device_id.trim().is_empty()).then_some(header_device.device_id.as_str())
+        });
+
+    if let Some(play_session_id) = play_session_id {
+        if let Some(transcode_session_id) =
+            emby_transcode_session_id_from_play_session(play_session_id)
+        {
+            if let Some(user_id) = caller_user_id.as_deref() {
+                clear_emby_hls_heartbeat(&state.server_id, user_id, transcode_session_id);
+                clear_emby_resume_settings(&state.server_id, user_id, play_session_id);
+            }
+            if let Err(error) = state
+                .web_playback()
+                .stop_emby_active_encoding(
+                    transcode_session_id,
+                    caller_user_id.as_deref(),
+                    can_manage_server,
+                )
+                .await
+            {
+                tracing::warn!(
+                    error = %error,
+                    "failed to stop Emby active encoding by play session id"
+                );
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+        }
+        return StatusCode::NO_CONTENT.into_response();
+    }
+
+    let Some(device_id) = device_id else {
+        return StatusCode::NO_CONTENT.into_response();
+    };
+    let user_scope = if can_manage_server {
+        None
+    } else {
+        caller_user_id.as_deref()
+    };
+    let sessions = match state
+        .playback_progress()
+        .list_sessions(user_scope, None)
+        .await
+    {
+        Ok(sessions) => sessions,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    for session in sessions {
+        if session.state.eq_ignore_ascii_case("STOPPED") || session.device_id != device_id {
+            continue;
+        }
+        let Some(transcode_session_id) =
+            emby_transcode_session_id_from_play_session(&session.play_session_id)
+        else {
+            continue;
+        };
+        clear_emby_hls_heartbeat(&state.server_id, &session.user_id, transcode_session_id);
+        clear_emby_resume_settings(&state.server_id, &session.user_id, &session.play_session_id);
+        if let Err(error) = state
+            .web_playback()
+            .stop(transcode_session_id, &session.user_id)
+            .await
+        {
+            tracing::warn!(
+                session_id = %session.id,
+                error = %error,
+                "failed to stop Emby active encoding by device id"
+            );
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+    }
+    StatusCode::NO_CONTENT.into_response()
 }
 
 pub(in super::super) async fn handle_emby_playback_event(

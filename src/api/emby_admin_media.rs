@@ -511,6 +511,79 @@ pub(super) async fn emby_remote_image_download(
     }
 }
 
+/// Maps a stored Lux `item_images.image_type` into its Emby `ImageInfo.ImageType` spelling.
+fn emby_image_info_type(stored_type: &str) -> Option<&'static str> {
+    match stored_type.to_ascii_uppercase().as_str() {
+        "POSTER" => Some("Primary"),
+        "FANART" | "BACKDROP" => Some("Backdrop"),
+        "LOGO" => Some("Logo"),
+        "THUMB" => Some("Thumb"),
+        "BANNER" => Some("Banner"),
+        "DISC" => Some("Disc"),
+        "ART" => Some("Art"),
+        _ => None,
+    }
+}
+
+/// `GET /Items/{ItemId}/Images`: returns Emby `ImageInfo[]` for all indexed images of the item.
+///
+/// Reuses `CatalogService::list_item_images_with_metadata` so library ACL and content restrictions
+/// match `/Items/{ItemId}`. Host filesystem paths are deliberately omitted from the DTO.
+pub(super) async fn emby_list_item_images(
+    headers: HeaderMap,
+    Path(item_id): Path<String>,
+    Query(query): Query<EmbyTokenQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    let auth_principal =
+        match require_emby_principal(&headers, &state, query.api_key.as_deref()).await {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    let principal = match emby_access_principal(&auth_principal, None) {
+        Ok(principal) => principal,
+        Err(status) => return status.into_response(),
+    };
+    if crate::application::virtual_catalog::VirtualItemId::parse_emby_id(&item_id).is_some() {
+        return Json(Vec::<Value>::new()).into_response();
+    }
+    let internal_id = emby_internal_id(&item_id);
+    let images = match state
+        .catalog()
+        .list_item_images_with_metadata(principal, &internal_id)
+        .await
+    {
+        Ok(Some(images)) => images,
+        Ok(None) | Err(CatalogError::AccessDenied | CatalogError::LibraryNotFound) => {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        Err(CatalogError::Storage(_)) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let mut payload = Vec::with_capacity(images.len());
+    for (image, width, height) in images {
+        let Some(emby_type) = emby_image_info_type(&image.image_type) else {
+            continue;
+        };
+        let mut entry = serde_json::Map::new();
+        entry.insert("ImageType".to_owned(), json!(emby_type));
+        entry.insert("ImageTag".to_owned(), json!(image.id));
+        if emby_type == "Backdrop" || image.image_index > 0 {
+            entry.insert("ImageIndex".to_owned(), json!(image.image_index));
+        }
+        if let Some(size) = image.file_size {
+            entry.insert("Size".to_owned(), json!(size));
+        }
+        if let Some(width) = width {
+            entry.insert("Width".to_owned(), json!(width));
+        }
+        if let Some(height) = height {
+            entry.insert("Height".to_owned(), json!(height));
+        }
+        payload.push(Value::Object(entry));
+    }
+    Json(payload).into_response()
+}
+
 /// DELETE /Items/{ItemId}/Images/{Type}/{Index}/Delete: drop one stored image.
 pub(super) async fn emby_delete_item_image(
     headers: HeaderMap,

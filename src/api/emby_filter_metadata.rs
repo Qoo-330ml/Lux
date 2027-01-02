@@ -180,3 +180,167 @@ pub(super) async fn emby_tags(
     }))
     .into_response()
 }
+
+struct EmbyAggregateFilters {
+    genres: Vec<crate::storage::StoredMediaFacet>,
+    tags: Vec<crate::storage::StoredMediaFacet>,
+    official_ratings: Vec<crate::storage::StoredMediaCertification>,
+    years: Vec<i32>,
+}
+
+async fn load_emby_aggregate_filters(
+    headers: &HeaderMap,
+    query: &EmbyFilterMetadataQuery,
+    state: &ReadyAppState,
+) -> Result<EmbyAggregateFilters, StatusCode> {
+    let auth_principal = require_emby_principal_with_query(headers, state, &query.auth).await?;
+    let principal =
+        emby_access_principal_for_target(state, &auth_principal, query.user_id.as_deref()).await?;
+    let item_types = emby_item_types_from_value(query.include_item_types.as_deref());
+    let parent_id = emby_filter_metadata_parent_id(query.parent_id.as_deref());
+    let catalog = state.catalog();
+    let limit = EMBY_MAX_PAGE_LIMIT;
+    let map_err = |err: CatalogError| match err {
+        CatalogError::LibraryNotFound | CatalogError::AccessDenied => StatusCode::NOT_FOUND,
+        CatalogError::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
+    };
+    let ((genres, _), (tags, _), (official_ratings, _), (year_facets, _)) = tokio::try_join!(
+        async {
+            catalog
+                .list_facets(
+                    principal,
+                    parent_id.as_deref(),
+                    Some(crate::storage::MediaFacetKind::Genre),
+                    &item_types,
+                    0,
+                    limit,
+                )
+                .await
+                .map_err(map_err)
+        },
+        async {
+            catalog
+                .list_tags(principal, parent_id.as_deref(), &item_types, 0, limit)
+                .await
+                .map_err(map_err)
+        },
+        async {
+            catalog
+                .list_official_ratings(principal, parent_id.as_deref(), &item_types, 0, limit)
+                .await
+                .map_err(map_err)
+        },
+        async {
+            catalog
+                .list_facets(principal, parent_id.as_deref(), None, &item_types, 0, limit)
+                .await
+                .map_err(map_err)
+        },
+    )?;
+    let years = year_facets
+        .into_iter()
+        .filter_map(|facet| facet.name.trim().parse::<i32>().ok())
+        .collect::<Vec<_>>();
+    Ok(EmbyAggregateFilters {
+        genres,
+        tags,
+        official_ratings,
+        years,
+    })
+}
+
+/// `GET /Items/Filters` (legacy Emby `QueryFiltersLegacy`: string arrays for genres/tags/ratings
+/// and integer array for years).
+pub(super) async fn emby_items_filters(
+    headers: HeaderMap,
+    Query(query): Query<EmbyFilterMetadataQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    let filters = match load_emby_aggregate_filters(&headers, &query, &state).await {
+        Ok(filters) => filters,
+        Err(status) => return status.into_response(),
+    };
+    Json(json!({
+        "Genres": filters.genres.into_iter().map(|genre| genre.name).collect::<Vec<_>>(),
+        "Tags": filters.tags.into_iter().map(|tag| tag.name).collect::<Vec<_>>(),
+        "OfficialRatings": filters
+            .official_ratings
+            .into_iter()
+            .map(|rating| rating.certification_code)
+            .collect::<Vec<_>>(),
+        "Years": filters.years,
+    }))
+    .into_response()
+}
+
+/// `GET /Items/Filters2` (Emby `QueryFilters`: `NameGuidPair[]` genres plus tags/ratings/years).
+pub(super) async fn emby_items_filters2(
+    headers: HeaderMap,
+    Query(query): Query<EmbyFilterMetadataQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    let filters = match load_emby_aggregate_filters(&headers, &query, &state).await {
+        Ok(filters) => filters,
+        Err(status) => return status.into_response(),
+    };
+    Json(json!({
+        "Genres": filters
+            .genres
+            .into_iter()
+            .map(|genre| {
+                json!({
+                    "Name": genre.name,
+                    "Id": emby_facet_id(Some(crate::storage::MediaFacetKind::Genre), &genre.name_key),
+                })
+            })
+            .collect::<Vec<_>>(),
+        "Tags": filters.tags.into_iter().map(|tag| tag.name).collect::<Vec<_>>(),
+        "OfficialRatings": filters
+            .official_ratings
+            .into_iter()
+            .map(|rating| rating.certification_code)
+            .collect::<Vec<_>>(),
+        "Years": filters.years,
+    }))
+    .into_response()
+}
+
+/// `GET /Items/Prefixes`: alphabetical jump bar (`[{"Name": "#"}, {"Name": "A"}, ...]`).
+pub(super) async fn emby_items_prefixes(
+    headers: HeaderMap,
+    Query(query): Query<EmbyFilterMetadataQuery>,
+    State(state): State<ReadyAppState>,
+) -> Response {
+    let auth_principal =
+        match require_emby_principal_with_query(&headers, &state, &query.auth).await {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    let principal =
+        match emby_access_principal_for_target(&state, &auth_principal, query.user_id.as_deref())
+            .await
+        {
+            Ok(principal) => principal,
+            Err(status) => return status.into_response(),
+        };
+    let item_types = emby_item_types_from_value(query.include_item_types.as_deref());
+    let parent_id = emby_filter_metadata_parent_id(query.parent_id.as_deref());
+    let prefixes = match state
+        .catalog()
+        .list_prefixes(principal, parent_id.as_deref(), &item_types)
+        .await
+    {
+        Ok(prefixes) => prefixes,
+        Err(CatalogError::LibraryNotFound | CatalogError::AccessDenied) => {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        Err(CatalogError::Storage(_)) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    Json(
+        prefixes
+            .into_iter()
+            .map(|prefix| json!({ "Name": prefix }))
+            .collect::<Vec<_>>(),
+    )
+    .into_response()
+}

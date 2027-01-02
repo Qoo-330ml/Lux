@@ -802,6 +802,48 @@ impl Database {
         ))
     }
 
+    /// Distinct alphabetical title prefixes (`#` or `A`–`Z`) of the items the filter can see.
+    ///
+    /// Uses an explicit ASCII uppercase `IN ('A', ..., 'Z')` check so SQLite and PostgreSQL agree
+    /// regardless of collation, and bounds the SQL result set to at most 27 rows.
+    pub(crate) async fn list_catalog_prefixes(
+        &self,
+        filter: &CatalogFilterQuery<'_>,
+    ) -> Result<Vec<String>, StorageError> {
+        if filter.library_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (where_clause, filter_binds) = catalog_filter_where_clause(filter);
+        let initial_expr =
+            "UPPER(SUBSTR(TRIM(COALESCE(NULLIF(mi.sort_title, ''), mi.title)), 1, 1))";
+        let query_sql = format!(
+            "SELECT DISTINCT
+                CASE
+                    WHEN {initial_expr} IN (
+                        'A','B','C','D','E','F','G','H','I','J','K','L','M',
+                        'N','O','P','Q','R','S','T','U','V','W','X','Y','Z'
+                    ) THEN {initial_expr}
+                    ELSE '#'
+                END AS prefix
+             FROM media_items mi
+             JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
+             {where_clause}"
+        );
+        let mut query = self.query_scalar_dynamic::<String>(sqlx::AssertSqlSafe(query_sql));
+        query = bind_catalog_values(query, filter_binds.iter().copied());
+        let mut prefixes = query
+            .fetch_all(self.read_pool())
+            .await
+            .map_err(self.sqlx_err())?;
+        prefixes.sort_by(|left, right| {
+            (left != "#")
+                .cmp(&(right != "#"))
+                .then_with(|| left.cmp(right))
+        });
+        prefixes.dedup();
+        Ok(prefixes)
+    }
+
     /// Distinct production years of the items the filter can see (newest first) with item
     /// counts, in the same shape as [`Self::list_catalog_facets`].
     pub(crate) async fn list_catalog_years(
