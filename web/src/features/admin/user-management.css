@@ -5,10 +5,21 @@
 .lux-admin-user-panel-state-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
 .lux-admin-user-page-state-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; margin-top: 12px; }
 .lux-admin-user-access-notice { margin: 10px 0 0; padding: 8px 12px; border: 1px solid color-mix(in srgb, var(--lux-status-success) 32%, transparent); border-radius: 8px; background: color-mix(in srgb, var(--lux-status-success) 10%, transparent); color: var(--lux-status-success); font-size: .76rem; line-height: 1.5; }
-.lux-users-cards-toolbar { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 4px 2px 6px; border-bottom: 1px solid var(--lux-line-soft); }
-.lux-users-cards-select-all { display: inline-flex; align-items: center; gap: 8px; color: var(--lux-text); font-size: .76rem; cursor: pointer; }
-.lux-users-cards-select-all input { width: 16px; height: 16px; margin: 0; accent-color: var(--lux-accent); }
-.lux-users-cards-summary { color: var(--lux-subtle); font-size: .72rem; }
+.lux-users-cards-toolbar { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 4px 2px 10px; border-bottom: 1px solid var(--lux-hairline); }
+.lux-users-cards-select-all { display: inline-flex; align-items: center; gap: 8px; min-height: 28px; color: var(--lux-text); font-size: .78rem; font-weight: 560; cursor: pointer; }
+.lux-users-cards-select-all input { width: 17px; height: 17px; margin: 0; accent-color: var(--lux-accent); }
+.lux-users-cards-summary { color: var(--lux-subtle); font-size: .74rem; font-variant-numeric: tabular-nums; }
+@media (max-width: 639px) {
+  .lux-users-cards-toolbar {
+    padding: 10px 16px 10px 12px;
+    background: var(--lux-surface-tint);
+    border-radius: calc(var(--lux-radius-lg) - 1px) calc(var(--lux-radius-lg) - 1px) 0 0;
+  }
+  .lux-users-cards-select-all {
+    gap: 10px;
+    padding-left: 2px;
+  }
+}
 .lux-admin-user-module-placeholder .lux-admin-eyebrow { margin-top: 2px; }
 .lux-admin-user-profile-panel { max-width: none; border: 1px solid var(--lux-hairline); border-radius: var(--lux-radius-lg); background: var(--lux-canvas-card); }
 .lux-admin-user-preferences-panel { display: grid; gap: 14px; min-width: 0; }

@@ -18,7 +18,7 @@ import {
   type BatchPresetResultState,
   type BatchStatusResultState,
 } from "./users/UserBatchResultsPanel";
-import { accessTags, ActiveUserRow, avatarInitial, UserMenu, UserStatusBadge } from "./users/UserRowAndMenu";
+import { accessTags, ActiveUserRow, avatarInitial, UserMenu } from "./users/UserRowAndMenu";
 import { UserSelectionBar } from "./users/UserSelectionBar";
 import { useAdminUsersActions } from "./users/useAdminUsersActions";
 import { useCurrentUserId } from "./users/useCurrentUserId";
@@ -30,6 +30,7 @@ import {
   formatHexExpiry,
   formatHexIpThreshold,
   hexAdminUsersQueryKey,
+  resolveUserDisabledState,
 } from "./users/hex-membership";
 import { LuxButton, LuxSelectField, LuxTextField, luxButtonClass } from "../../components/ui";
 
@@ -415,20 +416,20 @@ export function AdminUsersPage() {
             {view === "users" && activeQueryHasData ? (
               <section className="lux-users-stats" aria-label="用户概览">
                 <div className="lux-users-stat">
-                  <span>{search || filter !== "all" ? "匹配用户" : "用户总数"}</span>
-                  <strong>{totalCount}</strong>
+                  <span className="lux-users-stat-label">{search || filter !== "all" ? "匹配用户" : "用户总数"}</span>
+                  <strong className="lux-users-stat-value">{totalCount}</strong>
                 </div>
                 <div className="lux-users-stat">
-                  <span>已禁用</span>
-                  <strong className={disabledCount > 0 ? "is-danger" : undefined}>{disabledCount}</strong>
+                  <span className="lux-users-stat-label">已禁用</span>
+                  <strong className={`lux-users-stat-value${disabledCount > 0 ? " is-danger" : ""}`}>{disabledCount}</strong>
                 </div>
                 <div className="lux-users-stat">
-                  <span>已到期</span>
-                  <strong className={expiredCount > 0 ? "is-warn" : undefined}>{expiredCount}</strong>
+                  <span className="lux-users-stat-label">已到期</span>
+                  <strong className={`lux-users-stat-value${expiredCount > 0 ? " is-warn" : ""}`}>{expiredCount}</strong>
                 </div>
                 <div className="lux-users-stat">
-                  <span>永不过期</span>
-                  <strong className={neverExpiresCount > 0 ? "is-ok" : undefined}>{neverExpiresCount}</strong>
+                  <span className="lux-users-stat-label">永不过期</span>
+                  <strong className={`lux-users-stat-value${neverExpiresCount > 0 ? " is-ok" : ""}`}>{neverExpiresCount}</strong>
                 </div>
               </section>
             ) : null}
@@ -468,21 +469,33 @@ export function AdminUsersPage() {
               )}
               {view === "users" ? (
                 <div className="lux-users-toolbar-end">
-                  <LuxSelectField aria-label="排序方式" value={sortBy} onChange={(event) => setSortBy(event.target.value as AdminUserSortBy)}>
-                    <option value="lastActivityAt">最近活动</option>
-                    <option value="lastLoginAt">最近登录</option>
-                    <option value="createdAt">创建时间</option>
-                  </LuxSelectField>
-                  <LuxButton
-                    tone="secondary"
-                    size="compact"
-                    type="button"
-                    aria-label={`切换排序方向，当前${sortOrder === "desc" ? "降序" : "升序"}`}
-                    aria-pressed={sortOrder === "asc"}
-                    onClick={() => setSortOrder((order) => order === "desc" ? "asc" : "desc")}
-                  >
-                    {sortOrder === "desc" ? "降序 ↓" : "升序 ↑"}
-                  </LuxButton>
+                  {activeQueryHasData ? (
+                    <span className="lux-users-toolbar-count">
+                      {search || filter !== "all" ? `匹配 ${totalCount} 位用户` : `共 ${totalCount} 位用户`}
+                    </span>
+                  ) : null}
+                  <div className="lux-sort-combo lux-users-sort-combo" aria-label="用户排序">
+                    <LuxSelectField
+                      className="lux-sort-combo-select"
+                      aria-label="排序方式"
+                      value={sortBy}
+                      onChange={(event) => setSortBy(event.target.value as AdminUserSortBy)}
+                    >
+                      <option value="lastActivityAt">最近活动</option>
+                      <option value="lastLoginAt">最近登录</option>
+                      <option value="createdAt">创建时间</option>
+                    </LuxSelectField>
+                    <span className="lux-sort-combo-divider" aria-hidden="true" />
+                    <button
+                      type="button"
+                      className="lux-users-sort-dir-btn"
+                      aria-label={`切换排序方向，当前${sortOrder === "desc" ? "降序" : "升序"}`}
+                      aria-pressed={sortOrder === "asc"}
+                      onClick={() => setSortOrder((order) => order === "desc" ? "asc" : "desc")}
+                    >
+                      {sortOrder === "desc" ? "降序 ↓" : "升序 ↑"}
+                    </button>
+                  </div>
                 </div>
               ) : null}
             </section>
@@ -604,98 +617,140 @@ export function AdminUsersPage() {
                       </div>
                     ) : null}
                     {items.map((user) => view === "deleted" ? (
-                      <article className="lux-users-card-item" key={user.id}>
-                        <div className="lux-users-card-item-head">
-                          <Link className="lux-users-avatar" to={`/admin/users/${encodeURIComponent(user.id)}`} tabIndex={-1} aria-hidden="true">{avatarInitial(user)}</Link>
-                          <div className="lux-users-account-copy">
-                            <Link className="lux-users-account-name" to={`/admin/users/${encodeURIComponent(user.id)}`}>{user.displayName || user.usernameNormalized}</Link>
-                            <span className="lux-users-account-meta"><Link className="lux-users-account-username" to={`/admin/users/${encodeURIComponent(user.id)}`} tabIndex={-1} aria-hidden="true">@{user.usernameNormalized}</Link>{user.email ? ` · ${user.email}` : ""}</span>
+                      <article className="lux-users-card-item is-deleted" key={user.id}>
+                        <div className="lux-users-card-body-main">
+                          <div className="lux-users-card-item-head">
+                            <Link className="lux-users-avatar" to={`/admin/users/${encodeURIComponent(user.id)}`} tabIndex={-1} aria-hidden="true">{avatarInitial(user)}</Link>
+                            <div className="lux-users-account-copy">
+                              <Link className="lux-users-account-name" to={`/admin/users/${encodeURIComponent(user.id)}`}>{user.displayName || user.usernameNormalized}</Link>
+                              <span className="lux-users-account-meta"><Link className="lux-users-account-username" to={`/admin/users/${encodeURIComponent(user.id)}`} tabIndex={-1} aria-hidden="true">@{user.usernameNormalized}</Link>{user.email ? ` · ${user.email}` : ""}</span>
+                            </div>
+                            <div className="lux-users-card-head-end">
+                              <span className="lux-user-badge is-warn">回收站</span>
+                            </div>
                           </div>
-                          <span className="lux-user-badge is-warn">回收站</span>
-                        </div>
-                        <dl className="lux-users-card-item-facts">
-                          <div><dt>删除于</dt><dd>{formatTimestamp(user.deletedAt)}</dd></div>
-                          <div><dt>计划清理</dt><dd>{formatTimestamp(user.deletionPurgeAt)}</dd></div>
-                        </dl>
-                        <div className="lux-users-card-item-actions">
-                          <LuxButton tone="secondary" size="compact" type="button" aria-label={`恢复${user.displayName || user.usernameNormalized}账户`} onClick={() => confirmRestore(user)} disabled={actionsDisabled}>
-                            <RotateCcw size={15} aria-hidden="true" />{restoreUser.isPending ? "恢复中…" : "恢复"}
-                          </LuxButton>
-                          <LuxButton tone="secondary" size="compact" className="lux-users-danger-text" type="button" aria-label={`彻底删除${user.displayName || user.usernameNormalized}账户`} onClick={() => confirmPurge(user)} disabled={actionsDisabled}>
-                            <Trash2 size={15} aria-hidden="true" />彻底删除
-                          </LuxButton>
+                          <dl className="lux-users-card-item-facts">
+                            <div><dt>删除于</dt><dd>{formatTimestamp(user.deletedAt)}</dd></div>
+                            <div><dt>计划清理</dt><dd>{formatTimestamp(user.deletionPurgeAt)}</dd></div>
+                          </dl>
+                          <div className="lux-users-card-item-actions">
+                            <LuxButton tone="secondary" size="compact" type="button" aria-label={`恢复${user.displayName || user.usernameNormalized}账户`} onClick={() => confirmRestore(user)} disabled={actionsDisabled}>
+                              <RotateCcw size={15} aria-hidden="true" />{restoreUser.isPending ? "恢复中…" : "恢复"}
+                            </LuxButton>
+                            <LuxButton tone="secondary" size="compact" className="lux-users-danger-text" type="button" aria-label={`彻底删除${user.displayName || user.usernameNormalized}账户`} onClick={() => confirmPurge(user)} disabled={actionsDisabled}>
+                              <Trash2 size={15} aria-hidden="true" />彻底删除
+                            </LuxButton>
+                          </div>
                         </div>
                       </article>
                     ) : (() => {
                       const membership = findHexUserSummary(hexUsers, user.id, user.usernameNormalized);
-                      const isDisabled = Boolean(user.isDisabled || membership?.banned);
+                      const { isDisabled, reasonText: disableReason } = resolveUserDisabledState(user, membership);
+                      const isSelf = isCurrentUser(user);
+                      const isSelected = !isSelf && selectedUserIds.includes(user.id);
                       const displayName = user.displayName || user.usernameNormalized;
+                      const detailHref = `/admin/users/${encodeURIComponent(user.id)}`;
+                      const timestamp = sortBy === "lastLoginAt"
+                        ? user.lastLoginAt
+                        : sortBy === "createdAt"
+                          ? user.createdAt
+                          : user.lastActivityAt;
                       return (
-                      <article className="lux-users-card-item" key={user.id}>
-                        <div className="lux-users-card-item-head">
+                      <article className={`lux-users-card-item${isSelected ? " is-selected" : ""}${isDisabled ? " is-disabled" : ""}`} key={user.id}>
+                        <label
+                          className="lux-users-card-select"
+                          title={isSelf ? "当前登录账号不可参与批量操作" : undefined}
+                        >
                           <input
                             type="checkbox"
-                            aria-label={isCurrentUser(user) ? `当前登录账号${displayName}不可批量选择` : `选择${displayName}`}
-                            title={isCurrentUser(user) ? "当前登录账号不可参与批量操作" : undefined}
-                            checked={!isCurrentUser(user) && selectedUserIds.includes(user.id)}
-                            disabled={actionsDisabled || isCurrentUser(user)}
+                            aria-label={isSelf ? `当前登录账号${displayName}不可批量选择` : `选择${displayName}`}
+                            checked={isSelected}
+                            disabled={actionsDisabled || isSelf}
                             onChange={(event) => toggleUserSelection(user.id, event.target.checked)}
                           />
-                          <Link className="lux-users-avatar" to={`/admin/users/${encodeURIComponent(user.id)}`} tabIndex={-1} aria-hidden="true">{avatarInitial(user)}</Link>
-                          <div className="lux-users-account-copy">
-                            <div className="lux-users-account-head">
-                              <Link className="lux-users-account-name" to={`/admin/users/${encodeURIComponent(user.id)}`}>{displayName}</Link>
-                              {membership?.groups?.map((groupName) => (
-                                <span key={groupName} className="lux-users-tag is-group">{groupName}</span>
-                              ))}
+                        </label>
+                        <div className="lux-users-card-body-main">
+                          <div className="lux-users-card-item-head">
+                            <Link className="lux-users-avatar" to={detailHref} tabIndex={-1} aria-hidden="true">{avatarInitial(user)}</Link>
+                            <div className="lux-users-account-copy">
+                              <div className="lux-users-account-head">
+                                <Link className="lux-users-account-name" to={detailHref}>{displayName}</Link>
+                                {membership?.groups?.map((groupName) => (
+                                  <span key={groupName} className="lux-users-tag is-group">{groupName}</span>
+                                ))}
+                                {isSelf ? <span className="lux-users-tag is-self">当前账号</span> : null}
+                              </div>
+                              <span className="lux-users-account-meta">
+                                <Link className="lux-users-account-username" to={detailHref} tabIndex={-1} aria-hidden="true">@{user.usernameNormalized}</Link>
+                                <span className="lux-users-meta-sep" aria-hidden="true">·</span>
+                                <span
+                                  className="lux-users-card-time"
+                                  title={`${SORT_BY_LABELS[sortBy]}：${formatTimestamp(timestamp)}`}
+                                >
+                                  {formatRelativeTime(timestamp)}
+                                </span>
+                              </span>
                             </div>
-                            <span className="lux-users-account-meta"><Link className="lux-users-account-username" to={`/admin/users/${encodeURIComponent(user.id)}`} tabIndex={-1} aria-hidden="true">@{user.usernameNormalized}</Link></span>
-                          </div>
-                          <UserStatusBadge user={user} membership={membership} isCurrentUser={isCurrentUser(user)} />
-                          <UserMenu
-                            user={user}
-                            membership={membership}
-                            graceDays={deletionGraceDays}
-                            isCurrentUser={isCurrentUser(user)}
-                            open={openMenuId === `card:${user.id}`}
-                            disabled={actionsDisabled}
-                            onToggle={() => setOpenMenuId((current) => current === `card:${user.id}` ? null : `card:${user.id}`)}
-                            onClose={() => setOpenMenuId(null)}
-                            onDisable={() => confirmDisable(user)}
-                            onEnable={() => confirmEnable(user, membership)}
-                            onDelete={() => confirmDelete(user)}
-                            onCopyPermission={(trigger) => openPermissionCopy(user, trigger)}
-                            onCopyPreference={(trigger) => openPreferenceCopy(user, trigger)}
-                          />
-                        </div>
-                        <div className="lux-users-tags">{accessTags(user)}</div>
-                        {membership ? (() => {
-                          const expiry = formatHexExpiry(membership);
-                          const ip = formatHexIpThreshold(membership);
-                          return (
-                            <Link className="lux-users-card-membership" to={`/admin/users/${encodeURIComponent(user.id)}?section=validity`}>
-                              <span className={`lux-users-ip-pill${ip.isCustom ? " is-custom" : ""}`}>{ip.label}</span>
-                              <span className={`lux-users-membership-sub is-${expiry.tone}`}>{expiry.label}</span>
-                            </Link>
-                          );
-                        })() : null}
-                        <div className="lux-users-card-item-foot">
-                          <span>{formatRelativeTime(sortBy === "lastLoginAt" ? user.lastLoginAt : sortBy === "createdAt" ? user.createdAt : user.lastActivityAt)}</span>
-                          <div className="lux-users-card-item-foot-actions">
-                            {isDisabled && !isCurrentUser(user) ? (
-                              <LuxButton
-                                tone="primary"
-                                size="compact"
-                                type="button"
-                                aria-label={`快捷启用${displayName}（卡片视图）`}
+                            <div className="lux-users-card-head-end">
+                              {isDisabled
+                                ? <span className="lux-user-badge is-warn" title={disableReason || undefined}>已禁用</span>
+                                : <span className="lux-user-badge is-ok">正常</span>}
+                              <UserMenu
+                                user={user}
+                                membership={membership}
+                                graceDays={deletionGraceDays}
+                                isCurrentUser={isSelf}
+                                open={openMenuId === `card:${user.id}`}
                                 disabled={actionsDisabled}
-                                onClick={() => confirmEnable(user, membership)}
-                              >
-                                <UserCheck size={14} aria-hidden="true" />
-                                启用
-                              </LuxButton>
+                                onToggle={() => setOpenMenuId((current) => current === `card:${user.id}` ? null : `card:${user.id}`)}
+                                onClose={() => setOpenMenuId(null)}
+                                onDisable={() => confirmDisable(user)}
+                                onEnable={() => confirmEnable(user, membership)}
+                                onDelete={() => confirmDelete(user)}
+                                onCopyPermission={(trigger) => openPermissionCopy(user, trigger)}
+                                onCopyPreference={(trigger) => openPreferenceCopy(user, trigger)}
+                              />
+                            </div>
+                          </div>
+                          {disableReason ? (
+                            <p className="lux-users-card-reason" title={disableReason}>{disableReason}</p>
+                          ) : null}
+                          <div className="lux-users-tags">
+                            {accessTags(user)}
+                            {(user.currentPlaybackCount ?? 0) > 0 ? (
+                              <span className="lux-users-tag is-playing">
+                                <i aria-hidden="true" />
+                                播放中 {user.currentPlaybackCount}
+                              </span>
                             ) : null}
-                            <Link className={luxButtonClass({ tone: "secondary", size: "compact" })} to={`/admin/users/${encodeURIComponent(user.id)}`}>管理</Link>
+                          </div>
+                          <div className="lux-users-card-item-foot">
+                            {membership ? (() => {
+                              const expiry = formatHexExpiry(membership);
+                              const ip = formatHexIpThreshold(membership);
+                              return (
+                                <Link className="lux-users-card-membership" to={`${detailHref}?section=validity`}>
+                                  <span className={`lux-users-membership-sub is-${expiry.tone}`}>{expiry.label}</span>
+                                  <span className={`lux-users-ip-pill${ip.isCustom ? " is-custom" : ""}`}>{ip.label}</span>
+                                </Link>
+                              );
+                            })() : null}
+                            <div className="lux-users-card-item-foot-actions">
+                              {isDisabled && !isSelf ? (
+                                <LuxButton
+                                  tone="primary"
+                                  size="compact"
+                                  type="button"
+                                  aria-label={`快捷启用${displayName}（卡片视图）`}
+                                  disabled={actionsDisabled}
+                                  onClick={() => confirmEnable(user, membership)}
+                                >
+                                  <UserCheck size={14} aria-hidden="true" />
+                                  启用
+                                </LuxButton>
+                              ) : null}
+                              <Link className={luxButtonClass({ tone: "secondary", size: "compact" })} to={detailHref}>管理</Link>
+                            </div>
                           </div>
                         </div>
                       </article>

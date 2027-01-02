@@ -314,12 +314,14 @@ export function UserStatusBadge({ user, membership, isCurrentUser = false }: { u
   const { isDisabled, reasonText: disableReason } = resolveUserDisabledState(user, membership);
   return (
     <span className="lux-users-status">
-      {isDisabled
-        ? <span className="lux-user-badge is-warn" title={disableReason || undefined}>已禁用</span>
-        : <span className="lux-user-badge is-ok">正常</span>}
+      <span className="lux-users-status-row">
+        {isDisabled
+          ? <span className="lux-user-badge is-warn" title={disableReason || undefined}>已禁用</span>
+          : <span className="lux-user-badge is-ok">正常</span>}
+        {isCurrentUser ? <span className="lux-user-badge">当前账号</span> : null}
+        {(user.currentPlaybackCount ?? 0) > 0 ? <span className="lux-user-badge is-playing">播放中 {user.currentPlaybackCount}</span> : null}
+      </span>
       {disableReason ? <span className="lux-users-status-reason" title={disableReason}>{disableReason}</span> : null}
-      {isCurrentUser ? <span className="lux-user-badge">当前账号</span> : null}
-      {(user.currentPlaybackCount ?? 0) > 0 ? <span className="lux-user-badge">播放中 {user.currentPlaybackCount}</span> : null}
     </span>
   );
 }
