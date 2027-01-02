@@ -59,11 +59,14 @@ function ReportContent({ tab, data, page, onPageChange }: { tab: ReportTab; data
 function ReportRow({ tab, entry }: { tab: ReportTab; entry: ReportEntry }) {
   if (tab === "users") {
     const user = entry as AdminEmbyMigrationUserLink;
-    return <div className="lux-emby-report-row"><div><strong>{user.embyUsername}</strong><small>Emby ID：{user.embyUserId}</small></div><ReportStatus status={user.status} /><span>{user.luxUserId ? `Lux 用户：${user.luxUserId}` : user.error ?? "未关联"}</span></div>;
+    const userDetail = user.luxUserId
+      ? user.error ? `Lux 用户：${user.luxUserId} · ${user.error}` : `Lux 用户：${user.luxUserId}`
+      : user.error ?? "未关联";
+    return <div className="lux-emby-report-row"><div><strong>{user.embyUsername}</strong><small>Emby ID：{user.embyUserId}</small></div><ReportStatus status={user.status} /><span>{userDetail}</span></div>;
   }
   if (tab === "matches") {
     const match = entry as AdminEmbyMigrationMatch;
-    return <div className="lux-emby-report-row"><div><strong>{match.detail.title ? String(match.detail.title) : match.embyItemId}</strong><small>{match.embyItemType} · {match.matchMethod}{match.confidence == null ? "" : ` · ${match.confidence}%`}</small></div><ReportStatus status={match.status} /><span>{match.luxItemId ? `Lux 媒体：${luxMediaLabel(match.detail, match.luxItemId)}` : safeDetail(match.detail)}</span></div>;
+    return <div className="lux-emby-report-row"><div><strong>{sourceMediaLabel(match.detail, match.embyItemId)}</strong><small>{match.embyItemType} · {match.matchMethod}{match.confidence == null ? "" : ` · ${match.confidence}%`}</small></div><ReportStatus status={match.status} /><span>{match.luxItemId ? `Lux 媒体：${luxMediaLabel(match.detail, match.luxItemId)}` : safeDetail(match.detail)}</span></div>;
   }
   if (tab === "imports") {
     const imported = entry as AdminEmbyMigrationImport;
@@ -100,9 +103,11 @@ export function statusLabel(status: string) {
     CANCELLED: "已取消",
     FAILED: "失败",
     LINKED: "已关联",
+    AUTO_CREATED: "已自动创建",
     UNLINKED: "未关联",
     MATCHED: "已匹配",
     UNMATCHED: "未匹配",
+    CONFLICT: "匹配冲突",
     IMPORTED: "已导入",
     SKIPPED: "已跳过",
     DRY_RUN: "仅预览",
@@ -117,6 +122,14 @@ function importDetailLabel(imported: AdminEmbyMigrationImport) {
   return statusLabel(imported.status);
 }
 function safeDetail(detail: Record<string, unknown>) { const copy = Object.fromEntries(Object.entries(detail).filter(([key]) => !key.toLowerCase().includes("url") && !key.toLowerCase().includes("token"))); return JSON.stringify(copy); }
+function sourceMediaLabel(detail: Record<string, unknown>, embyItemId: string) {
+  const title = detailText(detail.sourceTitle) ?? detailText(detail.title);
+  const seriesTitle = detailText(detail.sourceSeriesTitle);
+  if (seriesTitle && title && seriesTitle !== title) {
+    return `${seriesTitle} · ${title}`;
+  }
+  return title ?? seriesTitle ?? embyItemId;
+}
 function luxMediaLabel(detail: Record<string, unknown>, luxItemId: string) {
   const title = detailText(detail.luxTitle);
   const seriesTitle = detailText(detail.luxSeriesTitle);

@@ -384,20 +384,82 @@ pub(super) struct MigrationLuxLibraryIdentity {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum SourceLibraryMatch {
+    Matched(String),
+    Unmatched,
+    Ambiguous,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct MigrationSourceLibraryMapping {
     pub(super) source_id: String,
-    pub(super) lux_library_id: Option<String>,
+    pub(super) source_guid: Option<String>,
+    pub(super) resolution: SourceLibraryMatch,
+}
+
+impl MigrationSourceLibraryMapping {
+    pub(super) fn lux_library_id(&self) -> Option<&str> {
+        match &self.resolution {
+            SourceLibraryMatch::Matched(library_id) => Some(library_id.as_str()),
+            SourceLibraryMatch::Unmatched | SourceLibraryMatch::Ambiguous => None,
+        }
+    }
+
+    pub(super) fn matches_enabled_folder(&self, folder_id: &str) -> bool {
+        let trimmed = folder_id.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if trimmed == self.source_id {
+            return true;
+        }
+        let normalized_target = normalize_folder_match_key(trimmed);
+        if normalized_target.is_empty() {
+            return false;
+        }
+        if normalize_folder_match_key(&self.source_id) == normalized_target {
+            return true;
+        }
+        self.source_guid
+            .as_deref()
+            .is_some_and(|guid| normalize_folder_match_key(guid) == normalized_target)
+    }
+}
+
+pub(super) fn normalize_folder_match_key(value: &str) -> String {
+    value
+        .trim()
+        .chars()
+        .filter(|character| *character != '-')
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 pub(super) fn precompute_source_library_mappings(
     source_folders: &[MigrationLibraryFolder],
     lux_libraries: &[MigrationLuxLibraryIdentity],
 ) -> Vec<MigrationSourceLibraryMapping> {
+    let mut source_name_counts = HashMap::<String, usize>::new();
+    for folder in source_folders {
+        let normalized_name = normalize_title(&folder.name);
+        if !normalized_name.is_empty() {
+            *source_name_counts.entry(normalized_name).or_default() += 1;
+        }
+    }
     source_folders
         .iter()
-        .map(|folder| MigrationSourceLibraryMapping {
-            source_id: folder.id.clone(),
-            lux_library_id: match_lux_library(folder, lux_libraries),
+        .map(|folder| {
+            let normalized_name = normalize_title(&folder.name);
+            let duplicate_source_name = source_name_counts
+                .get(&normalized_name)
+                .copied()
+                .unwrap_or_default()
+                > 1;
+            MigrationSourceLibraryMapping {
+                source_id: folder.id.clone(),
+                source_guid: folder.guid.clone(),
+                resolution: resolve_lux_library(folder, lux_libraries, duplicate_source_name),
+            }
         })
         .collect()
 }
@@ -488,12 +550,11 @@ pub(super) fn source_library_ids_for_user_with_mappings(
                 || user
                     .enabled_folders
                     .iter()
-                    .any(|id| id == &mapping.source_id)
+                    .any(|id| mapping.matches_enabled_folder(id))
         })
         .filter_map(|mapping| {
             mapping
-                .lux_library_id
-                .as_ref()
+                .lux_library_id()
                 .filter(|lux_library_id| selected_library_ids.contains(*lux_library_id))
                 .map(|_| mapping.source_id.clone())
         })
@@ -508,9 +569,9 @@ pub(super) fn source_library_ids_for_user_with_mappings(
 /// target library.  A user with `EnableAllFolders` can read every Emby
 /// virtual folder, so an unknown mapping must not be interpreted as an empty
 /// source scope: the item may still belong to a selected Lux library whose
-/// path/name could not be matched.  Restricted users retain the existing
-/// empty-filter behavior because an unmapped enabled folder is already denied
-/// by the exact library-access plan.
+/// path/name could not be matched.  Restricted users retain the exact
+/// library-access plan behavior, emitting Emby `ItemId`s only for matched
+/// enabled folders.
 pub(super) fn source_library_filter_for_user(
     user: &MigrationUser,
     source_library_mappings: &[MigrationSourceLibraryMapping],
@@ -519,7 +580,7 @@ pub(super) fn source_library_filter_for_user(
     if user.enable_all_folders
         && source_library_mappings
             .iter()
-            .any(|mapping| mapping.lux_library_id.is_none())
+            .any(|mapping| !matches!(mapping.resolution, SourceLibraryMatch::Matched(_)))
     {
         return None;
     }
@@ -544,7 +605,7 @@ pub(super) fn migration_source_filtering_enabled(
     users: &[MigrationUser],
 ) -> bool {
     supports_filtered_reads
-        && (scope.item_state || scope.person_favorites)
+        && scope.item_state
         && (target_library_ids.is_some() || users.iter().any(|user| !user.enable_all_folders))
 }
 
@@ -561,10 +622,15 @@ pub(super) fn map_enabled_library_ids(
     let Some(source_folders) = source_folders else {
         return HashSet::new();
     };
-    source_folders
+    let mappings = precompute_source_library_mappings(source_folders, lux_libraries);
+    mappings
         .iter()
-        .filter(|folder| user.enabled_folders.iter().any(|id| id == &folder.id))
-        .filter_map(|folder| match_lux_library(folder, lux_libraries))
+        .filter(|mapping| {
+            user.enabled_folders
+                .iter()
+                .any(|id| mapping.matches_enabled_folder(id))
+        })
+        .filter_map(|mapping| mapping.lux_library_id().map(ToOwned::to_owned))
         .collect()
 }
 
@@ -583,55 +649,97 @@ pub(super) fn map_enabled_library_ids_checked_with_mappings(
     user: &MigrationUser,
     source_library_mappings: &[MigrationSourceLibraryMapping],
 ) -> Option<HashSet<String>> {
-    let selected = source_library_mappings.iter().filter(|mapping| {
-        user.enabled_folders
-            .iter()
-            .any(|id| id == &mapping.source_id)
-    });
     let mut mapped = HashSet::new();
-    for mapping in selected {
-        mapped.insert(mapping.lux_library_id.clone()?);
+    for mapping in source_library_mappings {
+        if !user
+            .enabled_folders
+            .iter()
+            .any(|id| mapping.matches_enabled_folder(id))
+        {
+            continue;
+        }
+        match &mapping.resolution {
+            SourceLibraryMatch::Matched(library_id) => {
+                mapped.insert(library_id.clone());
+            }
+            SourceLibraryMatch::Unmatched => {
+                // Emby libraries without a Lux counterpart (e.g. Music or Photos)
+                // should not invalidate access to matched Lux libraries.
+            }
+            SourceLibraryMatch::Ambiguous => {
+                return None;
+            }
+        }
     }
     Some(mapped)
 }
 
-pub(super) fn match_lux_library(
+pub(super) fn resolve_lux_library(
     source_folder: &MigrationLibraryFolder,
     lux_libraries: &[MigrationLuxLibraryIdentity],
-) -> Option<String> {
+    duplicate_source_name: bool,
+) -> SourceLibraryMatch {
     let normalized_name = normalize_title(&source_folder.name);
-    let name_matches = lux_libraries
-        .iter()
-        .filter(|library| normalize_title(&library.name) == normalized_name)
-        .collect::<Vec<_>>();
     let source_paths = source_folder
         .locations
         .iter()
         .map(|path| normalize_library_path(path))
         .filter(|path| !path.is_empty())
         .collect::<HashSet<_>>();
-    if name_matches.len() == 1 {
-        let library = name_matches[0];
-        let path_matches = library
-            .root_paths
+    let path_matches = if source_paths.is_empty() {
+        Vec::new()
+    } else {
+        lux_libraries
             .iter()
-            .map(|path| normalize_library_path(path))
-            .any(|path| source_paths.contains(&path));
-        if source_paths.is_empty() || path_matches {
-            return Some(library.id.clone());
-        }
+            .filter(|library| {
+                library
+                    .root_paths
+                    .iter()
+                    .map(|path| normalize_library_path(path))
+                    .any(|path| source_paths.contains(&path))
+            })
+            .collect::<Vec<_>>()
+    };
+    if path_matches.len() == 1 {
+        return SourceLibraryMatch::Matched(path_matches[0].id.clone());
     }
-    let path_matches = lux_libraries
+    if path_matches.len() > 1 {
+        let narrowed = path_matches
+            .into_iter()
+            .filter(|library| {
+                !normalized_name.is_empty() && normalize_title(&library.name) == normalized_name
+            })
+            .collect::<Vec<_>>();
+        return if narrowed.len() == 1 && !duplicate_source_name {
+            SourceLibraryMatch::Matched(narrowed[0].id.clone())
+        } else {
+            SourceLibraryMatch::Ambiguous
+        };
+    }
+
+    if normalized_name.is_empty() {
+        return SourceLibraryMatch::Unmatched;
+    }
+    let name_matches = lux_libraries
         .iter()
-        .filter(|library| {
-            library
-                .root_paths
-                .iter()
-                .map(|path| normalize_library_path(path))
-                .any(|path| source_paths.contains(&path))
-        })
+        .filter(|library| normalize_title(&library.name) == normalized_name)
         .collect::<Vec<_>>();
-    (path_matches.len() == 1).then(|| path_matches[0].id.clone())
+    match name_matches.len() {
+        0 => SourceLibraryMatch::Unmatched,
+        1 if !duplicate_source_name => SourceLibraryMatch::Matched(name_matches[0].id.clone()),
+        _ => SourceLibraryMatch::Ambiguous,
+    }
+}
+
+#[cfg(test)]
+pub(super) fn match_lux_library(
+    source_folder: &MigrationLibraryFolder,
+    lux_libraries: &[MigrationLuxLibraryIdentity],
+) -> Option<String> {
+    match resolve_lux_library(source_folder, lux_libraries, false) {
+        SourceLibraryMatch::Matched(library_id) => Some(library_id),
+        SourceLibraryMatch::Unmatched | SourceLibraryMatch::Ambiguous => None,
+    }
 }
 
 pub(super) fn normalize_library_path(value: &str) -> String {
@@ -823,6 +931,8 @@ pub(super) struct MigrationMediaIdentityIndex {
     pub(super) by_id: HashMap<String, usize>,
     pub(super) by_provider: HashMap<(String, String, String), Vec<usize>>,
     pub(super) by_title: HashMap<(String, String), Vec<usize>>,
+    pub(super) by_series_season: HashMap<(String, i64), Vec<usize>>,
+    pub(super) by_series_episode: HashMap<(String, i64, i64), Vec<usize>>,
 }
 
 impl MigrationMediaIdentityIndex {
@@ -830,12 +940,32 @@ impl MigrationMediaIdentityIndex {
         let mut by_provider = HashMap::new();
         let mut by_title = HashMap::new();
         let mut by_id = HashMap::new();
+        let mut by_series_season = HashMap::<(String, i64), Vec<usize>>::new();
+        let mut by_series_episode = HashMap::<(String, i64, i64), Vec<usize>>::new();
         for (index, identity) in identities.iter().enumerate() {
             by_id.insert(identity.id.clone(), index);
             by_title
                 .entry((identity.item_type.clone(), normalize_title(&identity.title)))
                 .or_insert_with(Vec::new)
                 .push(index);
+            if let Some(series_id) = identity.series_id.as_deref() {
+                if identity.item_type == "SEASON"
+                    && let Some(season_number) = identity.season_number
+                {
+                    by_series_season
+                        .entry((series_id.to_owned(), season_number))
+                        .or_default()
+                        .push(index);
+                } else if identity.item_type == "EPISODE"
+                    && let (Some(season_number), Some(episode_number)) =
+                        (identity.season_number, identity.episode_number)
+                {
+                    by_series_episode
+                        .entry((series_id.to_owned(), season_number, episode_number))
+                        .or_default()
+                        .push(index);
+                }
+            }
             let Some(provider_ids_json) = identity.provider_ids_json.as_deref() else {
                 continue;
             };
@@ -864,6 +994,8 @@ impl MigrationMediaIdentityIndex {
             by_id,
             by_provider,
             by_title,
+            by_series_season,
+            by_series_episode,
         }
     }
 
@@ -878,6 +1010,13 @@ impl MigrationMediaIdentityIndex {
 pub(super) fn migration_media_identity_lookups(
     items: &[MigrationItem],
 ) -> Vec<MigrationMediaIdentityLookup> {
+    migration_media_identity_lookups_with_series_context(items, None)
+}
+
+pub(super) fn migration_media_identity_lookups_with_series_context(
+    items: &[MigrationItem],
+    emby_to_lux_series_ids: Option<&HashMap<String, String>>,
+) -> Vec<MigrationMediaIdentityLookup> {
     let mut lookups = items
         .iter()
         .filter_map(|item| {
@@ -891,17 +1030,36 @@ pub(super) fn migration_media_identity_lookups(
             let mut provider_ids = item
                 .provider_ids
                 .iter()
-                .map(|(provider, provider_id)| (provider.to_ascii_lowercase(), provider_id.clone()))
+                .filter_map(|(provider, provider_id)| {
+                    let provider = provider.trim().to_ascii_lowercase();
+                    let provider_id = provider_id.trim().to_ascii_lowercase();
+                    (!provider.is_empty() && !provider_id.is_empty())
+                        .then_some((provider, provider_id))
+                })
                 .collect::<Vec<_>>();
             provider_ids.sort_unstable();
             provider_ids.dedup();
+            let series_id = if matches!(item_type, "SEASON" | "EPISODE") {
+                item.series_id
+                    .as_deref()
+                    .and_then(|emby_series_id| emby_to_lux_series_ids?.get(emby_series_id))
+                    .cloned()
+            } else {
+                None
+            };
+            let (season_number, episode_number) = match item_type {
+                "SEASON" => (item.index_number, None),
+                "EPISODE" => (item.parent_index_number, item.index_number),
+                _ => (None, None),
+            };
             Some(MigrationMediaIdentityLookup {
                 item_type: item_type.to_owned(),
                 title: item.name.clone(),
                 title_pattern: migration_title_like_pattern(&item.name),
                 production_year: item.production_year,
-                season_number: item.parent_index_number,
-                episode_number: item.index_number,
+                series_id,
+                season_number,
+                episode_number,
                 provider_ids,
             })
         })
@@ -916,6 +1074,7 @@ pub(super) fn migration_media_identity_lookups(
             .then_with(|| left.title.cmp(&right.title))
             .then_with(|| left.title_pattern.cmp(&right.title_pattern))
             .then_with(|| left.production_year.cmp(&right.production_year))
+            .then_with(|| left.series_id.cmp(&right.series_id))
             .then_with(|| left.season_number.cmp(&right.season_number))
             .then_with(|| left.episode_number.cmp(&right.episode_number))
             .then_with(|| left.provider_ids.cmp(&right.provider_ids))
@@ -934,8 +1093,11 @@ pub(super) fn migration_person_identity_lookups(
             let mut provider_ids = item
                 .provider_ids
                 .iter()
-                .map(|(provider, provider_id)| {
-                    (normalize_person_provider(provider), provider_id.clone())
+                .filter_map(|(provider, provider_id)| {
+                    let provider = normalize_person_provider(provider);
+                    let provider_id = provider_id.trim().to_ascii_lowercase();
+                    (!provider.is_empty() && !provider_id.is_empty())
+                        .then_some((provider, provider_id))
                 })
                 .collect::<Vec<_>>();
             provider_ids.sort_unstable();
@@ -981,11 +1143,14 @@ impl MigrationPersonIdentityIndex {
                 }
             }
             if let (Some(provider), Some(provider_id)) = (identity.provider, identity.provider_id) {
-                let ids = by_provider
-                    .entry((normalize_person_provider(&provider), provider_id))
-                    .or_default();
-                if !ids.iter().any(|id| id == &identity.id) {
-                    ids.push(identity.id.clone());
+                let normalized_provider_id = provider_id.trim().to_ascii_lowercase();
+                if !normalized_provider_id.is_empty() {
+                    let ids = by_provider
+                        .entry((normalize_person_provider(&provider), normalized_provider_id))
+                        .or_default();
+                    if !ids.iter().any(|id| id == &identity.id) {
+                        ids.push(identity.id.clone());
+                    }
                 }
             }
         }
@@ -1116,6 +1281,90 @@ pub(super) fn match_item_with_series_context(
         };
     }
 
+    if let Some(lux_series_id) = expected_lux_series_id {
+        match expected_type {
+            "EPISODE" => {
+                if let (Some(season_number), Some(episode_number)) =
+                    (item.parent_index_number, item.index_number)
+                    && let Some(candidates) = index.by_series_episode.get(&(
+                        lux_series_id.to_owned(),
+                        season_number,
+                        episode_number,
+                    ))
+                {
+                    let mut candidates = candidates.clone();
+                    if candidates.len() > 1 {
+                        let normalized_title = normalize_title(&item.name);
+                        if !normalized_title.is_empty() {
+                            let narrowed = candidates
+                                .iter()
+                                .copied()
+                                .filter(|candidate_index| {
+                                    index
+                                        .identities
+                                        .get(*candidate_index)
+                                        .is_some_and(|identity| {
+                                            normalize_title(&identity.title) == normalized_title
+                                        })
+                                })
+                                .collect::<Vec<_>>();
+                            if !narrowed.is_empty() {
+                                candidates = narrowed;
+                            }
+                        }
+                    }
+                    if candidates.len() == 1 {
+                        return MatchOutcome {
+                            lux_item_id: index
+                                .identities
+                                .get(candidates[0])
+                                .map(|identity| identity.id.clone()),
+                            method: "EPISODE_KEY",
+                            confidence: Some(95),
+                            status: "MATCHED",
+                        };
+                    }
+                    if candidates.len() > 1 {
+                        return MatchOutcome {
+                            lux_item_id: None,
+                            method: "CONFLICT",
+                            confidence: None,
+                            status: "CONFLICT",
+                        };
+                    }
+                }
+            }
+            "SEASON" => {
+                if let Some(season_number) = item.index_number
+                    && let Some(candidates) = index
+                        .by_series_season
+                        .get(&(lux_series_id.to_owned(), season_number))
+                {
+                    if candidates.len() == 1 {
+                        return MatchOutcome {
+                            lux_item_id: index
+                                .identities
+                                .get(candidates[0])
+                                .map(|identity| identity.id.clone()),
+                            method: "EPISODE_KEY",
+                            confidence: Some(95),
+                            status: "MATCHED",
+                        };
+                    }
+                    if candidates.len() > 1 {
+                        return MatchOutcome {
+                            lux_item_id: None,
+                            method: "CONFLICT",
+                            confidence: None,
+                            status: "CONFLICT",
+                        };
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     let title = normalize_title(&item.name);
     if title.is_empty() {
         return unmatched("empty title");
@@ -1208,6 +1457,7 @@ pub(super) fn migration_item_detail(
 
     json!({
         "sourceTitle": item.name,
+        "sourceSeriesTitle": item.series_name,
         "sourceType": item.item_type,
         "productionYear": item.production_year,
         "luxTitle": lux_identity.map(|identity| identity.title.as_str()),

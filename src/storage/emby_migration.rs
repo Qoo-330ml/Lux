@@ -99,13 +99,20 @@ impl Database {
                  secret_ref = excluded.secret_ref,
                  emby_user_id = excluded.emby_user_id,
                  emby_username = excluded.emby_username,
-                 password_pending = excluded.password_pending,
+                 password_pending = CASE
+                     WHEN emby_migration_user_bindings.password_pending = 1
+                          AND emby_migration_user_bindings.source_base_url = excluded.source_base_url
+                          AND emby_migration_user_bindings.emby_user_id = excluded.emby_user_id
+                     THEN 1
+                     ELSE excluded.password_pending
+                 END,
                  updated_at = unixepoch()
              WHERE emby_migration_user_bindings.source_base_url <> excluded.source_base_url
                 OR {secret_ref_changed}
                 OR emby_migration_user_bindings.emby_user_id <> excluded.emby_user_id
                 OR emby_migration_user_bindings.emby_username <> excluded.emby_username
-                OR emby_migration_user_bindings.password_pending <> excluded.password_pending",
+                OR (emby_migration_user_bindings.password_pending = 0
+                    AND excluded.password_pending = 1)",
         )))
         .bind(&binding.lux_user_id)
         .bind(&binding.source_base_url)
@@ -153,13 +160,20 @@ impl Database {
                      secret_ref = excluded.secret_ref,
                      emby_user_id = excluded.emby_user_id,
                      emby_username = excluded.emby_username,
-                     password_pending = excluded.password_pending,
+                     password_pending = CASE
+                         WHEN emby_migration_user_bindings.password_pending = 1
+                              AND emby_migration_user_bindings.source_base_url = excluded.source_base_url
+                              AND emby_migration_user_bindings.emby_user_id = excluded.emby_user_id
+                         THEN 1
+                         ELSE excluded.password_pending
+                     END,
                      updated_at = unixepoch()
                  WHERE emby_migration_user_bindings.source_base_url <> excluded.source_base_url
                     OR {secret_ref_changed}
                     OR emby_migration_user_bindings.emby_user_id <> excluded.emby_user_id
                     OR emby_migration_user_bindings.emby_username <> excluded.emby_username
-                    OR emby_migration_user_bindings.password_pending <> excluded.password_pending"
+                    OR (emby_migration_user_bindings.password_pending = 0
+                        AND excluded.password_pending = 1)"
             ));
             let mut query = self.query_dynamic(sqlx::AssertSqlSafe(sql));
             for binding in bindings {
@@ -293,6 +307,30 @@ impl Database {
         .await
         .map(|rows| rows.into_iter().map(StoredEmbyMigrationJob::from).collect())
         .map_err(self.sqlx_err())
+    }
+
+    pub(crate) async fn resume_emby_migration_job(
+        &self,
+        id: &str,
+        phase: &str,
+    ) -> Result<bool, StorageError> {
+        self.query(
+            "UPDATE emby_migration_jobs
+             SET status = 'PENDING',
+                 phase = ?,
+                 error = NULL,
+                 cancel_requested = 0,
+                 finished_at = NULL,
+                 updated_at = unixepoch()
+             WHERE id = ?
+               AND (status = 'FAILED' OR (status = 'CANCELLED' AND error = 'SERVER_SHUTDOWN'))",
+        )
+        .bind(phase)
+        .bind(id)
+        .execute(self.pool())
+        .await
+        .map(|result| result.rows_affected() == 1)
+        .map_err(storage_error)
     }
 
     pub(crate) async fn update_emby_migration_job_status(

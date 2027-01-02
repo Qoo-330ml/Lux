@@ -609,4 +609,144 @@ describe("EmbyMigrationPluginConfig", () => {
     await vi.waitFor(() => expect(container.textContent).toContain("Bob"));
     expect(testSource).not.toHaveBeenCalled();
   });
+
+  it("renders sourceTitle, AUTO_CREATED/CONFLICT labels, user warnings with luxUserId, and hides retry for manually cancelled jobs", async () => {
+    const manualCancelledJob = {
+      id: "job-manual-cancel",
+      sourceLabel: "emby-manual.local",
+      sourceBaseUrl: "http://emby-manual.local:8096/",
+      status: "CANCELLED",
+      phase: "ITEMS",
+      dryRun: false,
+      mergePolicy: "MERGE",
+      scope: { userProfile: true, libraryAccess: true, itemState: true, personFavorites: false, targetLibraryIds: [] },
+      historyCapability: "ITEM_STATE",
+      processedCount: 2,
+      totalCount: 10,
+      matchedCount: 1,
+      skippedCount: 1,
+      failedCount: 0,
+      cancelRequested: true,
+      error: null,
+    };
+    const shutdownCancelledJob = {
+      ...manualCancelledJob,
+      id: "job-shutdown-cancel",
+      sourceLabel: "emby-shutdown.local",
+      error: "SERVER_SHUTDOWN",
+    };
+    vi.spyOn(api, "adminEmbyMigrations").mockResolvedValue({
+      jobs: [manualCancelledJob, shutdownCancelledJob],
+      total: 2,
+      page: 1,
+      pageSize: 20,
+    });
+    vi.spyOn(api, "adminEmbyMigration").mockImplementation(async (jobId) => ({
+      job: jobId === "job-shutdown-cancel" ? shutdownCancelledJob : manualCancelledJob,
+    }));
+    vi.spyOn(api, "adminEmbyMigrationUsers").mockResolvedValue({
+      users: [
+        {
+          jobId: "job-shutdown-cancel",
+          embyUserId: "u-empty-pw",
+          embyUsername: "Guest",
+          luxUserId: "lux-guest",
+          status: "AUTO_CREATED",
+          error: "Emby user has no password; admin password reset required",
+        },
+      ],
+      page: 1,
+      pageSize: 50,
+    });
+    vi.spyOn(api, "adminEmbyMigrationMatches").mockResolvedValue({
+      matches: [
+        {
+          jobId: "job-shutdown-cancel",
+          embyItemId: "emby-ep-99",
+          embyItemType: "Episode",
+          luxItemId: null,
+          matchMethod: "CONFLICT",
+          confidence: null,
+          status: "CONFLICT",
+          detail: { sourceSeriesTitle: "绝命毒师", sourceTitle: "第 1 集" },
+        },
+      ],
+      page: 1,
+      pageSize: 50,
+    });
+    vi.spyOn(api, "adminEmbyMigrationImports").mockResolvedValue({ imports: [], page: 1, pageSize: 50 });
+    vi.spyOn(api, "adminEmbyMigrationPersonFavorites").mockResolvedValue({ personFavorites: [], page: 1, pageSize: 50 });
+
+    const plugin: AdminPlugin = {
+      id: "org.lux.emby-migration",
+      name: "Emby 迁移助手",
+      description: "仅支持 Emby 到 Lux。",
+      category: "MIGRATION",
+      version: "1.0.0",
+      runtime: "process",
+      capabilities: ["migration.emby"],
+      status: "READY",
+      running: true,
+      lastError: null,
+      installed: true,
+      enabled: true,
+      configured: true,
+      available: true,
+      configurable: true,
+      configFields: [
+        { key: "baseUrl", label: "Emby 地址", type: "text", required: true, sensitive: false },
+        { key: "apiKey", label: "Emby API Key", type: "password", required: true, sensitive: true },
+      ],
+      configValues: { baseUrl: "http://emby.local:8096" },
+      configSource: "PLUGIN_CONFIG",
+    };
+
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    act(() => {
+      root.render(
+        <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+          <MemoryRouter><EmbyMigrationPluginConfig plugin={plugin} /></MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    await act(async () => {
+      const historyDetails = container.querySelector<HTMLDetailsElement>("details.lux-emby-history");
+      historyDetails!.open = true;
+      historyDetails!.dispatchEvent(new Event("toggle", { bubbles: true }));
+    });
+    await vi.waitFor(() => expect(container.textContent).toContain("emby-manual.local"));
+
+    // Manually cancelled job must NOT expose a Retry button.
+    act(() => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="查看迁移任务 emby-manual.local"]')?.click();
+    });
+    await vi.waitFor(() => expect(container.querySelector("#emby-migration-detail-heading")?.textContent).toBe("emby-manual.local"));
+    expect([...container.querySelectorAll<HTMLButtonElement>("button")].some((btn) => btn.textContent?.includes("重试"))).toBe(false);
+
+    // SERVER_SHUTDOWN cancelled job MUST expose a Retry button and render rich report details.
+    act(() => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="查看迁移任务 emby-shutdown.local"]')?.click();
+    });
+    await vi.waitFor(() => expect(container.querySelector("#emby-migration-detail-heading")?.textContent).toBe("emby-shutdown.local"));
+    expect([...container.querySelectorAll<HTMLButtonElement>("button")].some((btn) => btn.textContent?.includes("重试"))).toBe(true);
+
+    act(() => {
+      const reports = container.querySelector<HTMLDetailsElement>("details.lux-emby-reports");
+      reports!.open = true;
+      reports!.dispatchEvent(new Event("toggle", { bubbles: true }));
+    });
+    await vi.waitFor(() => expect(container.textContent).toContain("已自动创建"));
+    expect(container.textContent).toContain("Lux 用户：lux-guest · Emby user has no password; admin password reset required");
+
+    act(() => {
+      const matchesTab = [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((btn) => btn.textContent?.includes("媒体匹配"));
+      matchesTab?.click();
+    });
+    await vi.waitFor(() => expect(container.textContent).toContain("绝命毒师 · 第 1 集"));
+    expect(container.textContent).toContain("匹配冲突");
+    expect(container.textContent).not.toContain("emby-ep-99");
+  });
 });

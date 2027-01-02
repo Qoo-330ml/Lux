@@ -2,6 +2,23 @@ use std::collections::{HashMap, HashSet};
 
 use super::*;
 
+fn provider_id_lookup_variants(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut variants = vec![trimmed.to_owned()];
+    let lower = trimmed.to_ascii_lowercase();
+    if !variants.contains(&lower) {
+        variants.push(lower);
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    if !variants.contains(&upper) {
+        variants.push(upper);
+    }
+    variants
+}
+
 impl Database {
     /// Resolve only candidates referenced by the current source page. Provider
     /// IDs use the normalized projection table and title/year lookups remain a
@@ -35,13 +52,18 @@ impl Database {
         let mut provider_keys = lookups
             .iter()
             .flat_map(|lookup| {
-                lookup.provider_ids.iter().map(|(provider, provider_id)| {
-                    (
-                        lookup.item_type.clone(),
-                        provider.clone(),
-                        provider_id.clone(),
-                    )
-                })
+                let item_type = lookup.item_type.as_str();
+                lookup
+                    .provider_ids
+                    .iter()
+                    .flat_map(move |(provider, provider_id)| {
+                        let normalized_provider = provider.trim().to_ascii_lowercase();
+                        provider_id_lookup_variants(provider_id)
+                            .into_iter()
+                            .map(move |variant| {
+                                (item_type.to_owned(), normalized_provider.clone(), variant)
+                            })
+                    })
             })
             .collect::<Vec<_>>();
         provider_keys.sort_unstable();
@@ -89,11 +111,127 @@ impl Database {
                     .await
                     .map_err(self.sqlx_err())?
                 {
-                    let (provider_key, identity) = row.into_provider_candidate();
+                    let ((item_type, provider, provider_id), identity) =
+                        row.into_provider_candidate();
                     provider_candidates_by_key
-                        .entry(provider_key)
+                        .entry((
+                            item_type,
+                            provider.trim().to_ascii_lowercase(),
+                            provider_id.trim().to_ascii_lowercase(),
+                        ))
                         .or_default()
                         .insert(identity.id.clone());
+                    if seen_ids.insert(identity.id.clone()) {
+                        identities.push(identity);
+                    }
+                }
+            }
+        }
+
+        // Resolve seasons and episodes directly by parent Lux series +
+        // season/episode numbers when the series context is known.  This keeps
+        // matching accurate even when Emby and Lux use different episode or
+        // season titles (e.g. "第 1 季" vs "Season 01", or localized episode
+        // names) and avoids broad title LIKE scans.
+        let mut resolved_series_keys: HashSet<(String, String, i64, Option<i64>)> = HashSet::new();
+        let mut series_key_queries = lookups
+            .iter()
+            .filter_map(|lookup| {
+                let provider_resolved =
+                    lookup.provider_ids.iter().any(|(provider, provider_id)| {
+                        provider_candidates_by_key.contains_key(&(
+                            lookup.item_type.clone(),
+                            provider.trim().to_ascii_lowercase(),
+                            provider_id.trim().to_ascii_lowercase(),
+                        ))
+                    });
+                if provider_resolved {
+                    return None;
+                }
+                let series_id = lookup.series_id.as_ref()?;
+                let season_number = lookup.season_number?;
+                match lookup.item_type.as_str() {
+                    "SEASON" => Some((
+                        lookup.item_type.clone(),
+                        series_id.clone(),
+                        season_number,
+                        None,
+                    )),
+                    "EPISODE" => Some((
+                        lookup.item_type.clone(),
+                        series_id.clone(),
+                        season_number,
+                        Some(lookup.episode_number?),
+                    )),
+                    _ => None,
+                }
+            })
+            .collect::<Vec<_>>();
+        series_key_queries.sort_unstable();
+        series_key_queries.dedup();
+        for chunk in series_key_queries.chunks(100) {
+            if chunk.is_empty() {
+                continue;
+            }
+            for library_chunk in migration_library_id_chunks(selected_library_ids) {
+                let values = std::iter::repeat_n(
+                    "(?, ?, CAST(? AS BIGINT), CAST(? AS BIGINT))",
+                    chunk.len(),
+                )
+                .collect::<Vec<_>>()
+                .join(", ");
+                let sql = format!(
+                    "WITH wanted(item_type, series_id, season_number, episode_number) AS (
+                         VALUES {values}
+                     )
+                     SELECT DISTINCT mi.id, mi.item_type, mi.title, mi.production_year,
+                            mi.provider_ids_json, mi.series_id, mi.season_number,
+                            mi.episode_number, mi.library_id
+                     FROM wanted
+                     JOIN media_items AS mi
+                       ON mi.series_id = wanted.series_id
+                      AND mi.removed_at IS NULL
+                      AND mi.item_type = wanted.item_type
+                      AND mi.season_number = wanted.season_number
+                      AND (wanted.episode_number IS NULL
+                           OR mi.episode_number = wanted.episode_number)
+                     WHERE 1 = 1{}",
+                    migration_library_filter_sql(library_chunk),
+                );
+                let mut query =
+                    self.query_as_dynamic::<StoredMigrationMediaIdentity>(sqlx::AssertSqlSafe(sql));
+                for (item_type, series_id, season_number, episode_number) in chunk {
+                    query = query
+                        .bind(item_type)
+                        .bind(series_id)
+                        .bind(*season_number)
+                        .bind(*episode_number);
+                }
+                if let Some(library_ids) = library_chunk {
+                    for library_id in library_ids {
+                        query = query.bind(library_id);
+                    }
+                }
+                for identity in query
+                    .fetch_all(self.pool())
+                    .await
+                    .map_err(self.sqlx_err())?
+                {
+                    if let (Some(series_id), Some(season_number)) =
+                        (identity.series_id.as_ref(), identity.season_number)
+                    {
+                        let ep_key = if identity.item_type == "EPISODE" {
+                            identity.episode_number
+                        } else {
+                            None
+                        };
+                        resolved_series_keys.insert((
+                            identity.item_type.clone(),
+                            series_id.clone(),
+                            season_number,
+                            ep_key,
+                        ));
+                    }
                     if seen_ids.insert(identity.id.clone()) {
                         identities.push(identity);
                     }
@@ -121,14 +259,41 @@ impl Database {
                         provider_candidates_by_key
                             .get(&(
                                 lookup.item_type.clone(),
-                                provider.clone(),
-                                provider_id.clone(),
+                                provider.trim().to_ascii_lowercase(),
+                                provider_id.trim().to_ascii_lowercase(),
                             ))
                             .into_iter()
                             .flatten()
                     })
                     .collect::<HashSet<_>>();
-                provider_candidates.is_empty()
+                if !provider_candidates.is_empty() {
+                    return false;
+                }
+                if let (Some(series_id), Some(season_number)) =
+                    (lookup.series_id.as_ref(), lookup.season_number)
+                {
+                    let series_key = match lookup.item_type.as_str() {
+                        "SEASON" => Some((
+                            lookup.item_type.clone(),
+                            series_id.clone(),
+                            season_number,
+                            None,
+                        )),
+                        "EPISODE" => lookup.episode_number.map(|episode_number| {
+                            (
+                                lookup.item_type.clone(),
+                                series_id.clone(),
+                                season_number,
+                                Some(episode_number),
+                            )
+                        }),
+                        _ => None,
+                    };
+                    if series_key.is_some_and(|key| resolved_series_keys.contains(&key)) {
+                        return false;
+                    }
+                }
+                true
             })
             .collect::<Vec<_>>();
         let mut exact_title_lookups = HashSet::new();
@@ -184,13 +349,20 @@ impl Database {
                                     (i128::from(lookup_year) - i128::from(row_year)).abs() <= 1
                                 },
                             );
-                        let same_episode = lookup.item_type != "EPISODE"
-                            || (lookup
+                        let same_episode = match lookup.item_type.as_str() {
+                            "EPISODE" => {
+                                lookup
+                                    .season_number
+                                    .is_none_or(|number| row.season_number == Some(number))
+                                    && lookup
+                                        .episode_number
+                                        .is_none_or(|number| row.episode_number == Some(number))
+                            }
+                            "SEASON" => lookup
                                 .season_number
-                                .is_none_or(|number| row.season_number == Some(number))
-                                && lookup
-                                    .episode_number
-                                    .is_none_or(|number| row.episode_number == Some(number)));
+                                .is_none_or(|number| row.season_number == Some(number)),
+                            _ => true,
+                        };
                         if lookup.item_type == row.item_type
                             && *sort_title == row.sort_title
                             && same_year
@@ -277,7 +449,17 @@ impl Database {
         let mut resolved_provider_keys = HashSet::<(String, String)>::new();
         let mut provider_keys = lookups
             .iter()
-            .flat_map(|lookup| lookup.provider_ids.iter().cloned())
+            .flat_map(|lookup| {
+                lookup
+                    .provider_ids
+                    .iter()
+                    .flat_map(|(provider, provider_id)| {
+                        let normalized_provider = provider.trim().to_ascii_lowercase();
+                        provider_id_lookup_variants(provider_id)
+                            .into_iter()
+                            .map(move |variant| (normalized_provider.clone(), variant))
+                    })
+            })
             .collect::<Vec<_>>();
         provider_keys.sort_unstable();
         provider_keys.dedup();
@@ -310,7 +492,10 @@ impl Database {
                 .await
                 .map_err(self.sqlx_err())?
             {
-                resolved_provider_keys.insert((row.provider.clone(), row.provider_id.clone()));
+                resolved_provider_keys.insert((
+                    row.provider.trim().to_ascii_lowercase(),
+                    row.provider_id.trim().to_ascii_lowercase(),
+                ));
                 let identity = StoredMigrationPersonIdentity::from(row);
                 let key = (
                     identity.id.clone(),
@@ -330,7 +515,10 @@ impl Database {
                 // once any provider key resolves, a name query cannot change
                 // the outcome (including a provider conflict).
                 !lookup.provider_ids.iter().any(|(provider, provider_id)| {
-                    resolved_provider_keys.contains(&(provider.clone(), provider_id.clone()))
+                    resolved_provider_keys.contains(&(
+                        provider.trim().to_ascii_lowercase(),
+                        provider_id.trim().to_ascii_lowercase(),
+                    ))
                 })
             })
             .map(|lookup| lookup.normalized_name.as_str())

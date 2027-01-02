@@ -295,6 +295,7 @@ pub(crate) struct MigrationMediaIdentityLookup {
     pub title: String,
     pub title_pattern: String,
     pub production_year: Option<i64>,
+    pub series_id: Option<String>,
     pub season_number: Option<i64>,
     pub episode_number: Option<i64>,
     pub provider_ids: Vec<(String, String)>,

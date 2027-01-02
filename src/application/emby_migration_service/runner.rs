@@ -269,9 +269,13 @@ impl EmbyMigrationService {
             if self.database.has_active_emby_migration_job().await? {
                 return Err(EmbyMigrationServiceError::AlreadyActive);
             }
-            self.database
-                .update_emby_migration_job_status(job_id, "PENDING", &job.phase, None)
+            let resumed = self
+                .database
+                .resume_emby_migration_job(job_id, &job.phase)
                 .await?;
+            if !resumed {
+                return Err(EmbyMigrationServiceError::InvalidState);
+            }
         }
         Ok(true)
     }
@@ -664,15 +668,14 @@ impl EmbyMigrationService {
             target_library_ids.as_ref(),
             &users,
         );
-        let lux_library_identities =
-            if (scope.library_access || scope.item_state || scope.person_favorites)
-                && library_folders.is_some()
-                && (users.iter().any(|user| !user.enable_all_folders) || source_filtering_enabled)
-            {
-                Some(self.load_library_identities().await?)
-            } else {
-                None
-            };
+        let lux_library_identities = if (scope.library_access || scope.item_state)
+            && library_folders.is_some()
+            && (users.iter().any(|user| !user.enable_all_folders) || source_filtering_enabled)
+        {
+            Some(self.load_library_identities().await?)
+        } else {
+            None
+        };
         // The library identity load already reads enabled library rows. Reuse
         // those IDs instead of issuing a second identical query.
         let enabled_library_ids = if let Some(libraries) = lux_library_identities.as_deref() {
@@ -784,6 +787,7 @@ impl EmbyMigrationService {
                 None
             };
             let mut seen_emby_item_ids = HashSet::new();
+            let mut unresolved_emby_series_ids = HashSet::new();
             let source_state_scope_has_candidates = source_filter_has_candidates(
                 source_filtering_enabled,
                 source_library_ids.as_deref(),
@@ -933,10 +937,27 @@ impl EmbyMigrationService {
                         state_items =
                             retain_unhandled_state_items(state_items, &already_handled_item_ids);
                         let identity_indexes = if !state_items.is_empty() {
+                            self.resolve_missing_series_context(
+                                &source,
+                                &user.id,
+                                &state_items,
+                                connection.supports_item_id_lookup,
+                                target_library_filter.as_deref(),
+                                &mut emby_to_lux_series_ids,
+                                &mut unresolved_emby_series_ids,
+                                &mut media_identity_cache,
+                                &mut media_identity_cache_hits,
+                                &mut source_rpc_calls,
+                                &mut source_rate_limited_rpc_calls,
+                                &mut source_read_ms,
+                                &mut candidate_query_ms,
+                            )
+                            .await?;
                             let candidate_started = Instant::now();
                             let identity_indexes = Some(
                                 self.load_media_identity_index_cached(
                                     &state_items,
+                                    Some(&emby_to_lux_series_ids),
                                     target_library_filter.as_deref(),
                                     &mut media_identity_cache,
                                     &mut media_identity_cache_hits,
@@ -1051,14 +1072,15 @@ impl EmbyMigrationService {
                                 skipped += 1;
                                 continue;
                             }
-                            matched += 1;
                             if job.dry_run {
+                                matched += 1;
                                 continue;
                             }
                             let Some(lux_user_id) = lux_user_id.as_deref() else {
                                 skipped += 1;
                                 continue;
                             };
+                            matched += 1;
                             let incoming = incoming_state(user_data)?;
                             states.push(EmbyMigrationUserItemStateBatch {
                                 user_id: lux_user_id.to_owned(),
@@ -1240,12 +1262,7 @@ impl EmbyMigrationService {
                 }
             }
 
-            if scope.person_favorites
-                && source_filter_has_candidates(
-                    source_filtering_enabled,
-                    source_library_ids.as_deref(),
-                )
-            {
+            if scope.person_favorites {
                 let person_filter_base = processed;
                 let mut person_total_recorded = false;
                 let mut start_index = resume_cursor
@@ -1272,11 +1289,7 @@ impl EmbyMigrationService {
                             start_index,
                             500,
                             MigrationPageKind::PersonFavorites,
-                            MigrationSourceFilter {
-                                library_ids: source_library_ids.as_deref(),
-                                enabled: source_filtering_enabled,
-                                state_fields: None,
-                            },
+                            MigrationSourceFilter::disabled(),
                         )
                         .await?
                     };
@@ -1311,11 +1324,7 @@ impl EmbyMigrationService {
                                             &user.id,
                                             next_start_index,
                                             MigrationPageKind::PersonFavorites,
-                                            MigrationSourceFilter {
-                                                library_ids: source_library_ids.as_deref(),
-                                                enabled: source_filtering_enabled,
-                                                state_fields: None,
-                                            },
+                                            MigrationSourceFilter::disabled(),
                                         )
                                     })
                             })
@@ -1384,13 +1393,13 @@ impl EmbyMigrationService {
                         let mut status = outcome.status;
                         let mut error = None;
                         if outcome.lux_person_id.is_some() {
-                            matched += 1;
                             if !job.dry_run {
                                 if let Some(lux_user_id) = lux_user_id.as_deref() {
                                     if migration_merge_policy(&job.merge_policy)
                                         == MigrationMergePolicy::Skip
                                     {
                                         status = "SKIPPED";
+                                        skipped += 1;
                                     } else {
                                         let Some(lux_person_id) = outcome.lux_person_id.as_deref()
                                         else {
@@ -1403,11 +1412,15 @@ impl EmbyMigrationService {
                                             },
                                         );
                                         status = "IMPORTED";
+                                        matched += 1;
                                     }
                                 } else {
                                     status = "SKIPPED";
                                     error = Some("no Lux user mapping".to_owned());
+                                    skipped += 1;
                                 }
+                            } else {
+                                matched += 1;
                             }
                         } else {
                             skipped += 1;
@@ -1629,6 +1642,8 @@ impl EmbyMigrationService {
                 && source_user.has_password
                 && !source_user.is_disabled,
         };
+        let link_warning = (status == "AUTO_CREATED" && !source_user.has_password)
+            .then(|| "Emby user has no password; admin password reset required".to_owned());
         Ok(PreparedMigrationUser {
             link: StoredEmbyMigrationUserLink {
                 job_id: job.id.clone(),
@@ -1636,7 +1651,7 @@ impl EmbyMigrationService {
                 emby_username: source_user_name.to_owned(),
                 lux_user_id: Some(lux_user.id.to_string()),
                 status: status.to_owned(),
-                error: None,
+                error: link_warning,
             },
             binding: Some(binding),
         })
@@ -1675,10 +1690,181 @@ impl EmbyMigrationService {
             .collect())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn resolve_missing_series_context(
+        &self,
+        source: &EmbyMigrationSource,
+        user_id: &str,
+        state_items: &[MigrationItem],
+        supports_item_id_lookup: bool,
+        target_library_filter: Option<&[String]>,
+        emby_to_lux_series_ids: &mut HashMap<String, String>,
+        unresolved_emby_series_ids: &mut HashSet<String>,
+        cache: &mut MigrationMediaIdentityCache,
+        cache_hits: &mut u64,
+        source_rpc_calls: &mut u64,
+        source_rate_limited_rpc_calls: &mut u64,
+        source_read_ms: &mut u128,
+        candidate_query_ms: &mut u128,
+    ) -> Result<(), EmbyMigrationServiceError> {
+        let mut missing_series_ids = Vec::new();
+        let mut seen_missing = HashSet::new();
+        let mut fallback_series_names = HashMap::<String, String>::new();
+
+        for item in state_items {
+            if !matches!(item.item_type.as_str(), "Season" | "Episode") {
+                continue;
+            }
+            let Some(emby_series_id) = item
+                .series_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            else {
+                continue;
+            };
+            if emby_to_lux_series_ids.contains_key(emby_series_id)
+                || unresolved_emby_series_ids.contains(emby_series_id)
+            {
+                continue;
+            }
+            if seen_missing.insert(emby_series_id.to_owned()) {
+                missing_series_ids.push(emby_series_id.to_owned());
+            }
+            if let Some(series_name) = item
+                .series_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                fallback_series_names
+                    .entry(emby_series_id.to_owned())
+                    .or_insert_with(|| series_name.to_owned());
+            }
+        }
+        if missing_series_ids.is_empty() {
+            return Ok(());
+        }
+
+        // Reuse Series items that are already present in the current page before issuing RPCs.
+        let mut series_items = Vec::new();
+        let mut covered_series_ids = HashSet::new();
+        for item in state_items {
+            if item.item_type == "Series" && seen_missing.contains(&item.id) {
+                covered_series_ids.insert(item.id.clone());
+                series_items.push(item.clone());
+            }
+        }
+
+        let rpc_lookup_ids = missing_series_ids
+            .iter()
+            .filter(|series_id| !covered_series_ids.contains(*series_id))
+            .cloned()
+            .collect::<Vec<_>>();
+        if supports_item_id_lookup && !rpc_lookup_ids.is_empty() {
+            for chunk in rpc_lookup_ids.chunks(MAX_LOOKUP_ITEM_IDS) {
+                let read_started = Instant::now();
+                match retry_rate_limited_source_call(|| {
+                    self.plugin.list_items_by_ids(source, user_id, chunk)
+                })
+                .await
+                {
+                    Ok(result) => {
+                        *source_rpc_calls += result.attempts;
+                        *source_rate_limited_rpc_calls += result.rate_limited_responses;
+                        *source_read_ms += read_started.elapsed().as_millis();
+                        for fetched in result.value.items {
+                            if fetched.item_type == "Series"
+                                && covered_series_ids.insert(fetched.id.clone())
+                            {
+                                series_items.push(fetched);
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        *source_rpc_calls += error.attempts;
+                        *source_rate_limited_rpc_calls += error.rate_limited_responses;
+                        *source_read_ms += read_started.elapsed().as_millis();
+                        tracing::warn!(
+                            user_id,
+                            error = %error.error,
+                            "Emby parent series lookup failed; falling back to series name matching"
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Any missing series still without full metadata can fall back to unique title matching
+        // using `SeriesName` provided on the Season/Episode item.
+        for emby_series_id in &missing_series_ids {
+            if covered_series_ids.contains(emby_series_id) {
+                continue;
+            }
+            if let Some(series_name) = fallback_series_names.get(emby_series_id) {
+                series_items.push(MigrationItem {
+                    id: emby_series_id.clone(),
+                    name: series_name.clone(),
+                    item_type: "Series".to_owned(),
+                    production_year: None,
+                    provider_ids: BTreeMap::new(),
+                    parent_id: None,
+                    series_id: None,
+                    season_id: None,
+                    index_number: None,
+                    parent_index_number: None,
+                    series_name: None,
+                    user_data: None,
+                });
+            }
+        }
+
+        if !series_items.is_empty() {
+            let candidate_started = Instant::now();
+            let lookups = migration_media_identity_lookups(&series_items);
+            let indexes = self
+                .load_media_identity_index_with_lookups(
+                    &series_items,
+                    &lookups,
+                    None,
+                    target_library_filter,
+                    cache,
+                    cache_hits,
+                )
+                .await?;
+            *candidate_query_ms += candidate_started.elapsed().as_millis();
+
+            for series_item in &series_items {
+                let primary = match_item(series_item, &indexes.selected);
+                let matched_id = if let Some(id) = primary.lux_item_id {
+                    Some(id)
+                } else if primary.status == "UNMATCHED"
+                    && let Some(fallback_index) = indexes.excluded_fallback.as_ref()
+                {
+                    match_item(series_item, fallback_index).lux_item_id
+                } else {
+                    None
+                };
+                if let Some(lux_series_id) = matched_id {
+                    emby_to_lux_series_ids.insert(series_item.id.clone(), lux_series_id);
+                }
+            }
+        }
+
+        for emby_series_id in missing_series_ids {
+            if !emby_to_lux_series_ids.contains_key(&emby_series_id) {
+                unresolved_emby_series_ids.insert(emby_series_id);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn load_media_identity_index_with_lookups(
         &self,
         items: &[MigrationItem],
         lookups: &[MigrationMediaIdentityLookup],
+        emby_to_lux_series_ids: Option<&HashMap<String, String>>,
         target_library_filter: Option<&[String]>,
         cache: &mut MigrationMediaIdentityCache,
         cache_hits: &mut u64,
@@ -1731,6 +1917,34 @@ impl EmbyMigrationService {
                         }
                     }
                 }
+                if let Some(series_id) = lookup.series_id.as_deref() {
+                    if lookup.item_type == "EPISODE"
+                        && let (Some(season_number), Some(episode_number)) =
+                            (lookup.season_number, lookup.episode_number)
+                        && let Some(indices) = fetched_index.by_series_episode.get(&(
+                            series_id.to_owned(),
+                            season_number,
+                            episode_number,
+                        ))
+                    {
+                        for idx in indices {
+                            if seen_for_lookup.insert(*idx) {
+                                matched_for_lookup.push(fetched_index.identities[*idx].clone());
+                            }
+                        }
+                    } else if lookup.item_type == "SEASON"
+                        && let Some(season_number) = lookup.season_number
+                        && let Some(indices) = fetched_index
+                            .by_series_season
+                            .get(&(series_id.to_owned(), season_number))
+                    {
+                        for idx in indices {
+                            if seen_for_lookup.insert(*idx) {
+                                matched_for_lookup.push(fetched_index.identities[*idx].clone());
+                            }
+                        }
+                    }
+                }
                 let normalized_title = normalize_title(&lookup.title);
                 if !normalized_title.is_empty()
                     && let Some(indices) = fetched_index
@@ -1765,11 +1979,16 @@ impl EmbyMigrationService {
         let excluded_fallback = if target_library_filter.is_some() {
             let fallback_items = items
                 .iter()
-                .filter(|item| needs_unfiltered_library_fallback(item, &selected))
+                .filter(|item| {
+                    needs_unfiltered_library_fallback(item, &selected, emby_to_lux_series_ids)
+                })
                 .cloned()
                 .collect::<Vec<_>>();
             if !fallback_items.is_empty() {
-                let fallback_lookups = migration_media_identity_lookups(&fallback_items);
+                let fallback_lookups = migration_media_identity_lookups_with_series_context(
+                    &fallback_items,
+                    emby_to_lux_series_ids,
+                );
                 let fallback_identities = self
                     .database
                     .list_migration_media_identity_candidates(&fallback_lookups)
@@ -1795,14 +2014,17 @@ impl EmbyMigrationService {
     pub(super) async fn load_media_identity_index_cached(
         &self,
         items: &[MigrationItem],
+        emby_to_lux_series_ids: Option<&HashMap<String, String>>,
         target_library_filter: Option<&[String]>,
         cache: &mut MigrationMediaIdentityCache,
         cache_hits: &mut u64,
     ) -> Result<MigrationPageIdentityIndexes, EmbyMigrationServiceError> {
-        let lookups = migration_media_identity_lookups(items);
+        let lookups =
+            migration_media_identity_lookups_with_series_context(items, emby_to_lux_series_ids);
         self.load_media_identity_index_with_lookups(
             items,
             &lookups,
+            emby_to_lux_series_ids,
             target_library_filter,
             cache,
             cache_hits,
@@ -1966,10 +2188,11 @@ impl EmbyMigrationService {
         let mut provider_matches = Vec::<(String, bool)>::new();
         for (source_key, source_value) in &person.provider_ids {
             let provider = normalize_person_provider(source_key);
-            if let Some(targets) = index
-                .by_provider
-                .get(&(provider.clone(), source_value.clone()))
-            {
+            let normalized_value = source_value.trim().to_ascii_lowercase();
+            if normalized_value.is_empty() {
+                continue;
+            }
+            if let Some(targets) = index.by_provider.get(&(provider.clone(), normalized_value)) {
                 for target in targets {
                     provider_matches.push((target.clone(), provider.eq_ignore_ascii_case("tmdb")));
                 }
@@ -2074,9 +2297,11 @@ impl EmbyMigrationService {
 pub(super) fn needs_unfiltered_library_fallback(
     item: &MigrationItem,
     selected_index: &MigrationMediaIdentityIndex,
+    emby_to_lux_series_ids: Option<&HashMap<String, String>>,
 ) -> bool {
     // A conflict is already a definitive result. Re-reading excluded
     // libraries cannot make it safe to guess a single target and only adds
     // another full candidate query for the same lookup.
-    match_item(item, selected_index).status == "UNMATCHED"
+    match_item_with_series_context(item, selected_index, emby_to_lux_series_ids).status
+        == "UNMATCHED"
 }

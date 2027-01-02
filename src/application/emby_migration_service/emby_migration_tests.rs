@@ -276,6 +276,7 @@ mod tests {
             title: "Film".to_owned(),
             title_pattern: "%film%".to_owned(),
             production_year: None,
+            series_id: None,
             season_number: None,
             episode_number: None,
             provider_ids: vec![("tmdb".to_owned(), "1".to_owned())],
@@ -469,16 +470,19 @@ mod tests {
         let source_folders = vec![
             MigrationLibraryFolder {
                 id: "source-a".to_owned(),
+                guid: None,
                 name: "Movies".to_owned(),
                 locations: vec!["/media/movies".to_owned()],
             },
             MigrationLibraryFolder {
                 id: "source-b".to_owned(),
+                guid: None,
                 name: "TV".to_owned(),
                 locations: vec!["/media/tv".to_owned()],
             },
             MigrationLibraryFolder {
                 id: "source-c".to_owned(),
+                guid: None,
                 name: "Other".to_owned(),
                 locations: vec!["/media/other".to_owned()],
             },
@@ -533,11 +537,13 @@ mod tests {
         let source_folders = vec![
             MigrationLibraryFolder {
                 id: "source-a".to_owned(),
+                guid: None,
                 name: "Movies".to_owned(),
                 locations: vec!["/media/movies".to_owned()],
             },
             MigrationLibraryFolder {
                 id: "source-b".to_owned(),
+                guid: None,
                 name: "TV".to_owned(),
                 locations: vec!["/media/tv".to_owned()],
             },
@@ -557,8 +563,8 @@ mod tests {
         let mappings = precompute_source_library_mappings(&source_folders, &lux_libraries);
 
         assert_eq!(mappings.len(), 2);
-        assert_eq!(mappings[0].lux_library_id.as_deref(), Some("lux-movies"));
-        assert_eq!(mappings[1].lux_library_id.as_deref(), Some("lux-tv"));
+        assert_eq!(mappings[0].lux_library_id(), Some("lux-movies"));
+        assert_eq!(mappings[1].lux_library_id(), Some("lux-tv"));
         assert_eq!(
             map_enabled_library_ids_checked_with_mappings(&user, &mappings),
             Some(HashSet::from([
@@ -590,7 +596,7 @@ mod tests {
     }
 
     #[test]
-    fn person_favorites_only_scope_enables_source_library_filtering() {
+    fn person_favorites_only_scope_disables_source_library_filtering() {
         let scope = MigrationScope {
             user_profile: false,
             library_access: false,
@@ -612,7 +618,7 @@ mod tests {
             primary_image_tag: None,
         };
 
-        assert!(migration_source_filtering_enabled(
+        assert!(!migration_source_filtering_enabled(
             true,
             &scope,
             None,
@@ -637,11 +643,13 @@ mod tests {
         let mappings = vec![
             MigrationSourceLibraryMapping {
                 source_id: "source-movies".to_owned(),
-                lux_library_id: Some("lux-movies".to_owned()),
+                source_guid: None,
+                resolution: SourceLibraryMatch::Matched("lux-movies".to_owned()),
             },
             MigrationSourceLibraryMapping {
                 source_id: "source-unknown".to_owned(),
-                lux_library_id: None,
+                source_guid: None,
+                resolution: SourceLibraryMatch::Unmatched,
             },
         ];
 
@@ -1063,7 +1071,7 @@ mod tests {
             .filter(|line| line.contains("migration.person_favorites"))
             .collect::<Vec<_>>();
         assert_eq!(person_calls.len(), 1);
-        assert!(person_calls[0].contains("\"sourceLibraryIds\":[\"source-movies\"]"));
+        assert!(!person_calls[0].contains("sourceLibraryIds"));
         assert!(!calls.contains("\"stateFilter\":\"PLAYED\""));
         assert!(!calls.contains("\"stateFilter\":\"RESUMABLE\""));
         Ok(())
@@ -1374,6 +1382,7 @@ done
             season_id: None,
             index_number: None,
             parent_index_number: None,
+            series_name: None,
             user_data: Some(MigrationUserData {
                 playback_position_ticks: 1,
                 played: true,
@@ -1506,6 +1515,7 @@ done
             season_id: None,
             index_number: None,
             parent_index_number: None,
+            series_name: None,
             user_data: Some(MigrationUserData {
                 playback_position_ticks: 0,
                 played: true,
@@ -1536,6 +1546,7 @@ done
             season_id: None,
             index_number: None,
             parent_index_number: None,
+            series_name: None,
             user_data: Some(MigrationUserData {
                 playback_position_ticks: 0,
                 played: true,
@@ -1597,6 +1608,7 @@ done
             season_id: None,
             index_number: None,
             parent_index_number: None,
+            series_name: None,
             user_data: None,
         };
 
@@ -1632,6 +1644,7 @@ done
         };
         let source_folders = vec![MigrationLibraryFolder {
             id: "emby-movies".to_owned(),
+            guid: None,
             name: "Movies".to_owned(),
             locations: vec!["/media/movies".to_owned()],
         }];
@@ -1671,17 +1684,71 @@ done
         user.enabled_folders = vec!["emby-movies".to_owned()];
         let source_folders = vec![MigrationLibraryFolder {
             id: "emby-movies".to_owned(),
+            guid: None,
             name: "Movies".to_owned(),
             locations: vec!["/media/movies".to_owned()],
         }];
-        let lux_libraries = vec![MigrationLuxLibraryIdentity {
-            id: "lux-one".to_owned(),
-            name: "Movies".to_owned(),
-            root_paths: vec!["/media/one".to_owned()],
-        }];
+        let lux_libraries = vec![
+            MigrationLuxLibraryIdentity {
+                id: "lux-one".to_owned(),
+                name: "Movies".to_owned(),
+                root_paths: vec!["/media/one".to_owned()],
+            },
+            MigrationLuxLibraryIdentity {
+                id: "lux-two".to_owned(),
+                name: "Movies".to_owned(),
+                root_paths: vec!["/media/two".to_owned()],
+            },
+        ];
         assert_eq!(
             map_enabled_library_ids_checked(&user, Some(&source_folders), &lux_libraries),
             None
+        );
+    }
+
+    #[test]
+    fn emby_guid_cross_mount_and_unmatched_folders_map_cleanly() {
+        let mut user = migration_test_user("emby-user", "Alice");
+        user.enable_all_folders = false;
+        user.enabled_folders = vec![
+            "A1B2C3D4-E5F6-4789-0ABC-DEF123456789".to_owned(),
+            "music-guid-999".to_owned(),
+        ];
+        let source_folders = vec![
+            MigrationLibraryFolder {
+                id: "3".to_owned(),
+                guid: Some("a1b2c3d4e5f647890abcdef123456789".to_owned()),
+                name: "Movies".to_owned(),
+                locations: vec!["/data/emby/movies".to_owned()],
+            },
+            MigrationLibraryFolder {
+                id: "9".to_owned(),
+                guid: Some("music-guid-999".to_owned()),
+                name: "Music".to_owned(),
+                locations: vec!["/data/emby/music".to_owned()],
+            },
+        ];
+        let lux_libraries = vec![MigrationLuxLibraryIdentity {
+            id: "lux-movies".to_owned(),
+            name: "Movies".to_owned(),
+            root_paths: vec!["/media/movies".to_owned()],
+        }];
+
+        // Unique name matches despite different container mount paths, Emby 4.x Guid
+        // matches regardless of dashes/casing, and unmatched Music folder does not abort ACLs.
+        assert_eq!(
+            map_enabled_library_ids_checked(&user, Some(&source_folders), &lux_libraries),
+            Some(HashSet::from(["lux-movies".to_owned()]))
+        );
+        // Source-side filter still emits Emby ItemId ("3") for ParentId queries.
+        assert_eq!(
+            source_library_ids_for_user(
+                &user,
+                Some(&source_folders),
+                &lux_libraries,
+                &HashSet::from(["lux-movies".to_owned()]),
+            ),
+            Some(vec!["3".to_owned()])
         );
     }
 
@@ -1776,6 +1843,7 @@ done
             season_id: None,
             index_number: None,
             parent_index_number: None,
+            series_name: None,
             user_data: None,
         };
         let index = MigrationMediaIdentityIndex::new(vec![identity("lux-1", r#"{"tmdb":"42"}"#)]);
@@ -1798,6 +1866,7 @@ done
             season_id: None,
             index_number: None,
             parent_index_number: None,
+            series_name: None,
             user_data: None,
         };
         let index = MigrationMediaIdentityIndex::new(vec![
@@ -1822,6 +1891,7 @@ done
             season_id: None,
             index_number: None,
             parent_index_number: None,
+            series_name: None,
             user_data: None,
         };
         let index = MigrationMediaIdentityIndex::new(vec![
@@ -1830,7 +1900,7 @@ done
         ]);
 
         assert_eq!(match_item(&item, &index).status, "CONFLICT");
-        assert!(!needs_unfiltered_library_fallback(&item, &index));
+        assert!(!needs_unfiltered_library_fallback(&item, &index, None));
     }
 
     #[test]
@@ -1846,6 +1916,7 @@ done
             season_id: Some("emby-season-2".to_owned()),
             index_number: Some(10),
             parent_index_number: Some(2),
+            series_name: Some("西游记".to_owned()),
             user_data: None,
         };
         let identities = vec![
@@ -1933,6 +2004,7 @@ done
             season_id: None,
             index_number: None,
             parent_index_number: None,
+            series_name: None,
             user_data: None,
         };
         let second = first.clone();
@@ -2070,6 +2142,7 @@ done
                     season_id: None,
                     index_number: None,
                     parent_index_number: None,
+                    series_name: None,
                     user_data: None,
                 })
                 .collect(),
@@ -2184,6 +2257,7 @@ done
             season_id: None,
             index_number: Some(1),
             parent_index_number: Some(1),
+            series_name: None,
             user_data: None,
         };
         assert_eq!(match_item(&episode, &index).status, "CONFLICT");
@@ -2192,6 +2266,26 @@ done
         let resolved = match_item_with_series_context(&episode, &index, Some(&series_map));
         assert_eq!(resolved.status, "MATCHED");
         assert_eq!(resolved.lux_item_id.as_deref(), Some("lux-ep-b"));
+
+        let localized_episode = MigrationItem {
+            id: "emby-ep-localized".to_owned(),
+            name: "第 1 集".to_owned(),
+            item_type: "Episode".to_owned(),
+            production_year: None,
+            provider_ids: BTreeMap::new(),
+            parent_id: None,
+            series_id: Some("emby-series-b".to_owned()),
+            season_id: None,
+            index_number: Some(1),
+            parent_index_number: Some(1),
+            series_name: Some("Show B".to_owned()),
+            user_data: None,
+        };
+        let localized_match =
+            match_item_with_series_context(&localized_episode, &index, Some(&series_map));
+        assert_eq!(localized_match.status, "MATCHED");
+        assert_eq!(localized_match.method, "EPISODE_KEY");
+        assert_eq!(localized_match.lux_item_id.as_deref(), Some("lux-ep-b"));
 
         let movie = MigrationItem {
             id: "emby-movie-1".to_owned(),
@@ -2204,11 +2298,239 @@ done
             season_id: None,
             index_number: None,
             parent_index_number: None,
+            series_name: None,
             user_data: None,
         };
         let movie_match = match_item(&movie, &index);
         assert_eq!(movie_match.status, "MATCHED");
         assert_eq!(movie_match.lux_item_id.as_deref(), Some("lux-movie-1"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resume_job_recovers_failed_and_shutdown_cancelled_jobs_and_resolves_parent_series()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let temp_dir = tempfile::tempdir()?;
+        let config_dir = temp_dir.path().join("config");
+        write_fake_emby_migration_plugin(&config_dir)?;
+        let entrypoint = config_dir.join(format!(
+            "plugins/{EMBY_MIGRATION_PLUGIN_ID}/binaries/plugin"
+        ));
+        fs::write(
+            &entrypoint,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  method=$(printf '%s' "$line" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
+  printf '%s\n' "$line" >> migration-calls.jsonl
+  case "$method" in
+    migration.test)
+      result='{"serverName":"Fixture Emby","historyCapability":"ITEM_STATE","supportsFilteredReads":true,"supportsItemIdLookup":true}'
+      ;;
+    migration.list_users)
+      result='{"items":[{"id":"emby-alice","name":"Alice","hasPassword":false,"isDisabled":false,"isAdministrator":false,"enableAllFolders":false,"enabledFolders":["A1B2C3D4-E5F6-4789-0ABC-DEF123456789","music-guid"],"enableRemoteAccess":false,"enableContentDownloading":false,"primaryImageTag":null}],"libraryFolders":[{"id":"3","guid":"a1b2c3d4e5f647890abcdef123456789","name":"TV","locations":["/emby-docker/tv"]},{"id":"9","guid":"music-guid","name":"Music","locations":["/emby-docker/music"]}],"historyCapability":"ITEM_STATE"}'
+      ;;
+    migration.list_items)
+      result='{"items":[{"id":"emby-series-1","name":"Breaking Bad","itemType":"Series","productionYear":2008,"providerIds":{"Tmdb":"1396"},"parentId":null,"seriesId":null,"seasonId":null,"indexNumber":null,"parentIndexNumber":null,"userData":null}],"startIndex":0,"totalRecordCount":1,"nextStartIndex":null,"historyCapability":"ITEM_STATE"}'
+      ;;
+    migration.user_state)
+      result='{"items":[{"id":"emby-season-1","name":"第 1 季","itemType":"Season","productionYear":2008,"providerIds":{},"parentId":"emby-series-1","seriesId":"emby-series-1","seasonId":null,"indexNumber":1,"parentIndexNumber":null,"seriesName":"Breaking Bad","userData":{"playbackPositionTicks":0,"played":true,"isFavorite":false,"playCount":1,"lastPlayedDate":null}},{"id":"emby-ep-1","name":"第 1 集","itemType":"Episode","productionYear":2008,"providerIds":{},"parentId":"emby-season-1","seriesId":"emby-series-1","seasonId":"emby-season-1","indexNumber":1,"parentIndexNumber":1,"seriesName":"Breaking Bad","userData":{"playbackPositionTicks":500,"played":false,"isFavorite":true,"playCount":0,"lastPlayedDate":null}}],"startIndex":0,"totalRecordCount":2,"nextStartIndex":null,"historyCapability":"ITEM_STATE"}'
+      ;;
+    migration.person_favorites)
+      result='{"items":[{"id":"emby-person-1","name":"Bryan Cranston","itemType":"Person","productionYear":null,"providerIds":{"Imdb":"NM0186505"},"parentId":null,"seriesId":null,"seasonId":null,"indexNumber":null,"parentIndexNumber":null,"userData":null}],"startIndex":0,"totalRecordCount":1,"nextStartIndex":null,"historyCapability":"ITEM_STATE"}'
+      ;;
+    *)
+      result='{"items":[],"startIndex":0,"totalRecordCount":0,"nextStartIndex":null,"historyCapability":"ITEM_STATE"}'
+      ;;
+  esac
+  printf '{"id":"%s","result":%s}\n' "$id" "$result"
+done
+"#,
+        )?;
+        fs::set_permissions(&entrypoint, fs::Permissions::from_mode(0o700))?;
+
+        let database = Database::connect(&Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: config_dir.clone(),
+        })
+        .await?;
+        let admin_id = Uuid::now_v7().to_string();
+        database
+            .insert_initial_user(&admin_id, "admin", "Admin", "hash")
+            .await?;
+
+        let tv_library_id = Uuid::now_v7().to_string();
+        let series_id = Uuid::now_v7().to_string();
+        let season_id = Uuid::now_v7().to_string();
+        let episode_id = Uuid::now_v7().to_string();
+        let person_id = Uuid::now_v7().to_string();
+        sqlx::query("INSERT INTO libraries (id, name, kind) VALUES (?, 'TV', 'SERIES')")
+            .bind(&tv_library_id)
+            .execute(database.pool())
+            .await?;
+        sqlx::query(
+            "INSERT INTO library_roots (
+                id, library_id, canonical_path, display_path, is_available, is_writable
+             ) VALUES (?, ?, '/lux/tv', '/lux/tv', 1, 1)",
+        )
+        .bind(Uuid::now_v7().to_string())
+        .bind(&tv_library_id)
+        .execute(database.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO media_items (
+                id, library_id, item_type, title, sort_title, production_year, provider_ids_json,
+                identification_status
+             ) VALUES (?, ?, 'SERIES', 'Breaking Bad', 'breaking bad', 2008, ?, 'LOCAL_CONFIRMED')",
+        )
+        .bind(&series_id)
+        .bind(&tv_library_id)
+        .bind(r#"{"tmdb":"1396"}"#)
+        .execute(database.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO media_items (
+                id, library_id, item_type, title, sort_title, series_id, season_number,
+                identification_status
+             ) VALUES (?, ?, 'SEASON', 'Season 01', 'season 01', ?, 1, 'LOCAL_CONFIRMED')",
+        )
+        .bind(&season_id)
+        .bind(&tv_library_id)
+        .bind(&series_id)
+        .execute(database.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO media_items (
+                id, library_id, item_type, title, sort_title, series_id, season_number,
+                episode_number, identification_status
+             ) VALUES (?, ?, 'EPISODE', 'Pilot', 'pilot', ?, 1, 1, 'LOCAL_CONFIRMED')",
+        )
+        .bind(&episode_id)
+        .bind(&tv_library_id)
+        .bind(&series_id)
+        .execute(database.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO people (
+                id, display_name, directory_name, normalized_name, status, created_at, updated_at
+             ) VALUES (?, 'Bryan Cranston', 'Bryan Cranston', 'bryancranston', 'ACTIVE', unixepoch(), unixepoch())",
+        )
+        .bind(&person_id)
+        .execute(database.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO person_identities (
+                person_id, provider, provider_id, match_method, confidence, evidence_json,
+                created_at, updated_at
+             ) VALUES (?, 'imdb', 'nm0186505', 'TEST', 100, '{}', unixepoch(), unixepoch())",
+        )
+        .bind(&person_id)
+        .execute(database.pool())
+        .await?;
+
+        let plugins = PluginService::new(database.clone(), config_dir.clone());
+        plugins.install(EMBY_MIGRATION_PLUGIN_ID).await?;
+        plugins
+            .update_dynamic_config(
+                EMBY_MIGRATION_PLUGIN_ID,
+                serde_json::Map::from_iter([
+                    ("baseUrl".to_owned(), json!("https://emby.example.invalid/")),
+                    ("apiKey".to_owned(), json!("redacted-test-key")),
+                    ("allowPrivateNetwork".to_owned(), json!(false)),
+                ]),
+            )
+            .await?;
+
+        let service = EmbyMigrationService::new(database.clone(), plugins, config_dir.clone());
+        let job = service
+            .create_job(
+                &admin_id,
+                CreateMigrationRequest {
+                    dry_run: false,
+                    merge_policy: MigrationMergePolicy::Merge,
+                    scope: MigrationScope {
+                        user_profile: true,
+                        library_access: true,
+                        item_state: true,
+                        item_state_filters: Some(vec![MigrationUserStateFilter::Favorite]),
+                        person_favorites: true,
+                        target_library_ids: Some(vec![tv_library_id.clone()]),
+                    },
+                    emby_user_ids: vec!["emby-alice".to_owned()],
+                },
+            )
+            .await?;
+
+        // Simulate a failed job and verify resume_job resets it cleanly back to PENDING.
+        database
+            .update_emby_migration_job_status(&job.id, "FAILED", "ITEMS", Some("transient error"))
+            .await?;
+        assert!(service.resume_job(&job.id).await?);
+        let after_resume = service.get_job(&job.id).await?;
+        assert_eq!(after_resume.status, "PENDING");
+        assert_eq!(after_resume.error, None);
+
+        // Run the resumed job to completion.
+        service.run(&job.id).await?;
+        let completed = service.get_job(&job.id).await?;
+        assert_eq!(completed.status, "COMPLETED");
+        assert_eq!(completed.matched_count, 3);
+        assert_eq!(completed.skipped_count, 0);
+
+        // Empty-password auto-created user gets an actionable warning while still linked.
+        let user_links = service.list_user_links(&job.id, 0, 10).await?;
+        assert_eq!(user_links.len(), 1);
+        assert_eq!(user_links[0].status, "AUTO_CREATED");
+        assert!(user_links[0].lux_user_id.is_some());
+        assert!(
+            user_links[0]
+                .error
+                .as_deref()
+                .is_some_and(|message| message.contains("no password"))
+        );
+
+        // Both Season and Episode matched via parent Series lookup even with localized titles.
+        let matches = service.list_item_matches(&job.id, 0, 10).await?;
+        assert_eq!(matches.len(), 2);
+        assert!(matches.iter().any(|m| {
+            m.emby_item_id == "emby-season-1"
+                && m.lux_item_id.as_deref() == Some(season_id.as_str())
+                && m.match_method == "EPISODE_KEY"
+        }));
+        assert!(matches.iter().any(|m| {
+            m.emby_item_id == "emby-ep-1"
+                && m.lux_item_id.as_deref() == Some(episode_id.as_str())
+                && m.match_method == "EPISODE_KEY"
+        }));
+
+        // Person favorite matched case-insensitively without sending sourceLibraryIds.
+        let people = service.list_person_favorite_records(&job.id, 0, 10).await?;
+        assert_eq!(people.len(), 1);
+        assert_eq!(people[0].status, "IMPORTED");
+        assert_eq!(people[0].lux_person_id.as_deref(), Some(person_id.as_str()));
+
+        let calls = tokio::fs::read_to_string(
+            config_dir
+                .join("plugins")
+                .join(EMBY_MIGRATION_PLUGIN_ID)
+                .join("migration-calls.jsonl"),
+        )
+        .await?;
+        assert!(calls.contains("\"method\":\"migration.list_items\""));
+        assert!(calls.contains("\"itemIds\":[\"emby-series-1\"]"));
+        let state_call = calls
+            .lines()
+            .find(|line| line.contains("migration.user_state"))
+            .expect("user_state call should be recorded");
+        assert!(state_call.contains("\"sourceLibraryIds\":[\"3\"]"));
+        let person_call = calls
+            .lines()
+            .find(|line| line.contains("migration.person_favorites"))
+            .expect("person_favorites call should be recorded");
+        assert!(!person_call.contains("sourceLibraryIds"));
+        Ok(())
     }
 
     #[test]

@@ -524,7 +524,7 @@ function MigrationDetails({ job, tab, page, onTabChange, onPageChange, onCancel,
         <div><span className="lux-admin-eyebrow">当前任务</span><h3 id="emby-migration-detail-heading">{job.sourceLabel}</h3><p>{statusLabel(job.status)} · {phaseLabel(job.phase)} · {job.dryRun ? "预览" : "正式迁移"}</p></div>
         <div className="lux-emby-job-actions">
           {active ? <LuxButton tone="secondary" type="button" disabled={actionPending || job.cancelRequested} onClick={onCancel}><XCircle size={14} /> {job.cancelRequested ? "取消中…" : "取消"}</LuxButton> : null}
-          {job.status === "FAILED" || job.status === "CANCELLED" ? <LuxButton tone="secondary" type="button" disabled={actionPending} onClick={onRetry}><RefreshCw size={14} /> 重试</LuxButton> : null}
+          {isRetryableJob(job) ? <LuxButton tone="secondary" type="button" disabled={actionPending} onClick={onRetry}><RefreshCw size={14} /> 重试</LuxButton> : null}
         </div>
       </div>
       <div className="lux-emby-job-progress" aria-label={`迁移进度 ${progress}%`}>
@@ -561,4 +561,5 @@ function InlineError({ message }: { message: string }) { return <p className="lu
 function LoadingState({ label }: { label: string }) { return <div className="lux-emby-state" role="status"><LoaderCircle size={17} className="lux-spin" /> <span>{label}</span></div>; }
 function initialReportPages(): Record<ReportTab, number> { return Object.fromEntries(reportTabs.map((tab) => [tab, 1])) as Record<ReportTab, number>; }
 function isActiveJob(job?: AdminEmbyMigrationJob | null) { return Boolean(job && (job.status === "PENDING" || job.status === "RUNNING")); }
+function isRetryableJob(job?: AdminEmbyMigrationJob | null) { return Boolean(job && (job.status === "FAILED" || (job.status === "CANCELLED" && job.error === "SERVER_SHUTDOWN"))); }
 function phaseLabel(phase: string) { return ({ TESTING: "连接测试", USERS: "读取用户", ITEMS: "匹配媒体", IMPORTING: "导入状态", FINALIZING: "收尾" } as Record<string, string>)[phase] ?? phase; }

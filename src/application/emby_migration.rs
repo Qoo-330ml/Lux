@@ -22,6 +22,7 @@ const MAX_SECRET_LENGTH: usize = 1024;
 const MAX_TEXT_LENGTH: usize = 1024;
 const MAX_ID_LENGTH: usize = 256;
 const MAX_PAGE_SIZE: i64 = 500;
+pub(crate) const MAX_LOOKUP_ITEM_IDS: usize = 100;
 const SOURCE_USER_PREVIEW_FIELDS: [&str; 4] = ["id", "name", "isDisabled", "isAdministrator"];
 
 #[derive(Debug, Eq, PartialEq)]
@@ -188,6 +189,10 @@ pub struct MigrationConnectionInfo {
     /// plugins omit this field and retain the legacy read behaviour.
     #[serde(default)]
     pub supports_filtered_reads: bool,
+    /// Newer migration plugins accept `itemIds` on `migration.list_items` for
+    /// batched parent-series metadata lookups.  Older plugins omit this field.
+    #[serde(default)]
+    pub supports_item_id_lookup: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -216,6 +221,8 @@ pub struct MigrationUser {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MigrationLibraryFolder {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guid: Option<String>,
     pub name: String,
     #[serde(default)]
     pub locations: Vec<String>,
@@ -251,6 +258,8 @@ pub struct MigrationItem {
     pub season_id: Option<String>,
     pub index_number: Option<i64>,
     pub parent_index_number: Option<i64>,
+    #[serde(default)]
+    pub series_name: Option<String>,
     pub user_data: Option<MigrationUserData>,
 }
 
@@ -687,6 +696,50 @@ impl EmbyMigrationPluginClient {
         Ok(normalize_migration_item_page(page))
     }
 
+    pub(crate) async fn list_items_by_ids(
+        &self,
+        source: &EmbyMigrationSource,
+        user_id: &str,
+        item_ids: &[String],
+    ) -> Result<MigrationItemPage, PluginServiceError> {
+        source
+            .validate()
+            .map_err(|_| PluginServiceError::InvalidConfig)?;
+        let user_id = validate_id(user_id)?;
+        let mut validated_ids = Vec::with_capacity(item_ids.len().min(MAX_LOOKUP_ITEM_IDS));
+        for item_id in item_ids {
+            let validated = validate_id(item_id)?;
+            if !validated_ids.contains(&validated) {
+                validated_ids.push(validated);
+                if validated_ids.len() >= MAX_LOOKUP_ITEM_IDS {
+                    break;
+                }
+            }
+        }
+        if validated_ids.is_empty() {
+            return Ok(MigrationItemPage {
+                items: Vec::new(),
+                start_index: 0,
+                total_record_count: Some(0),
+                next_start_index: None,
+                history_capability: HistoryCapability::ItemState,
+            });
+        }
+        let page = self
+            .call_with(
+                MIGRATION_LIST_ITEMS_METHOD,
+                serde_json::json!({
+                    "source": source,
+                    "userId": user_id,
+                    "startIndex": 0,
+                    "limit": validated_ids.len() as u32,
+                    "itemIds": validated_ids,
+                }),
+            )
+            .await?;
+        Ok(normalize_migration_item_page(page))
+    }
+
     pub async fn user_state(
         &self,
         source: &EmbyMigrationSource,
@@ -750,19 +803,16 @@ impl EmbyMigrationPluginClient {
         user_id: &str,
         start_index: u32,
         limit: u32,
-        source_filter: MigrationSourceFilter<'_>,
+        _source_filter: MigrationSourceFilter<'_>,
     ) -> Result<MigrationItemPage, PluginServiceError> {
-        let mut params = serde_json::json!({
+        // Person favorites in Emby are global user favorites rather than children of a
+        // virtual library folder; attaching `sourceLibraryIds` causes Emby to return zero items.
+        let params = serde_json::json!({
             "source": source,
             "userId": validate_id(user_id)?,
             "startIndex": start_index,
             "limit": limit.min(MAX_PAGE_SIZE as u32).max(1),
         });
-        if source_filter.enabled {
-            if let Some(source_library_ids) = source_filter.library_ids {
-                params["sourceLibraryIds"] = serde_json::json!(source_library_ids);
-            }
-        }
         let page = self
             .call_with(MIGRATION_PERSON_FAVORITES_METHOD, params)
             .await?;
@@ -926,6 +976,11 @@ pub(crate) fn requested_fields_for_state_filters(
 fn normalize_migration_item_page(mut page: MigrationItemPage) -> MigrationItemPage {
     for item in &mut page.items {
         item.name = normalize_migration_text(&item.name);
+        item.series_name = item
+            .series_name
+            .as_deref()
+            .map(normalize_migration_text)
+            .filter(|value| !value.is_empty());
     }
     page
 }

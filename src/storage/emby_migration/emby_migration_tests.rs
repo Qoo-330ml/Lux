@@ -102,6 +102,7 @@ async fn migration_provider_index_backfills_and_resolves_only_page_candidates()
             title: "Migration Item".to_owned(),
             title_pattern: "%migration%item%".to_owned(),
             production_year: None,
+            series_id: None,
             season_number: None,
             episode_number: None,
             provider_ids: vec![("tmdb".to_owned(), "42".to_owned())],
@@ -130,6 +131,7 @@ async fn migration_provider_match_skips_title_fallback_query()
             title: "A title that cannot match".to_owned(),
             title_pattern: "%a%title%that%cannot%match%".to_owned(),
             production_year: Some(1999),
+            series_id: None,
             season_number: None,
             episode_number: None,
             provider_ids: vec![("tmdb".to_owned(), "42".to_owned())],
@@ -147,6 +149,7 @@ async fn migration_provider_match_skips_title_fallback_query()
             title: "Migration Item".to_owned(),
             title_pattern: "%migration%item%".to_owned(),
             production_year: None,
+            series_id: None,
             season_number: None,
             episode_number: None,
             provider_ids: Vec::new(),
@@ -171,6 +174,7 @@ async fn migration_title_fallback_keeps_punctuation_tolerant_matching()
             title: "Migration-Item".to_owned(),
             title_pattern: "%migration%item%".to_owned(),
             production_year: None,
+            series_id: None,
             season_number: None,
             episode_number: None,
             provider_ids: Vec::new(),
@@ -219,6 +223,7 @@ async fn migration_title_fallback_keeps_episode_candidates_with_exact_variant()
             title: "Pilot Episode".to_owned(),
             title_pattern: "%pilot%episode%".to_owned(),
             production_year: None,
+            series_id: None,
             season_number: Some(1),
             episode_number: Some(1),
             provider_ids: Vec::new(),
@@ -265,6 +270,7 @@ async fn migration_title_lookup_prefers_exact_title_over_punctuation_variant()
             title: "Pilot Episode".to_owned(),
             title_pattern: "%pilot%episode%".to_owned(),
             production_year: None,
+            series_id: None,
             season_number: Some(1),
             episode_number: Some(1),
             provider_ids: Vec::new(),
@@ -360,6 +366,7 @@ async fn migration_title_lookup_benchmark_records_index_effect()
                 title: title.to_owned(),
                 title_pattern: title_pattern.to_owned(),
                 production_year: Some(2024),
+                series_id: None,
                 season_number: None,
                 episode_number: None,
                 provider_ids: Vec::new(),
@@ -387,6 +394,7 @@ async fn migration_provider_lookup_with_empty_title_skips_wildcard_fallback()
             title: "!!!".to_owned(),
             title_pattern: "%".to_owned(),
             production_year: None,
+            series_id: None,
             season_number: None,
             episode_number: None,
             provider_ids: vec![("tmdb".to_owned(), "missing".to_owned())],
@@ -638,6 +646,7 @@ async fn migration_provider_candidates_respect_selected_library_filter()
                 title: "Migration Item".to_owned(),
                 title_pattern: "%migration%item%".to_owned(),
                 production_year: None,
+                series_id: None,
                 season_number: None,
                 episode_number: None,
                 provider_ids: vec![("tmdb".to_owned(), "42".to_owned())],
@@ -2219,5 +2228,263 @@ async fn migration_row_decoding_reports_missing_columns_as_errors()
         .await
         .map_err(database.sqlx_err());
     assert!(matches!(error, Err(StorageError::Sqlx { .. })));
+    Ok(())
+}
+
+#[tokio::test]
+async fn resume_emby_migration_job_resets_failed_and_shutdown_cancelled_jobs_only()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_temp_dir, database) = test_database().await?;
+    let (user_id, _item_id) = insert_test_user_and_item(&database).await?;
+
+    let failed_job_id = Uuid::now_v7().to_string();
+    database
+        .insert_emby_migration_job(&NewEmbyMigrationJob {
+            id: &failed_job_id,
+            created_by_user_id: &user_id,
+            source_label: "Test Emby",
+            source_base_url: "https://emby.example.test/",
+            secret_ref: "emby-migration/failed.json",
+            dry_run: false,
+            merge_policy: "MERGE",
+            scope_json: r#"{}"#,
+            emby_user_ids_json: r#"["emby-user"]"#,
+        })
+        .await?;
+    database
+        .update_emby_migration_job_status(&failed_job_id, "FAILED", "ITEMS", Some("boom"))
+        .await?;
+    assert!(
+        database
+            .resume_emby_migration_job(&failed_job_id, "ITEMS")
+            .await?
+    );
+    let resumed_failed = database
+        .find_emby_migration_job(&failed_job_id)
+        .await?
+        .expect("resumed failed job should exist");
+    assert_eq!(resumed_failed.status, "PENDING");
+    assert_eq!(resumed_failed.phase, "ITEMS");
+    assert_eq!(resumed_failed.error, None);
+    assert!(!resumed_failed.cancel_requested);
+    let failed_finished_at: Option<i64> =
+        sqlx::query_scalar("SELECT finished_at FROM emby_migration_jobs WHERE id = ?")
+            .bind(&failed_job_id)
+            .fetch_one(database.pool())
+            .await?;
+    assert_eq!(failed_finished_at, None);
+
+    let shutdown_job_id = Uuid::now_v7().to_string();
+    database
+        .insert_emby_migration_job(&NewEmbyMigrationJob {
+            id: &shutdown_job_id,
+            created_by_user_id: &user_id,
+            source_label: "Test Emby",
+            source_base_url: "https://emby.example.test/",
+            secret_ref: "emby-migration/shutdown.json",
+            dry_run: false,
+            merge_policy: "MERGE",
+            scope_json: r#"{}"#,
+            emby_user_ids_json: r#"["emby-user"]"#,
+        })
+        .await?;
+    database
+        .update_emby_migration_job_status(
+            &shutdown_job_id,
+            "CANCELLED",
+            "ITEMS",
+            Some("SERVER_SHUTDOWN"),
+        )
+        .await?;
+    assert!(
+        database
+            .resume_emby_migration_job(&shutdown_job_id, "ITEMS")
+            .await?
+    );
+    let resumed_shutdown = database
+        .find_emby_migration_job(&shutdown_job_id)
+        .await?
+        .expect("resumed shutdown job should exist");
+    assert_eq!(resumed_shutdown.status, "PENDING");
+    assert_eq!(resumed_shutdown.error, None);
+    let shutdown_finished_at: Option<i64> =
+        sqlx::query_scalar("SELECT finished_at FROM emby_migration_jobs WHERE id = ?")
+            .bind(&shutdown_job_id)
+            .fetch_one(database.pool())
+            .await?;
+    assert_eq!(shutdown_finished_at, None);
+
+    let manual_cancel_job_id = Uuid::now_v7().to_string();
+    database
+        .insert_emby_migration_job(&NewEmbyMigrationJob {
+            id: &manual_cancel_job_id,
+            created_by_user_id: &user_id,
+            source_label: "Test Emby",
+            source_base_url: "https://emby.example.test/",
+            secret_ref: "emby-migration/manual.json",
+            dry_run: false,
+            merge_policy: "MERGE",
+            scope_json: r#"{}"#,
+            emby_user_ids_json: r#"["emby-user"]"#,
+        })
+        .await?;
+    database
+        .update_emby_migration_job_status(&manual_cancel_job_id, "CANCELLED", "ITEMS", None)
+        .await?;
+    assert!(
+        !database
+            .resume_emby_migration_job(&manual_cancel_job_id, "ITEMS")
+            .await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn user_binding_reupsert_preserves_password_pending_for_same_emby_user()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_temp_dir, database) = test_database().await?;
+    database
+        .insert_initial_user("lux-user-pending", "alice", "Alice", "hash")
+        .await?;
+    let initial = StoredEmbyMigrationUserBinding {
+        lux_user_id: "lux-user-pending".to_owned(),
+        source_base_url: "https://emby.example.test/".to_owned(),
+        secret_ref: Some("emby-migration/job-1.json".to_owned()),
+        emby_user_id: "emby-alice".to_owned(),
+        emby_username: "Alice".to_owned(),
+        password_pending: true,
+    };
+    database
+        .upsert_emby_migration_user_bindings_batch(std::slice::from_ref(&initial))
+        .await?;
+
+    let rerun_linked = StoredEmbyMigrationUserBinding {
+        secret_ref: Some("emby-migration/job-2.json".to_owned()),
+        password_pending: false,
+        ..initial.clone()
+    };
+    database
+        .upsert_emby_migration_user_bindings_batch(std::slice::from_ref(&rerun_linked))
+        .await?;
+
+    let stored = database
+        .find_emby_migration_user_binding_by_username("alice")
+        .await?
+        .expect("pending binding must survive re-migration");
+    assert!(stored.password_pending);
+    assert_eq!(
+        stored.secret_ref.as_deref(),
+        Some("emby-migration/job-2.json")
+    );
+
+    database
+        .upsert_emby_migration_user_binding(&rerun_linked)
+        .await?;
+    let stored_after_single = database
+        .find_emby_migration_user_binding_by_username("alice")
+        .await?
+        .expect("pending binding must survive single upsert too");
+    assert!(stored_after_single.password_pending);
+    Ok(())
+}
+
+#[tokio::test]
+async fn migration_candidates_match_case_insensitive_provider_ids_and_series_keys()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_temp_dir, database) = test_database().await?;
+    let library_id = Uuid::now_v7().to_string();
+    let movie_id = Uuid::now_v7().to_string();
+    let series_id = Uuid::now_v7().to_string();
+    let season_id = Uuid::now_v7().to_string();
+    let episode_id = Uuid::now_v7().to_string();
+    sqlx::query("INSERT INTO libraries (id, name, kind) VALUES (?, ?, 'SERIES')")
+        .bind(&library_id)
+        .bind("Migration Mixed Case Test")
+        .execute(database.pool())
+        .await?;
+    sqlx::query(
+        "INSERT INTO media_items (
+            id, library_id, item_type, title, sort_title, provider_ids_json, identification_status
+         ) VALUES (?, ?, 'MOVIE', 'Film', 'film', ?, 'LOCAL_CONFIRMED')",
+    )
+    .bind(&movie_id)
+    .bind(&library_id)
+    .bind(r#"{"imdb":"TT0111161"}"#)
+    .execute(database.pool())
+    .await?;
+    sqlx::query(
+        "INSERT INTO media_items (
+            id, library_id, item_type, title, sort_title, identification_status
+         ) VALUES (?, ?, 'SERIES', 'Show', 'show', 'LOCAL_CONFIRMED')",
+    )
+    .bind(&series_id)
+    .bind(&library_id)
+    .execute(database.pool())
+    .await?;
+    sqlx::query(
+        "INSERT INTO media_items (
+            id, library_id, item_type, title, sort_title, series_id, season_number,
+            identification_status
+         ) VALUES (?, ?, 'SEASON', 'Season 01', 'season 01', ?, 1, 'LOCAL_CONFIRMED')",
+    )
+    .bind(&season_id)
+    .bind(&library_id)
+    .bind(&series_id)
+    .execute(database.pool())
+    .await?;
+    sqlx::query(
+        "INSERT INTO media_items (
+            id, library_id, item_type, title, sort_title, series_id, season_number, episode_number,
+            identification_status
+         ) VALUES (?, ?, 'EPISODE', 'Pilot', 'pilot', ?, 1, 2, 'LOCAL_CONFIRMED')",
+    )
+    .bind(&episode_id)
+    .bind(&library_id)
+    .bind(&series_id)
+    .execute(database.pool())
+    .await?;
+
+    let identities = database
+        .list_migration_media_identity_candidates(&[
+            MigrationMediaIdentityLookup {
+                item_type: "MOVIE".to_owned(),
+                title: "Different".to_owned(),
+                title_pattern: "%different%".to_owned(),
+                production_year: None,
+                series_id: None,
+                season_number: None,
+                episode_number: None,
+                provider_ids: vec![("imdb".to_owned(), "tt0111161".to_owned())],
+            },
+            MigrationMediaIdentityLookup {
+                item_type: "SEASON".to_owned(),
+                title: "第 1 季".to_owned(),
+                title_pattern: "%第%1%季%".to_owned(),
+                production_year: None,
+                series_id: Some(series_id.clone()),
+                season_number: Some(1),
+                episode_number: None,
+                provider_ids: Vec::new(),
+            },
+            MigrationMediaIdentityLookup {
+                item_type: "EPISODE".to_owned(),
+                title: "第 2 集".to_owned(),
+                title_pattern: "%第%2%集%".to_owned(),
+                production_year: None,
+                series_id: Some(series_id),
+                season_number: Some(1),
+                episode_number: Some(2),
+                provider_ids: Vec::new(),
+            },
+        ])
+        .await?;
+
+    let ids = identities
+        .iter()
+        .map(|item| item.id.as_str())
+        .collect::<std::collections::HashSet<_>>();
+    assert!(ids.contains(movie_id.as_str()));
+    assert!(ids.contains(season_id.as_str()));
+    assert!(ids.contains(episode_id.as_str()));
     Ok(())
 }

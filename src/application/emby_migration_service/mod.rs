@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     future::Future,
     path::PathBuf,
     sync::{Arc, OnceLock},
@@ -15,11 +15,11 @@ use uuid::Uuid;
 
 use crate::{
     application::emby_migration::{
-        EmbyMigrationPluginClient, EmbyMigrationSource, HistoryCapability, MigrationConnectionInfo,
-        MigrationInputError, MigrationItem, MigrationItemPage, MigrationLibraryFolder,
-        MigrationMergePolicy, MigrationScope, MigrationSourceFilter, MigrationUser,
-        MigrationUserData, MigrationUserPage, MigrationUserStateFilter, StoredItemState,
-        requested_fields_for_state_filters,
+        EmbyMigrationPluginClient, EmbyMigrationSource, HistoryCapability, MAX_LOOKUP_ITEM_IDS,
+        MigrationConnectionInfo, MigrationInputError, MigrationItem, MigrationItemPage,
+        MigrationLibraryFolder, MigrationMergePolicy, MigrationScope, MigrationSourceFilter,
+        MigrationUser, MigrationUserData, MigrationUserPage, MigrationUserStateFilter,
+        StoredItemState, requested_fields_for_state_filters,
     },
     application::job_runner::{CancelRegistry, run_supervised_job},
     application::plugin_runtime::PluginRuntimeError,
