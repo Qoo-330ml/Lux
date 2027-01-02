@@ -128,6 +128,7 @@ cargo test --locked --test storage index_audit::
 | `idx_media_items_nfo_collection_reference_pending` `(id)` WHERE MOVIE + 未删除 + `nfo_collection_reference_key IS NULL` | `list_pending_movie_nfo_collection_reference_reconciliations` | 保留，**待 NAS 实测**（第 8.1 节：小样本下计划器改用 `migration_title`） |
 | `idx_media_items_removed_at` `(removed_at)` WHERE `removed_at IS NOT NULL` | `database_cleanup` 的保留期清理、`watch_state_archive` | 保留；**新建库原本缺失**，本轮补进重建清单 |
 | `idx_media_items_updated_at` `(updated_at, id)` | 只有一条可能的消费者：目录过滤 `min_date_last_saved`（`build_catalog_filter` 的 ` AND mi.updated_at >= ?`，Emby 增量刷新） | 保留，**待 NAS 实测**（第 8.2 节：范围不够窄时计划器选 `library_sort`） |
+| `idx_media_items_episode_premiere` `(item_type, premiere_date, series_id, id)` WHERE `removed_at IS NULL AND item_type = 'EPISODE' AND premiere_date IS NOT NULL` | `discover_upcoming_episodes`（迁移 `0270_perf_audit_indexes.sql` / PG `0274_perf_audit_indexes.sql` 新增，避免按播映日期范围扫描全表） | 保留 |
 
 以下 3 个只在**新建库**存在（升级安装被 0220/0221 删掉了），因此单独列出：
 

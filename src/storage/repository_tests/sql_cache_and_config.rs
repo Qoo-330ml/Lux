@@ -1682,6 +1682,7 @@ async fn write_probe_reports_a_query_only_sqlite_connection() {
             RecommendationRatingMedianCache::default(),
         )),
         dashboard_stats_cache: Arc::new(AsyncMutex::new(None)),
+        hexgate_library_stats_cache: Arc::new(AsyncMutex::new(None)),
         write_probe: Arc::new(AsyncMutex::new(None)),
         filesystem_path_templates: Arc::new(SqlTemplateCache::default()),
         access_changes: Arc::new(AccessChangeEpochs::default()),

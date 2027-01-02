@@ -930,6 +930,79 @@ impl Database {
         self.list_users_with_disabled(false).await
     }
 
+    /// Paginated active-user listing with optional case-insensitive substring search against
+    /// `username_normalized` and `display_name`, running on `self.read_pool()`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn list_users_paginated(
+        &self,
+        search: Option<&str>,
+        offset: i64,
+        limit: i64,
+    ) -> Result<(Vec<StoredUser>, i64), StorageError> {
+        let offset = offset.max(0);
+        let limit = limit.clamp(1, 200);
+        let needle = search
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| {
+                let escaped = value
+                    .to_ascii_lowercase()
+                    .replace('\\', "\\\\")
+                    .replace('%', "\\%")
+                    .replace('_', "\\_");
+                format!("%{escaped}%")
+            });
+        let search_clause = if needle.is_some() {
+            " AND (LOWER(username_normalized) LIKE ? ESCAPE '\\' OR LOWER(display_name) LIKE ? ESCAPE '\\')"
+        } else {
+            ""
+        };
+        let count_sql = format!("SELECT COUNT(*) FROM users WHERE is_disabled = 0{search_clause}");
+        let page_sql = format!(
+            "SELECT id, username_normalized, display_name, password_hash,
+                    has_password,
+                    is_disabled, disabled_reason, disabled_message, disabled_at,
+                    is_admin, can_manage_server,
+                    can_remote_access, can_download, email, email_verified_at,
+                    deleted_at, deletion_purge_at, last_login_at,
+                    COALESCE(
+                        (SELECT MAX(COALESCE(at.last_seen_at, at.created_at))
+                         FROM access_tokens at WHERE at.user_id = users.id),
+                        last_login_at
+                    ) AS last_activity_at
+             FROM users
+             WHERE is_disabled = 0{search_clause}
+             ORDER BY username_normalized ASC, id ASC
+             LIMIT ? OFFSET ?"
+        );
+        let count_future = async {
+            let mut stmt = self.query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(count_sql));
+            if let Some(ref pattern) = needle {
+                stmt = stmt.bind(pattern).bind(pattern);
+            }
+            stmt.fetch_one(self.read_pool())
+                .await
+                .map_err(self.sqlx_err())
+        };
+        let page_future = async {
+            let mut stmt = self.query_dynamic(sqlx::AssertSqlSafe(page_sql));
+            if let Some(ref pattern) = needle {
+                stmt = stmt.bind(pattern).bind(pattern);
+            }
+            stmt.bind(limit)
+                .bind(offset)
+                .fetch_all(self.read_pool())
+                .await
+                .map_err(self.sqlx_err())?
+                .into_iter()
+                .map(stored_user)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(self.sqlx_err())
+        };
+        let (total, users) = tokio::try_join!(count_future, page_future)?;
+        Ok((users, total))
+    }
+
     pub(crate) async fn list_all_users(&self) -> Result<Vec<StoredUser>, StorageError> {
         self.list_users_with_disabled(true).await
     }

@@ -503,7 +503,7 @@ describe("LuxShell user control", () => {
     expect(sessionStorage.getItem("lux.home-carousel.v2:user-1")).toBeNull();
     expect(invalidate.mock.calls.map(([options]) => options)).toEqual(expect.arrayContaining([
       { queryKey: ["home"], refetchType: "none" },
-      { queryKey: ["libraries"], refetchType: "none" },
+      { queryKey: ["libraries"], exact: true },
       { queryKey: ["library"], refetchType: "active" },
     ]));
   });

@@ -11,7 +11,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -20,9 +20,9 @@ use hexgate_core::config::{CookieAccount, CookiesConfig};
 use hexgate_core::path_utils::normalize_cloud_path;
 use hexgate_core::vfs::{SpaceInfo, StorageDriver, VfsFile};
 use hexgate_core::{HexError, Result};
-use parking_lot::RwLock;
+use parking_lot::{Mutex as SyncMutex, RwLock};
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 
 use crate::coplay::DEFAULT_COPLAY_COPY_DIR;
 use crate::driver::Driver115;
@@ -71,13 +71,25 @@ fn ledger_record_key(driver_name: &str, cloud_path: &str) -> String {
     )
 }
 
+static GUEST_LEDGER_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
 /// Atomic local `guest_files.json` ledger tracking files rapid-transferred onto guest accounts.
 /// Enables zero-listing minimal-request guest space cleanup before falling back to directory scans.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct GuestFileLedger {
     path: Option<PathBuf>,
     records: Arc<RwLock<HashMap<String, GuestFileRecord>>>,
     revision: Arc<AtomicU64>,
+    save_lock: Arc<SyncMutex<()>>,
+    dirty: Arc<AtomicBool>,
+    flush_notify: Arc<Notify>,
+    flusher_started: Arc<AtomicBool>,
+}
+
+impl Default for GuestFileLedger {
+    fn default() -> Self {
+        Self::in_memory()
+    }
 }
 
 impl GuestFileLedger {
@@ -87,6 +99,10 @@ impl GuestFileLedger {
             path: None,
             records: Arc::new(RwLock::new(HashMap::new())),
             revision: Arc::new(AtomicU64::new(0)),
+            save_lock: Arc::new(SyncMutex::new(())),
+            dirty: Arc::new(AtomicBool::new(false)),
+            flush_notify: Arc::new(Notify::new()),
+            flusher_started: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -114,6 +130,10 @@ impl GuestFileLedger {
             path: Some(path),
             records: Arc::new(RwLock::new(records)),
             revision: Arc::new(AtomicU64::new(0)),
+            save_lock: Arc::new(SyncMutex::new(())),
+            dirty: Arc::new(AtomicBool::new(false)),
+            flush_notify: Arc::new(Notify::new()),
+            flusher_started: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -176,6 +196,93 @@ impl GuestFileLedger {
     pub fn record_and_save(&self, rec: GuestFileRecord) -> Result<()> {
         self.record(rec);
         self.save()
+    }
+
+    /// Upsert a guest file record in memory and schedule serialized background disk persistence
+    /// on a `spawn_blocking` thread so Tokio core workers never stall on JSON serde or file I/O.
+    pub fn record_and_save_async(&self, rec: GuestFileRecord) {
+        self.record(rec);
+        self.schedule_save();
+    }
+
+    /// Trigger a serialized background `spawn_blocking` flush of `guest_files.json` (coalescing
+    /// concurrent bursts and eliminating temp-rename races). Falls back to synchronous `save()`
+    /// only when invoked outside a Tokio runtime.
+    pub fn schedule_save(&self) {
+        if self.path.is_none() {
+            return;
+        }
+        self.dirty.store(true, Ordering::Release);
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            if self.dirty.swap(false, Ordering::AcqRel)
+                && let Err(err) = self.save()
+            {
+                tracing::warn!(error = %err, "failed to persist guest_files.json ledger");
+            }
+            return;
+        };
+        if !self.flusher_started.swap(true, Ordering::AcqRel) {
+            let ledger = self.clone();
+            handle.spawn(async move {
+                loop {
+                    // Drain any pending dirty mutations, coalescing bursts into one atomic write.
+                    while ledger.dirty.swap(false, Ordering::AcqRel) {
+                        let led_for_blocking = ledger.clone();
+                        match tokio::task::spawn_blocking(move || led_for_blocking.save()).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(err)) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    "background guest_files.json flush failed"
+                                );
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    "background guest_files.json flush join error"
+                                );
+                            }
+                        }
+                    }
+                    // Wait for the next mutation notification; exit cleanly after idle timeout
+                    // so short-lived test runtimes do not leak background tasks.
+                    let notified = ledger.flush_notify.notified();
+                    if tokio::time::timeout(Duration::from_secs(30), notified)
+                        .await
+                        .is_err()
+                    {
+                        ledger.flusher_started.store(false, Ordering::Release);
+                        if ledger.dirty.load(Ordering::Acquire)
+                            && !ledger.flusher_started.swap(true, Ordering::AcqRel)
+                        {
+                            continue;
+                        }
+                        break;
+                    }
+                }
+            });
+        }
+        self.flush_notify.notify_one();
+    }
+
+    /// Persist the current in-memory ledger asynchronously on a blocking pool thread.
+    pub async fn save_async(&self) -> Result<()> {
+        if self.path.is_none() {
+            return Ok(());
+        }
+        let ledger = self.clone();
+        tokio::task::spawn_blocking(move || ledger.save())
+            .await
+            .map_err(|e| HexError::Other(format!("guest ledger save join error: {e}")))?
+    }
+
+    /// Wait for any pending dirty background writes to be flushed to disk.
+    pub async fn flush(&self) -> Result<()> {
+        if self.path.is_none() {
+            return Ok(());
+        }
+        self.dirty.store(false, Ordering::Release);
+        self.save_async().await
     }
 
     /// Look up a single recorded guest file by `(driver_name, cloud_path)`.
@@ -268,27 +375,40 @@ impl GuestFileLedger {
         Ok(removed)
     }
 
+    /// Remove matching records and persist asynchronously via `spawn_blocking` without stalling
+    /// Tokio core workers.
+    pub async fn remove_by_ids_and_save_async(
+        &self,
+        account_keys: &[&str],
+        file_ids: &[String],
+    ) -> Result<usize> {
+        let removed = self.remove_by_ids(account_keys, file_ids);
+        if removed > 0 {
+            self.save_async().await?;
+        }
+        Ok(removed)
+    }
+
     /// Atomically persist the ledger JSON to `self.path` via sibling temp file + rename.
+    /// Serialized by a per-ledger lock so concurrent flushers never race on rename.
     /// No-op (`Ok(())`) for in-memory ledgers.
     pub fn save(&self) -> Result<()> {
         let Some(ref target) = self.path else {
             return Ok(());
         };
+        let _save_guard = self.save_lock.lock();
         let snap = self.records.read().clone();
         let raw = serde_json::to_vec(&snap)
             .map_err(|e| HexError::Serialization(format!("serialize guest_files.json: {e}")))?;
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
+        let seq = GUEST_LEDGER_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let file_name = target
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("guest_files.json");
-        let tmp = target.with_file_name(format!("{file_name}.{}.{nanos}.tmp", std::process::id()));
+        let tmp = target.with_file_name(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
         std::fs::write(&tmp, &raw)?;
         if let Err(err) = std::fs::rename(&tmp, target) {
             let _ = std::fs::remove_file(&tmp);
@@ -840,7 +960,7 @@ impl GuestCleanupService {
                         let ids: Vec<String> = chunk.iter().map(|f| f.id.clone()).collect();
                         let chunk_bytes: u64 = chunk.iter().map(|f| f.size.max(0) as u64).sum();
                         op.delete_files(&ids).await?;
-                        let _ = led.remove_by_ids_and_save(&acct_keys, &ids);
+                        let _ = led.remove_by_ids_and_save_async(&acct_keys, &ids).await;
                         report.batches_executed += 1;
                         report.deleted_files += ids.len();
                         report.deleted_bytes += chunk_bytes;
@@ -904,7 +1024,7 @@ impl GuestCleanupService {
                         let chunk_bytes: u64 = chunk.iter().map(|f| f.size.max(0) as u64).sum();
                         op.delete_files(&ids).await?;
                         if let Some(led) = ledger {
-                            let _ = led.remove_by_ids_and_save(&acct_keys, &ids);
+                            let _ = led.remove_by_ids_and_save_async(&acct_keys, &ids).await;
                         }
                         report.batches_executed += 1;
                         report.deleted_files += ids.len();

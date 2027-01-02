@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState, memo } from "react"
+import { useCallback, useMemo, useState, memo } from "react"
+import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { Link, useNavigate } from "react-router-dom"
 import {
   ChevronRight,
@@ -95,6 +96,9 @@ interface PlaybackHeatmapData {
 }
 
 const overviewPollIntervalMs = 30000
+const RECENT_SUBSCRIPTIONS_LIMIT = 12
+const EMPTY_SUBSCRIPTIONS: SubscriptionSummary[] = []
+const HEATMAP_WEEKDAYS = ["一", "二", "三", "四", "五", "六", "日"] as const
 
 function formatStartedAt(value: string) {
   const date = new Date(value)
@@ -163,36 +167,54 @@ const PlaybackHeatmapPanel = memo(function PlaybackHeatmapPanel({
   data: PlaybackHeatmapData | null
   loading: boolean
 }) {
-  const weekdays = ["一", "二", "三", "四", "五", "六", "日"]
   const [hoveredDay, setHoveredDay] = useState<PlaybackCalendarDay | null>(null)
-  const todayKey = new Date().toLocaleDateString("sv-SE")
-  const weeks = takeRecentPlaybackHeatmapWeeks(data?.weeks ?? [])
-  const dailyCounts = aggregatePlaybackCountsByDate(data?.points ?? [])
-  const months = buildPlaybackCalendarMonths(weeks, dailyCounts, 3, todayKey)
-  const totalPlays = months.reduce((sum, month) => sum + month.total, 0)
-  const totalActiveDays = months.reduce((sum, month) => sum + month.activeDays, 0)
-  const maxCount = Math.max(
-    0,
-    ...months.flatMap(month => month.days.filter(day => day.inRange).map(day => day.count)),
-  )
-  const displayRangeStart =
-    months[0]?.days.find(day => day.inRange)?.date ?? weeks[0]?.start_date ?? ""
-  const displayRangeEnd =
-    months[months.length - 1]?.days.reduce<string>(
-      (latest, day) => (day.inRange ? day.date : latest),
-      "",
-    ) ||
-    weeks[weeks.length - 1]?.end_date ||
-    ""
+  const todayKey = useMemo(() => new Date().toLocaleDateString("sv-SE"), [])
+  const {
+    months,
+    totalPlays,
+    totalActiveDays,
+    maxCount,
+    displayRangeStart,
+    displayRangeEnd,
+  } = useMemo(() => {
+    const weeks = takeRecentPlaybackHeatmapWeeks(data?.weeks ?? [])
+    const dailyCounts = aggregatePlaybackCountsByDate(data?.points ?? [])
+    const nextMonths = buildPlaybackCalendarMonths(weeks, dailyCounts, 3, todayKey)
+    const nextTotalPlays = nextMonths.reduce((sum, month) => sum + month.total, 0)
+    const nextTotalActiveDays = nextMonths.reduce((sum, month) => sum + month.activeDays, 0)
+    let nextMaxCount = 0
+    for (const month of nextMonths) {
+      for (const day of month.days) {
+        if (day.inRange && day.count > nextMaxCount) nextMaxCount = day.count
+      }
+    }
+    const nextDisplayRangeStart =
+      nextMonths[0]?.days.find(day => day.inRange)?.date ?? weeks[0]?.start_date ?? ""
+    const nextDisplayRangeEnd =
+      nextMonths[nextMonths.length - 1]?.days.reduce<string>(
+        (latest, day) => (day.inRange ? day.date : latest),
+        "",
+      ) ||
+      weeks[weeks.length - 1]?.end_date ||
+      ""
+    return {
+      months: nextMonths,
+      totalPlays: nextTotalPlays,
+      totalActiveDays: nextTotalActiveDays,
+      maxCount: nextMaxCount,
+      displayRangeStart: nextDisplayRangeStart,
+      displayRangeEnd: nextDisplayRangeEnd,
+    }
+  }, [data, todayKey])
 
-  const formatHoveredDay = (day: PlaybackCalendarDay) => {
+  const formatHoveredDay = useCallback((day: PlaybackCalendarDay) => {
     const [year, month, dom] = day.date.split("-").map(Number)
     const parsed = Number.isInteger(year) && Number.isInteger(month) && Number.isInteger(dom)
       ? new Date(Date.UTC(year, month - 1, dom))
       : null
-    const dow = parsed ? `（周${weekdays[(parsed.getUTCDay() + 6) % 7]}）` : ""
+    const dow = parsed ? `（周${HEATMAP_WEEKDAYS[(parsed.getUTCDay() + 6) % 7]}）` : ""
     return `${day.date}${dow} · ${day.count} 次播放`
-  }
+  }, [])
 
   return (
     <section className="space-y-3.5">
@@ -233,7 +255,7 @@ const PlaybackHeatmapPanel = memo(function PlaybackHeatmapPanel({
                       </span>
                     </div>
                     <div className="grid grid-cols-7 gap-1">
-                      {weekdays.map(day => (
+                      {HEATMAP_WEEKDAYS.map(day => (
                         <div
                           key={day}
                           className="pb-0.5 text-center text-[10px] leading-3 text-muted-foreground"
@@ -315,6 +337,7 @@ export default function DashboardPage() {
   const embedded = isEmbeddedInLux()
   const { toast } = useToast()
   const navigate = useNavigate()
+  const queryClient = useQueryClient()
   const layoutCtx = useLayoutContext()
   const [modulePrefs] = useUiModulePrefs()
 
@@ -323,12 +346,32 @@ export default function DashboardPage() {
   const [embyMonitor, setEmbyMonitor] = useState<EmbyMonitorStatus | null>(null)
   const [scheduledTasks, setScheduledTasks] = useState<ScheduledTask[]>([])
   const [playbackHeatmap, setPlaybackHeatmap] = useState<PlaybackHeatmapData | null>(null)
-  const [subscriptions, setSubscriptions] = useState<SubscriptionSummary[]>([])
   const [embyLoading, setEmbyLoading] = useState(true)
   const [embyMonitorLoading, setEmbyMonitorLoading] = useState(true)
   const [scheduledTasksLoading, setScheduledTasksLoading] = useState(true)
   const [playbackHeatmapLoading, setPlaybackHeatmapLoading] = useState(true)
   const [runningScheduledTaskID, setRunningScheduledTaskID] = useState<number | null>(null)
+
+  const recentSubscriptionsQuery = useQuery({
+    queryKey: ["hex", "dashboard", "recent-subscriptions", RECENT_SUBSCRIPTIONS_LIMIT] as const,
+    enabled: modulePrefs.subscriptions,
+    staleTime: 30_000,
+    retry: false,
+    queryFn: async ({ signal }) => {
+      const res = await apiFetch(
+        `/api/subscriptions?status=all&limit=${RECENT_SUBSCRIPTIONS_LIMIT}`,
+        { signal },
+      )
+      if (!res.ok) return EMPTY_SUBSCRIPTIONS
+      const data = await res.json().catch(() => null)
+      return Array.isArray(data?.subscriptions)
+        ? (data.subscriptions as SubscriptionSummary[]).slice(0, RECENT_SUBSCRIPTIONS_LIMIT)
+        : EMPTY_SUBSCRIPTIONS
+    },
+  })
+  const subscriptions = modulePrefs.subscriptions
+    ? (recentSubscriptionsQuery.data ?? EMPTY_SUBSCRIPTIONS)
+    : EMPTY_SUBSCRIPTIONS
 
   const fetchDashboardOverview = useCallback((signal?: AbortSignal) => {
     return apiFetch("/api/dashboard/overview?scope=panels", signal ? { signal } : undefined)
@@ -352,25 +395,6 @@ export default function DashboardPage() {
         setPlaybackHeatmapLoading(false)
       })
   }, [])
-
-  const fetchRecentSubscriptions = useCallback(() => {
-    if (!modulePrefs.subscriptions) {
-      setSubscriptions([])
-      return Promise.resolve()
-    }
-    return apiFetch("/api/subscriptions?status=all")
-      .then(async r => (r.ok ? r.json() : null))
-      .then(data => {
-        if (data && Array.isArray(data.subscriptions)) {
-          setSubscriptions(data.subscriptions.slice(0, 12))
-        }
-      })
-      .catch(() => undefined)
-  }, [modulePrefs.subscriptions])
-
-  useEffect(() => {
-    void fetchRecentSubscriptions()
-  }, [fetchRecentSubscriptions])
 
   const fetchScheduledTasks = useCallback(() => {
     apiFetch("/api/tasks/scheduler")
@@ -407,7 +431,9 @@ export default function DashboardPage() {
     void fetchDashboardOverview()
   }, { debounceMs: 400 })
   useServerEvent(["subscriptions", "config"], () => {
-    void fetchRecentSubscriptions()
+    void queryClient.invalidateQueries({
+      queryKey: ["hex", "dashboard", "recent-subscriptions"],
+    })
   }, { enabled: modulePrefs.subscriptions, debounceMs: 400 })
 
   const caddyRunning = status?.caddy === "running" || status?.caddy === "ok"

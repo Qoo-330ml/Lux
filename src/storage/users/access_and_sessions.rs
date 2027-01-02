@@ -93,7 +93,7 @@ impl Database {
                 "SELECT COUNT(*) AS total_count FROM user_devices WHERE user_id = ?",
             )
             .bind(query.user_id)
-            .fetch_one(&self.pool)
+            .fetch_one(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
 
@@ -124,7 +124,7 @@ impl Database {
             .bind(query.user_id)
             .bind(query.limit.clamp(1, 100))
             .bind(query.offset.max(0))
-            .fetch_all(&self.pool)
+            .fetch_all(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
         let devices = rows.into_iter().map(UserDeviceRow::into_device).collect();
@@ -146,12 +146,12 @@ impl Database {
                     "SELECT COUNT(*) AS total_count FROM user_devices WHERE user_id = ?",
                 )
                 .bind(user_id)
-                .fetch_one(&self.pool)
+                .fetch_one(self.read_pool())
                 .await
                 .map_err(self.sqlx_err())?,
             None => self
                 .query_scalar::<i64>("SELECT COUNT(*) AS total_count FROM user_devices")
-                .fetch_one(&self.pool)
+                .fetch_one(self.read_pool())
                 .await
                 .map_err(self.sqlx_err())?,
         };
@@ -171,7 +171,7 @@ impl Database {
                 .bind(user_id)
                 .bind(limit)
                 .bind(offset)
-                .fetch_all(&self.pool)
+                .fetch_all(self.read_pool())
                 .await
                 .map_err(self.sqlx_err())?,
             None => self
@@ -187,7 +187,7 @@ impl Database {
                 )
                 .bind(limit)
                 .bind(offset)
-                .fetch_all(&self.pool)
+                .fetch_all(self.read_pool())
                 .await
                 .map_err(self.sqlx_err())?,
         };
@@ -213,7 +213,7 @@ impl Database {
              LIMIT 1",
         )
         .bind(device_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.read_pool())
         .await
         .map(|row| row.map(AdminDeviceRow::into_device))
         .map_err(self.sqlx_err())
@@ -308,7 +308,7 @@ impl Database {
             count_query = count_query.bind(user_id);
         }
         let total_count = count_query
-            .fetch_one(&self.pool)
+            .fetch_one(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
 
@@ -327,7 +327,7 @@ impl Database {
         let rows = page_query
             .bind(query.limit.clamp(1, 100))
             .bind(query.offset.max(0))
-            .fetch_all(&self.pool)
+            .fetch_all(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
         let rules = rows
@@ -358,7 +358,7 @@ impl Database {
             query = query.bind(user_id);
         }
         query
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.read_pool())
             .await
             .map(|row| row.map(UserAccessBlacklistRuleRow::into_rule))
             .map_err(self.sqlx_err())
@@ -389,7 +389,7 @@ impl Database {
         .bind(query.device_id)
         .bind(query.client_name)
         .bind(query.client_name)
-        .fetch_one(&self.pool)
+        .fetch_one(self.read_pool())
         .await
         .map(|matched: i64| matched != 0)
         .map_err(self.sqlx_err())
@@ -416,7 +416,7 @@ impl Database {
         )
         .bind(user_id)
         .bind(user_id)
-        .fetch_one(&self.pool)
+        .fetch_one(self.read_pool())
         .await
         .map(|row| (row.has_device_rules != 0, row.has_client_rules != 0))
         .map_err(self.sqlx_err())
@@ -441,7 +441,7 @@ impl Database {
             )
             .bind(query.user_id)
             .bind(query.limit.clamp(1, 201))
-            .fetch_all(&self.pool)
+            .fetch_all(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
         Ok(rows)
@@ -493,7 +493,7 @@ impl Database {
             .bind(device_id)
             .bind(client_name)
             .bind(client_name)
-            .fetch_all(&self.pool)
+            .fetch_all(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
         let mut ip_rules = Vec::new();
@@ -601,7 +601,7 @@ impl Database {
             count_query = count_query.bind(to_at);
         }
         let total_count = count_query
-            .fetch_one(&self.pool)
+            .fetch_one(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
 
@@ -627,7 +627,7 @@ impl Database {
         let events = page_query
             .bind(query.limit.clamp(1, 100))
             .bind(query.offset.max(0))
-            .fetch_all(&self.pool)
+            .fetch_all(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
         Ok((events, total_count))
@@ -680,14 +680,14 @@ impl Database {
             .query_as::<StoredUserActivityEvent>(sqlx::AssertSqlSafe(ACTIVITY_FEED_LOGIN_SQL))
             .bind(window_start)
             .bind(category_limit)
-            .fetch_all(&self.pool)
+            .fetch_all(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
         let playback_rows = self
             .query_as::<StoredUserActivityEvent>(sqlx::AssertSqlSafe(ACTIVITY_FEED_PLAYBACK_SQL))
             .bind(window_start)
             .bind(category_limit)
-            .fetch_all(&self.pool)
+            .fetch_all(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
         let rows = login_rows
@@ -824,7 +824,7 @@ impl Database {
             )
             .bind(token_hash)
             .bind(i64::from(allow_playback_scope))
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
         let Some(row) = row else {
@@ -904,7 +904,7 @@ impl Database {
         )
         .bind(user_id)
         .bind(token_hash)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.read_pool())
         .await
         .map_err(self.sqlx_err())
     }
@@ -920,7 +920,7 @@ impl Database {
                AND (expires_at IS NULL OR expires_at > unixepoch())",
         )
         .bind(token_hash)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.read_pool())
         .await
         .map_err(self.sqlx_err())
     }
@@ -939,7 +939,7 @@ impl Database {
                  WHERE user_id = ? AND revoked_at IS NULL AND scope = 'FULL'",
             )
             .bind(user_id)
-            .fetch_one(&self.pool)
+            .fetch_one(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
         let sessions = self
@@ -954,7 +954,7 @@ impl Database {
             .bind(user_id)
             .bind(page_size)
             .bind(offset)
-            .fetch_all(&self.pool)
+            .fetch_all(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
         Ok((sessions, total_count))
@@ -1137,7 +1137,7 @@ impl Database {
     ) -> Result<Option<String>, StorageError> {
         self.query_scalar("SELECT library_access_mode FROM users WHERE id = ?")
             .bind(user_id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.read_pool())
             .await
             .map_err(self.sqlx_err())
     }
@@ -1218,7 +1218,7 @@ impl Database {
         .bind(library_id)
         .bind(user_id)
         .bind(library_id)
-        .fetch_one(&self.pool)
+        .fetch_one(self.read_pool())
         .await
         .map(|value: i64| value != 0)
         .map_err(self.sqlx_err())
@@ -1251,7 +1251,7 @@ impl Database {
              ORDER BY l.name, l.id",
         )
         .bind(user_id)
-        .fetch_all(&self.pool)
+        .fetch_all(self.read_pool())
         .await
         .map_err(self.sqlx_err())
     }
@@ -1269,7 +1269,7 @@ impl Database {
              ORDER BY l.name, l.id",
         )
         .bind(user_id)
-        .fetch_all(&self.pool)
+        .fetch_all(self.read_pool())
         .await
         .map_err(self.sqlx_err())
     }
@@ -1281,7 +1281,7 @@ impl Database {
                AND deletion_state = 'ACTIVE'
              ORDER BY name, id",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(self.read_pool())
         .await
         .map_err(self.sqlx_err())
     }
@@ -1389,7 +1389,7 @@ impl Database {
             )
             .bind(user_id)
             .bind(limit.clamp(1, 1000))
-            .fetch_all(&self.pool)
+            .fetch_all(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
         Ok(rows

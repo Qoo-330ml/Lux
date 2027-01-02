@@ -250,6 +250,20 @@ impl ImageSelectionPolicy {
         policy
     }
 
+    pub(crate) fn from_json_cached<'a>(
+        cache: &mut HashMap<(Option<&'a str>, Option<&'a str>), Self>,
+        library: Option<&'a str>,
+        global: Option<&'a str>,
+    ) -> Self {
+        let key = (library, global);
+        if let Some(policy) = cache.get(&key) {
+            return *policy;
+        }
+        let policy = Self::from_json(library, global);
+        cache.insert(key, policy);
+        policy
+    }
+
     /// Legacy flat view: the pre-existing type switches, used by callers that
     /// do not know which media level they are handling yet.
     pub(super) fn enabled_types(self) -> impl Iterator<Item = &'static str> {

@@ -3,11 +3,11 @@ pub mod collectors;
 pub mod images;
 pub mod types;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex as StdMutex, RwLock};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use reqwest::Client;
@@ -39,6 +39,43 @@ const SNAPSHOT_MAX_STALE_SECS: i64 = 7 * 24 * 60 * 60;
 /// Minimum interval between explicit user-triggered refreshes per language (30 seconds).
 const MIN_MANUAL_REFRESH_INTERVAL_SECS: i64 = 30;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_CACHED_PROXY_CLIENTS: usize = 8;
+
+#[derive(Default)]
+struct CachedProxyClients {
+    entries: HashMap<(Option<String>, Duration), Client>,
+    lru: VecDeque<(Option<String>, Duration)>,
+}
+
+impl CachedProxyClients {
+    fn get(&mut self, key: &(Option<String>, Duration)) -> Option<Client> {
+        let client = self.entries.get(key)?.clone();
+        if let Some(pos) = self.lru.iter().position(|existing| existing == key) {
+            self.lru.remove(pos);
+        }
+        self.lru.push_back(key.clone());
+        Some(client)
+    }
+
+    fn insert(&mut self, key: (Option<String>, Duration), client: Client) {
+        if let Some(existing) = self.entries.get_mut(&key) {
+            *existing = client;
+            if let Some(pos) = self.lru.iter().position(|k| k == &key) {
+                self.lru.remove(pos);
+            }
+            self.lru.push_back(key);
+            return;
+        }
+        while self.entries.len() >= MAX_CACHED_PROXY_CLIENTS {
+            let Some(evicted) = self.lru.pop_front() else {
+                break;
+            };
+            self.entries.remove(&evicted);
+        }
+        self.lru.push_back(key.clone());
+        self.entries.insert(key, client);
+    }
+}
 
 #[derive(Clone, Debug)]
 pub enum DiscoverServiceError {
@@ -118,6 +155,8 @@ pub struct DiscoverChartsService {
     hexgate: Arc<RwLock<Option<EmbeddedHexgateHandle>>>,
     memory_cache: Arc<AsyncRwLock<HashMap<String, CachedChartsSnapshot>>>,
     in_flight: Arc<StdMutex<HashMap<String, Arc<DiscoverInflightSlot>>>>,
+    direct_client: Arc<OnceLock<Client>>,
+    proxy_clients: Arc<StdMutex<CachedProxyClients>>,
     images: DiscoverImageProxy,
 }
 
@@ -139,6 +178,8 @@ impl DiscoverChartsService {
             hexgate: Arc::new(RwLock::new(None)),
             memory_cache: Arc::new(AsyncRwLock::new(HashMap::new())),
             in_flight: Arc::new(StdMutex::new(HashMap::new())),
+            direct_client: Arc::new(OnceLock::new()),
+            proxy_clients: Arc::new(StdMutex::new(CachedProxyClients::default())),
             images,
         }
     }
@@ -227,11 +268,13 @@ impl DiscoverChartsService {
         size: &str,
         path: &str,
     ) -> Result<CachedDiscoverImage, DiscoverImageError> {
-        let client = self
-            .build_tmdb_client()
+        self.images
+            .fetch_tmdb_image_with(size, path, || async {
+                self.build_tmdb_client()
+                    .await
+                    .map_err(|_| DiscoverImageError::UpstreamFailed)
+            })
             .await
-            .map_err(|_| DiscoverImageError::UpstreamFailed)?;
-        self.images.fetch_tmdb_image(&client, size, path).await
     }
 
     /// Fetches a registered domestic CDN poster image via the safe token-gated proxy & disk cache.
@@ -239,10 +282,12 @@ impl DiscoverChartsService {
         &self,
         token: &str,
     ) -> Result<CachedDiscoverImage, DiscoverImageError> {
-        let client = self
-            .build_direct_client()
-            .map_err(|_| DiscoverImageError::UpstreamFailed)?;
-        self.images.fetch_remote_image(&client, token).await
+        self.images
+            .fetch_remote_image_with(token, || async {
+                self.build_direct_client()
+                    .map_err(|_| DiscoverImageError::UpstreamFailed)
+            })
+            .await
     }
 
     async fn load_cached_snapshot(&self, lang: &str) -> Option<CachedChartsSnapshot> {
@@ -583,18 +628,43 @@ impl DiscoverChartsService {
             self.config_dir.as_deref(),
         )
         .await
-        .or_else(|| self.network_proxy_url.clone());
+        .or_else(|| self.network_proxy_url.clone())
+        .map(|proxy| proxy.trim().to_owned())
+        .filter(|proxy| !proxy.is_empty());
+
+        let key = (effective_proxy.clone(), REQUEST_TIMEOUT);
+        {
+            let mut pool = self
+                .proxy_clients
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(client) = pool.get(&key) {
+                return Ok(client);
+            }
+        }
 
         let builder = crate::network::client_builder_from_env_or(effective_proxy.as_deref())
             .unwrap_or_else(|_| Client::builder());
-        builder.timeout(REQUEST_TIMEOUT).build()
+        let client = builder.timeout(REQUEST_TIMEOUT).build()?;
+        {
+            let mut pool = self
+                .proxy_clients
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pool.insert(key, client.clone());
+        }
+        Ok(client)
     }
 
     fn build_direct_client(&self) -> Result<Client, reqwest::Error> {
-        Client::builder()
+        if let Some(client) = self.direct_client.get() {
+            return Ok(client.clone());
+        }
+        let client = Client::builder()
             .no_proxy()
             .timeout(REQUEST_TIMEOUT)
-            .build()
+            .build()?;
+        Ok(self.direct_client.get_or_init(|| client).clone())
     }
 
     fn snapshot_cache_path(&self, lang: &str) -> Option<PathBuf> {

@@ -16,10 +16,7 @@ use uuid::Uuid;
 
 use crate::{
     application::{
-        danmaku::{
-            DanmakuWriteError, atomic_write_danmaku_xml, danmaku_sidecar_path, fingerprint,
-            validate_danmaku_xml,
-        },
+        danmaku::{DanmakuWriteError, danmaku_sidecar_path, fingerprint, validate_danmaku_xml},
         fs_atomic::{AtomicWriteError, AtomicWriteOptions, write_file_atomically},
         plugin_protocol::{
             ALLOWED_SUBTITLE_FORMATS, HOST_ITEM_GET_METHOD, HOST_ITEM_LIST_METHOD,
@@ -183,36 +180,24 @@ impl LuxHostUserLifecycleBridge {
         Self { users, plugins }
     }
 
-    async fn project_user(&self, user: UserRecord) -> HostUserRecord {
-        let user_id = user.id.to_string();
-        let (expires_at, group_id) = if let Some(hexgate) = self.plugins.hexgate() {
-            let monitor = &hexgate.state().services.monitor;
-            let expires_at = monitor
-                .get_user_by_id(&user_id)
-                .await
-                .ok()
-                .flatten()
-                .and_then(|row| {
-                    if row.never_expires {
-                        None
-                    } else {
-                        row.expires_at
-                            .as_deref()
-                            .and_then(hexgate_db::parse_emby_account_expiry_end)
-                            .map(|dt| dt.timestamp())
-                    }
-                });
-            let group_id = monitor
-                .primary_group_id_for_user(&user_id)
-                .await
-                .ok()
-                .flatten();
-            (expires_at, group_id)
+    fn extract_emby_account_expiry_timestamp(row: &hexgate_db::EmbyUserAccountRow) -> Option<i64> {
+        if row.never_expires {
+            None
         } else {
-            (None, None)
-        };
+            row.expires_at
+                .as_deref()
+                .and_then(hexgate_db::parse_emby_account_expiry_end)
+                .map(|dt| dt.timestamp())
+        }
+    }
+
+    fn build_host_user_record(
+        user: UserRecord,
+        expires_at: Option<i64>,
+        group_id: Option<String>,
+    ) -> HostUserRecord {
         HostUserRecord {
-            id: user_id,
+            id: user.id.to_string(),
             username: user.username_normalized,
             display_name: user.display_name,
             role: if user.is_admin {
@@ -231,6 +216,27 @@ impl LuxHostUserLifecycleBridge {
             group_id,
             created_at: None,
         }
+    }
+
+    async fn project_user(&self, user: UserRecord) -> HostUserRecord {
+        let user_id = user.id.to_string();
+        let (expires_at, group_id) = if let Some(hexgate) = self.plugins.hexgate() {
+            let monitor = &hexgate.state().services.monitor;
+            let (account_result, group_result) = tokio::join!(
+                monitor.get_user_by_id(&user_id),
+                monitor.primary_group_id_for_user(&user_id),
+            );
+            let expires_at = account_result
+                .ok()
+                .flatten()
+                .as_ref()
+                .and_then(Self::extract_emby_account_expiry_timestamp);
+            let group_id = group_result.ok().flatten();
+            (expires_at, group_id)
+        } else {
+            (None, None)
+        };
+        Self::build_host_user_record(user, expires_at, group_id)
     }
 
     fn map_user_store_error(error: UserStoreError) -> PluginRpcError {
@@ -284,35 +290,46 @@ impl HostUserLifecycleBridge for LuxHostUserLifecycleBridge {
 
     fn list_users<'a>(&'a self, request: HostUsersListRequest) -> HostUserListFuture<'a> {
         Box::pin(async move {
-            let mut all_users = self
-                .users
-                .list_users()
-                .await
-                .map_err(Self::map_user_store_error)?;
-            if let Some(search) = request.search.as_deref() {
-                let needle = search.trim().to_ascii_lowercase();
-                if !needle.is_empty() {
-                    all_users.retain(|user| {
-                        user.username_normalized
-                            .to_ascii_lowercase()
-                            .contains(&needle)
-                            || user.display_name.to_ascii_lowercase().contains(&needle)
-                    });
-                }
-            }
-            let total = u64::try_from(all_users.len()).unwrap_or(u64::MAX);
             let limit = request.limit.unwrap_or(50).clamp(1, 200);
             let offset = request.offset;
-            let start = usize::try_from(offset).unwrap_or(usize::MAX);
-            let page_records: Vec<UserRecord> = all_users
+            let sql_offset = i64::try_from(offset).unwrap_or(i64::MAX);
+            let sql_limit = i64::from(limit);
+            let (page_records, total_rows) = self
+                .users
+                .list_users_paginated(request.search.as_deref(), sql_offset, sql_limit)
+                .await
+                .map_err(Self::map_user_store_error)?;
+            let total = u64::try_from(total_rows.max(0)).unwrap_or(0);
+            let (accounts_by_id, groups_by_id) = if !page_records.is_empty()
+                && let Some(hexgate) = self.plugins.hexgate()
+            {
+                let user_ids: Vec<String> = page_records
+                    .iter()
+                    .map(|record| record.id.to_string())
+                    .collect();
+                let monitor = &hexgate.state().services.monitor;
+                let (accounts_res, groups_res) = tokio::join!(
+                    monitor.get_users_by_ids(&user_ids),
+                    monitor.primary_group_ids_for_users(&user_ids),
+                );
+                (
+                    accounts_res.unwrap_or_default(),
+                    groups_res.unwrap_or_default(),
+                )
+            } else {
+                (HashMap::new(), HashMap::new())
+            };
+            let users = page_records
                 .into_iter()
-                .skip(start)
-                .take(limit as usize)
+                .map(|record| {
+                    let user_id = record.id.to_string();
+                    let expires_at = accounts_by_id
+                        .get(&user_id)
+                        .and_then(Self::extract_emby_account_expiry_timestamp);
+                    let group_id = groups_by_id.get(&user_id).cloned();
+                    Self::build_host_user_record(record, expires_at, group_id)
+                })
                 .collect();
-            let mut users = Vec::with_capacity(page_records.len());
-            for record in page_records {
-                users.push(self.project_user(record).await);
-            }
             Ok(HostUsersListResult {
                 users,
                 total,
@@ -1671,15 +1688,21 @@ impl PluginHostApiHandler {
         params: Value,
     ) -> Result<Value, PluginRpcError> {
         let request: HostSidecarWriteDanmakuRequest = parse_params(params)?;
-        let item_id = validate_id("itemId", &request.item_id)?;
-        let bytes = request.xml.as_bytes();
-        validate_danmaku_xml(bytes).map_err(|error| {
-            rpc_error("INVALID_PARAMS", format!("invalid danmaku XML: {error}"))
-        })?;
+        let item_id = validate_id("itemId", &request.item_id)?.to_owned();
+        let overwrite = request.overwrite;
+        let xml_bytes = request.xml.into_bytes();
+        let (bytes, digest) = tokio::task::spawn_blocking(move || {
+            validate_danmaku_xml(&xml_bytes)?;
+            let digest = fingerprint(&xml_bytes);
+            Ok::<_, crate::application::danmaku::DanmakuXmlError>((xml_bytes, digest))
+        })
+        .await
+        .map_err(|_| rpc_error("HOST_IO_ERROR", "danmaku XML validation task failed"))?
+        .map_err(|error| rpc_error("INVALID_PARAMS", format!("invalid danmaku XML: {error}")))?;
 
         let source = self
             .database
-            .plugin_host_primary_media_source(item_id)
+            .plugin_host_primary_media_source(&item_id)
             .await
             .map_err(|_| rpc_error("HOST_STORAGE_ERROR", "failed to resolve media source"))?
             .ok_or_else(|| {
@@ -1688,7 +1711,7 @@ impl PluginHostApiHandler {
 
         let write_target = crate::application::metadata_writeback::item_metadata_write_target(
             &self.database,
-            item_id,
+            &item_id,
         )
         .await
         .map_err(|_| {
@@ -1707,7 +1730,7 @@ impl PluginHostApiHandler {
             })?;
             let (abs, logical) = crate::application::metadata_paths::metadata_managed_danmaku_path(
                 metadata_root,
-                item_id,
+                &item_id,
                 &source.source_id,
             )
             .map_err(|_| rpc_error("HOST_UNSAFE_PATH", "danmaku metadata path is invalid"))?;
@@ -1725,7 +1748,7 @@ impl PluginHostApiHandler {
                 metadata_dir.as_deref().and_then(|root| {
                     crate::application::metadata_paths::metadata_managed_danmaku_path(
                         root,
-                        item_id,
+                        &item_id,
                         &source.source_id,
                     )
                     .ok()
@@ -1737,7 +1760,7 @@ impl PluginHostApiHandler {
             (abs, rel, mirror)
         };
 
-        atomic_write_danmaku_xml(&sidecar_abs, bytes, request.overwrite)
+        DanmakuWriteError::write_validated_xml(&sidecar_abs, &bytes, overwrite)
             .await
             .map_err(|error| match error {
                 DanmakuWriteError::AlreadyExists => rpc_error(
@@ -1763,10 +1786,9 @@ impl PluginHostApiHandler {
             .await
             .is_ok()
         {
-            let _ = atomic_write_danmaku_xml(&mirror_abs, bytes, true).await;
+            let _ = DanmakuWriteError::write_validated_xml(&mirror_abs, &bytes, true).await;
         }
 
-        let digest = fingerprint(bytes);
         let track_id = Uuid::now_v7().to_string();
         self.database
             .upsert_danmaku_track(NewDanmakuTrack {
@@ -1792,7 +1814,7 @@ impl PluginHostApiHandler {
         );
         to_result_value(HostSidecarWriteDanmakuResult {
             ok: true,
-            item_id: item_id.to_owned(),
+            item_id,
             media_source_id: source.source_id,
             bytes: bytes.len(),
         })
@@ -5179,6 +5201,58 @@ mod strm_and_metadata_host_api_tests {
             names.push(entry.file_name().to_string_lossy().into_owned());
         }
         assert_eq!(names, vec!["Movie.mkv".to_owned()]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn host_user_lifecycle_list_users_paginates_and_filters_in_storage()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempdir()?;
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: root.path().to_path_buf(),
+        };
+        let database = Database::connect(&config).await?;
+        let users = UserStore::new(database.clone())?;
+        users
+            .create_user("alice", "Alice Wonderland", "Str0ngPass!", false)
+            .await?;
+        users
+            .create_user("bob", "Bob Builder", "Str0ngPass!", false)
+            .await?;
+        users
+            .create_user("alicia", "Alicia Keys", "Str0ngPass!", false)
+            .await?;
+        let plugins =
+            crate::application::plugins::PluginService::new_without_login_background_worker_for_test(
+                database.clone(),
+                root.path().to_path_buf(),
+            );
+        let bridge = LuxHostUserLifecycleBridge::new(users, plugins);
+
+        let filtered = bridge
+            .list_users(HostUsersListRequest {
+                search: Some("ali".to_owned()),
+                offset: 0,
+                limit: Some(10),
+            })
+            .await
+            .expect("filtered user list must succeed");
+        assert_eq!(filtered.total, 2);
+        assert_eq!(filtered.users.len(), 2);
+
+        let paged = bridge
+            .list_users(HostUsersListRequest {
+                search: None,
+                offset: 1,
+                limit: Some(1),
+            })
+            .await
+            .expect("paged user list must succeed");
+        assert_eq!(paged.total, 3);
+        assert_eq!(paged.users.len(), 1);
+        assert_eq!(paged.offset, 1);
+        assert_eq!(paged.limit, 1);
         Ok(())
     }
 }

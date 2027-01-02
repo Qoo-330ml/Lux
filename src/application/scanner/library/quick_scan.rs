@@ -552,6 +552,111 @@ impl LibraryScanner {
         Ok(results)
     }
 
+    pub(in crate::application::scanner) async fn files_with_moved_entries_batch(
+        &self,
+        library_id_text: &str,
+        items: &[(&StoredLibraryRoot, &Path, &Path)],
+    ) -> Result<HashSet<(String, String)>, ScannerError> {
+        if items.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let mut owned_items = Vec::with_capacity(items.len());
+        for (root, root_path, path) in items {
+            let relative_path = path
+                .strip_prefix(root_path)
+                .map_err(|error| ScannerError::InvalidRelativePath(error.to_string()))?
+                .to_str()
+                .ok_or(ScannerError::NonUtf8Path)?
+                .to_owned();
+            owned_items.push((root.id.clone(), relative_path, (*path).to_owned()));
+        }
+        let candidates = tokio::task::spawn_blocking(move || {
+            let mut candidates = Vec::with_capacity(owned_items.len());
+            for (root_id, relative_path, path) in owned_items {
+                let metadata =
+                    std::fs::metadata(&path).map_err(|source| ScannerError::Io { path, source })?;
+                let (device, inode) = file_identity(&metadata);
+                if let (Some(device), Some(inode)) = (
+                    device.map(encode_file_identity_i64),
+                    inode.map(encode_file_identity_i64),
+                ) {
+                    candidates.push((root_id, device, inode, relative_path));
+                }
+            }
+            Ok::<_, ScannerError>(candidates)
+        })
+        .await
+        .map_err(|source| ScannerError::Io {
+            path: PathBuf::from("<moved-entry-stat-batch>"),
+            source: std::io::Error::other(source.to_string()),
+        })??;
+        if candidates.is_empty() {
+            return Ok(HashSet::new());
+        }
+        Ok(self
+            .database
+            .find_moved_entries_by_inodes_batch(library_id_text, &candidates)
+            .await?)
+    }
+
+    pub(in crate::application::scanner) async fn episode_paths_with_legacy_identities_batch(
+        &self,
+        items: &[(&StoredLibraryRoot, &Path, &Path)],
+    ) -> Result<HashSet<(String, String)>, ScannerError> {
+        if items.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let mut item_keys: Vec<(String, String, Vec<String>)> = Vec::with_capacity(items.len());
+        let mut all_keys: Vec<String> = Vec::with_capacity(items.len() * 3);
+        for (root, root_path, path) in items {
+            let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let Some(parsed) = parse_episode_filename(file_name) else {
+                continue;
+            };
+            let relative_path = path
+                .strip_prefix(root_path)
+                .map_err(|error| ScannerError::InvalidRelativePath(error.to_string()))?
+                .to_str()
+                .ok_or(ScannerError::NonUtf8Path)?
+                .to_owned();
+            let hierarchy = episode_hierarchy(&relative_path, &parsed);
+            let legacy_series = legacy_series_identity(root, &hierarchy);
+            let legacy_season = legacy_series
+                .as_deref()
+                .map(|identity| format!("{identity}:season:{}", hierarchy.season_number));
+            let legacy_episode = format!("episode:{}:{relative_path}", root.id);
+            let mut keys = Vec::with_capacity(3);
+            if let Some(series) = legacy_series {
+                all_keys.push(series.clone());
+                keys.push(series);
+            }
+            if let Some(season) = legacy_season {
+                all_keys.push(season.clone());
+                keys.push(season);
+            }
+            all_keys.push(legacy_episode.clone());
+            keys.push(legacy_episode);
+            item_keys.push((root.id.clone(), relative_path, keys));
+        }
+        if all_keys.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let matched_identities = self
+            .database
+            .find_legacy_episode_identities_batch(&all_keys)
+            .await?;
+        let mut matched_items = HashSet::new();
+        for (root_id, relative_path, keys) in item_keys {
+            if keys.iter().any(|key| matched_identities.contains(key)) {
+                matched_items.insert((root_id, relative_path));
+            }
+        }
+        Ok(matched_items)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::application::scanner) async fn file_has_moved_entry(
         &self,
         library_id_text: &str,
@@ -584,6 +689,7 @@ impl LibraryScanner {
             .is_some())
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::application::scanner) async fn episode_path_has_legacy_identity(
         &self,
         root: &StoredLibraryRoot,

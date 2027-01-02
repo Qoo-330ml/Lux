@@ -1,9 +1,6 @@
 import { defaultRangeExtractor, useWindowVirtualizer } from "@tanstack/react-virtual";
 import {
-  createContext,
   useCallback,
-  useContext,
-  useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -12,6 +9,12 @@ import {
   type ReactNode,
 } from "react";
 import type { MediaItem } from "../../lib/api/types";
+import {
+  LibraryGridKeepAliveContext,
+  type SetCardKeepAlive,
+} from "./libraryGridKeepAliveContext";
+
+export { useLibraryGridKeepAlive } from "./libraryGridKeepAliveContext";
 
 type LibraryGridProps = {
   items: MediaItem[];
@@ -20,25 +23,7 @@ type LibraryGridProps = {
   layoutKey?: string | number;
 };
 
-type SetCardKeepAlive = (itemId: string, pinned: boolean) => void;
-
-const LibraryGridKeepAliveContext = createContext<SetCardKeepAlive | null>(null);
-
 const PORTAL_OVERLAY_SELECTOR = '[role="dialog"], [role="alertdialog"], [role="menu"]';
-
-/**
- * Pins a virtualized card inside `LibraryGrid` while it owns an open portaled dialog or menu,
- * preventing viewport resizes or scrolling from unmounting the card and losing unsaved modal drafts.
- */
-export function useLibraryGridKeepAlive(itemId: string, pinned: boolean) {
-  const setKeepAlive = useContext(LibraryGridKeepAliveContext);
-
-  useEffect(() => {
-    if (!setKeepAlive || !pinned) return undefined;
-    setKeepAlive(itemId, true);
-    return () => setKeepAlive(itemId, false);
-  }, [itemId, pinned, setKeepAlive]);
-}
 
 export function LibraryGrid({ items, renderItem, layoutKey }: LibraryGridProps) {
   const gridRef = useRef<HTMLDivElement>(null);

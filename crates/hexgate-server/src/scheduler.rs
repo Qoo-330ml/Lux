@@ -12017,6 +12017,29 @@ pub(crate) async fn run_subscription_sweep(state: &AppState) -> usize {
         }
     };
 
+    // Bulk pre-load `media_items` and `wanted_items` for all eligible subscriptions up front
+    // to eliminate duplicate/N+1 DB reads across watch-activity ranking, followup gating, and sweeps.
+    let eligible_media_ids: Vec<i64> = subs
+        .iter()
+        .filter(|s| s.status == "active" || (s.status == "completed" && s.upgrade_enabled))
+        .map(|s| s.media_item_id)
+        .collect();
+    let eligible_sub_ids: Vec<i64> = subs
+        .iter()
+        .filter(|s| s.status == "active" || (s.status == "completed" && s.upgrade_enabled))
+        .map(|s| s.id)
+        .collect();
+    let preloaded_media_items = state
+        .store
+        .list_media_items_by_ids(&eligible_media_ids)
+        .await
+        .unwrap_or_default();
+    let mut preloaded_wanted_map = state
+        .store
+        .list_wanted_items_by_subscription_ids(&eligible_sub_ids)
+        .await
+        .unwrap_or_default();
+
     // ADR-056 Phase 5: Prioritize subscriptions that users are actively watching in Lux.
     if let Some(catalog) = state.host_catalog()
         && !subs.is_empty()
@@ -12026,7 +12049,7 @@ pub(crate) async fn run_subscription_sweep(state: &AppState) -> usize {
         for sub in &subs {
             if (sub.status == "active" || (sub.status == "completed" && sub.upgrade_enabled))
                 && !tmdb_by_media_item.contains_key(&sub.media_item_id)
-                && let Ok(Some(media)) = state.store.get_media_item(sub.media_item_id).await
+                && let Some(media) = preloaded_media_items.get(&sub.media_item_id)
                 && media.tmdb_id > 0
             {
                 tmdb_by_media_item.insert(sub.media_item_id, media.tmdb_id);
@@ -12071,12 +12094,11 @@ pub(crate) async fn run_subscription_sweep(state: &AppState) -> usize {
         };
 
         let part_followup_due = if !is_due && !upgrade_due && sub.status == "active" {
-            let pre_wanted = state
-                .store
-                .list_wanted_items(sub.id)
-                .await
-                .unwrap_or_default();
-            subscription_has_active_part_followup(state, &pre_wanted, now).await
+            let pre_wanted = preloaded_wanted_map
+                .get(&sub.id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            subscription_has_active_part_followup(state, pre_wanted, now).await
         } else {
             false
         };
@@ -12088,26 +12110,34 @@ pub(crate) async fn run_subscription_sweep(state: &AppState) -> usize {
         }
 
         // 3. Reconcile against Emby shadow (movies & TV via StoreEmbyShadowLookup) BEFORE gap/candidate eval.
-        if let Err(e) = state
+        let shadow_mutated = match state
             .subscription
             .reconcile_subscription_with_shadow(sub.id)
             .await
         {
-            warn!(
-                subscription_id = sub.id,
-                error = %e,
-                "subscription sweep reconcile_subscription_with_shadow failed"
-            );
-        }
+            Ok(rep) => rep.created_units > 0 || rep.updated_units > 0,
+            Err(e) => {
+                warn!(
+                    subscription_id = sub.id,
+                    error = %e,
+                    "subscription sweep reconcile_subscription_with_shadow failed"
+                );
+                false
+            }
+        };
 
-        let Ok(Some(media)) = state.store.get_media_item(sub.media_item_id).await else {
+        let Some(media) = preloaded_media_items.get(&sub.media_item_id).cloned() else {
             continue;
         };
-        let wanted = state
-            .store
-            .list_wanted_items(sub.id)
-            .await
-            .unwrap_or_default();
+        let wanted = if shadow_mutated {
+            state
+                .store
+                .list_wanted_items(sub.id)
+                .await
+                .unwrap_or_default()
+        } else {
+            preloaded_wanted_map.remove(&sub.id).unwrap_or_default()
+        };
 
         // Keep schedule obligations / movie release phases up to date.
         let seasons = state
@@ -12198,12 +12228,19 @@ pub(crate) async fn run_subscription_sweep(state: &AppState) -> usize {
             }
         };
 
+        type SourceSearchTask = (usize, usize, Arc<dyn ResourceSource>, bool, Option<i32>);
+        type SourceSearchResult = (
+            usize,
+            usize,
+            String,
+            String,
+            bool,
+            Option<Vec<CandidateInput>>,
+        );
+        // Parallelize independent (source, season) searches with bounded concurrency (4) while
+        // preserving deterministic `ordered_sources` + HexPool precedence when merging results.
+        let mut search_tasks: Vec<SourceSearchTask> = Vec::new();
         for (src_idx, src) in ordered_sources.iter().enumerate() {
-            if allow_hexpool && !hexpool_searched && hp_pos.is_some_and(|p| p <= src_idx) {
-                hexpool_searched = true;
-                let hp_items = search_hexpool_candidates_for_media(&cfg, &media).await;
-                push_hexpool(hp_items, &mut candidates, &mut seen_fps, &mut to_persist);
-            }
             let is_pt = is_pt_source_kind(src.kind());
             if is_pt {
                 if !allow_pt {
@@ -12212,64 +12249,116 @@ pub(crate) async fn run_subscription_sweep(state: &AppState) -> usize {
             } else {
                 has_non_pt_source = true;
             }
+            for (season_idx, season) in distinct_seasons.iter().enumerate() {
+                search_tasks.push((src_idx, season_idx, Arc::clone(src), is_pt, *season));
+            }
+        }
 
-            for season in &distinct_seasons {
-                let query = SearchQuery {
-                    keyword: media.title.clone(),
-                    tmdb_id: (media.tmdb_id > 0).then_some(media.tmdb_id),
-                    imdb_id: (!media.imdb_id.trim().is_empty()).then_some(media.imdb_id.clone()),
-                    media_type: media.kind.clone(),
-                    season: *season,
-                    episode: None,
-                };
-                match tokio::time::timeout(SOURCE_FETCH_TIMEOUT, src.search(&query)).await {
-                    Ok(Ok(found)) => {
-                        // Only mark queried on an actual successful search response so timeouts
-                        // or transient errors never burn one-shot `initial_then_rss` budgets.
-                        if is_pt {
-                            queried_pt = true;
-                        } else {
-                            queried_non_pt = true;
-                        }
-                        for mut c in found {
-                            if c.source_instance_id.trim().is_empty() {
-                                c.source_instance_id = src.id().to_owned();
-                            }
-                            let row = candidate_input_to_persisted_row(
-                                src.id(),
-                                src.kind(),
-                                &media,
-                                &c,
-                                now,
-                            );
-                            let fp = if !c.fingerprint.trim().is_empty() {
-                                c.fingerprint.clone()
-                            } else {
-                                row.fingerprint.clone()
+        let media_for_search = &media;
+        let source_search_fut = async {
+            use futures_util::StreamExt as _;
+            use futures_util::stream::FuturesUnordered;
+            let mut pending = std::collections::VecDeque::from(search_tasks);
+            let mut in_flight = FuturesUnordered::new();
+            let mut results: Vec<SourceSearchResult> = Vec::with_capacity(pending.len());
+            loop {
+                while in_flight.len() < 4 {
+                    let Some((src_idx, season_idx, src, is_pt, season)) = pending.pop_front()
+                    else {
+                        break;
+                    };
+                    let query = SearchQuery {
+                        keyword: media_for_search.title.clone(),
+                        tmdb_id: (media_for_search.tmdb_id > 0).then_some(media_for_search.tmdb_id),
+                        imdb_id: (!media_for_search.imdb_id.trim().is_empty())
+                            .then_some(media_for_search.imdb_id.clone()),
+                        media_type: media_for_search.kind.clone(),
+                        season,
+                        episode: None,
+                    };
+                    in_flight.push(async move {
+                        let found =
+                            match tokio::time::timeout(SOURCE_FETCH_TIMEOUT, src.search(&query))
+                                .await
+                            {
+                                Ok(Ok(found)) => Some(found),
+                                Ok(Err(e)) => {
+                                    warn!(source = src.id(), ?season, error = %e, "subscription source search failed");
+                                    None
+                                }
+                                Err(_) => {
+                                    warn!(
+                                        source = src.id(),
+                                        ?season,
+                                        timeout_secs = SOURCE_FETCH_TIMEOUT.as_secs(),
+                                        "subscription source search timed out"
+                                    );
+                                    None
+                                }
                             };
-                            if seen_fps.insert(fp) {
-                                candidates.push(c);
-                                to_persist.push(row);
-                            }
-                        }
-                    }
-                    Ok(Err(e)) => {
-                        warn!(source = src.id(), ?season, error = %e, "subscription source search failed");
-                    }
-                    Err(_) => {
-                        warn!(
-                            source = src.id(),
-                            ?season,
-                            timeout_secs = SOURCE_FETCH_TIMEOUT.as_secs(),
-                            "subscription source search timed out"
-                        );
-                    }
+                        (
+                            src_idx,
+                            season_idx,
+                            src.id().to_owned(),
+                            src.kind().to_owned(),
+                            is_pt,
+                            found,
+                        )
+                    });
+                }
+                let Some(item) = in_flight.next().await else {
+                    break;
+                };
+                results.push(item);
+            }
+            results.sort_by_key(|(src_idx, season_idx, ..)| (*src_idx, *season_idx));
+            results
+        };
+        let hexpool_fut = async {
+            if allow_hexpool {
+                Some(search_hexpool_candidates_for_media(&cfg, &media).await)
+            } else {
+                None
+            }
+        };
+        let (search_results, mut hp_items_opt) = tokio::join!(source_search_fut, hexpool_fut);
+
+        for (src_idx, _season_idx, src_id, src_kind, is_pt, found_opt) in search_results {
+            if !hexpool_searched
+                && hp_pos.is_some_and(|p| p <= src_idx)
+                && let Some(hp_items) = hp_items_opt.take()
+            {
+                hexpool_searched = true;
+                push_hexpool(hp_items, &mut candidates, &mut seen_fps, &mut to_persist);
+            }
+            let Some(found) = found_opt else {
+                continue;
+            };
+            // Only mark queried on an actual successful search response so timeouts
+            // or transient errors never burn one-shot `initial_then_rss` budgets.
+            if is_pt {
+                queried_pt = true;
+            } else {
+                queried_non_pt = true;
+            }
+            for mut c in found {
+                if c.source_instance_id.trim().is_empty() {
+                    c.source_instance_id = src_id.clone();
+                }
+                let row = candidate_input_to_persisted_row(&src_id, &src_kind, &media, &c, now);
+                let fp = if !c.fingerprint.trim().is_empty() {
+                    c.fingerprint.clone()
+                } else {
+                    row.fingerprint.clone()
+                };
+                if seen_fps.insert(fp) {
+                    candidates.push(c);
+                    to_persist.push(row);
                 }
             }
         }
 
-        if allow_hexpool && !hexpool_searched {
-            let hp_items = search_hexpool_candidates_for_media(&cfg, &media).await;
+        if !hexpool_searched && let Some(hp_items) = hp_items_opt.take() {
             push_hexpool(hp_items, &mut candidates, &mut seen_fps, &mut to_persist);
         }
 
@@ -13832,6 +13921,7 @@ pub(crate) async fn run_poll_all_source_feeds(state: &AppState) -> SourceFeedPol
     let mut collected_items: Vec<(String, String, SourceItem)> = Vec::new();
     let mut candidate_rows: Vec<ResourceCandidateRow> = Vec::new();
 
+    let mut poll_tasks: Vec<(String, Arc<dyn ResourceSource>, i64)> = Vec::new();
     for src in feed_sources {
         let src_id_lower = src.id().trim().to_ascii_lowercase();
         if !demanded_source_ids.contains(&src_id_lower) {
@@ -13842,14 +13932,47 @@ pub(crate) async fn run_poll_all_source_feeds(state: &AppState) -> SourceFeedPol
             .get(&src_id_lower)
             .copied()
             .unwrap_or(global_since_unix);
-        match tokio::time::timeout(SOURCE_FETCH_TIMEOUT, src.fetch_feed(src_since, 60)).await {
+        poll_tasks.push((src_id_lower, src, src_since));
+    }
+
+    let feed_results = {
+        use futures_util::StreamExt as _;
+        use futures_util::stream::FuturesUnordered;
+        let mut pending = std::collections::VecDeque::from(poll_tasks);
+        let mut in_flight = FuturesUnordered::new();
+        let mut out = Vec::with_capacity(pending.len());
+        loop {
+            while in_flight.len() < 6 {
+                let Some((src_id_lower, src, src_since)) = pending.pop_front() else {
+                    break;
+                };
+                in_flight.push(async move {
+                    let outcome =
+                        tokio::time::timeout(SOURCE_FETCH_TIMEOUT, src.fetch_feed(src_since, 60))
+                            .await;
+                    (
+                        src_id_lower,
+                        src.id().to_owned(),
+                        src.kind().to_owned(),
+                        outcome,
+                    )
+                });
+            }
+            let Some(item) = in_flight.next().await else {
+                break;
+            };
+            out.push(item);
+        }
+        out
+    };
+
+    for (src_id_lower, src_id, src_kind, outcome) in feed_results {
+        match outcome {
             Ok(Ok(resp)) => {
                 summary.polled_sources += 1;
                 summary.received_items += resp.items.len();
                 summary.warnings.extend(resp.warnings);
-                per_source_poll_unix.insert(src_id_lower.clone(), now_unix);
-                let src_id = src.id().to_owned();
-                let src_kind = src.kind().to_owned();
+                per_source_poll_unix.insert(src_id_lower, now_unix);
                 for item in resp.items {
                     if let Some(row) = source_item_to_candidate_row(&src_id, &src_kind, &item, now)
                     {
@@ -13862,20 +13985,18 @@ pub(crate) async fn run_poll_all_source_feeds(state: &AppState) -> SourceFeedPol
                 summary.skipped_sources += 1;
             }
             Ok(Err(e)) => {
-                summary.warnings.push(format!(
-                    "源 {} ({}) Feed 拉取失败: {e}",
-                    src.id(),
-                    src.kind()
-                ));
+                summary
+                    .warnings
+                    .push(format!("源 {} ({}) Feed 拉取失败: {e}", src_id, src_kind));
             }
             Err(_) => {
                 let msg = format!(
                     "源 {} ({}) Feed 拉取超时 ({}s)",
-                    src.id(),
-                    src.kind(),
+                    src_id,
+                    src_kind,
                     SOURCE_FETCH_TIMEOUT.as_secs()
                 );
-                warn!(source = src.id(), kind = src.kind(), "{}", msg);
+                warn!(source = %src_id, kind = %src_kind, "{}", msg);
                 summary.warnings.push(msg);
             }
         }
@@ -14480,6 +14601,7 @@ async fn cleanup_caches_and_strm_for_purged_deletion(
     // 1. Clean `path_pickcode` and `files` by BOTH path and pick_code(s), and evict 115 direct-link cache.
     if !norm_path.is_empty() && norm_path != "/" {
         let _ = state.store.delete_path_pickcode_by_path(&norm_path).await;
+        state.invalidate_path_pickcode_cache(Some(&norm_path));
         if let Some(trimmed) = norm_path.strip_prefix('/')
             && !trimmed.is_empty()
         {

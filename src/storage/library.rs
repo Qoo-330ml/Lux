@@ -234,7 +234,7 @@ impl Database {
                  FROM person_index_item_state WHERE item_id = ?",
             )
             .bind(item_id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
         Ok(row.is_some_and(|row| {
@@ -255,7 +255,7 @@ impl Database {
              ORDER BY position",
         )
         .bind(library_id)
-        .fetch_all(&self.pool)
+        .fetch_all(self.read_pool())
         .await
         .map_err(self.sqlx_err())
     }
@@ -282,7 +282,7 @@ impl Database {
              WHERE system_kind IS NULL AND deletion_state = 'ACTIVE'
              ORDER BY name, id",
                 )
-                .fetch_all(&self.pool)
+                .fetch_all(self.read_pool())
                 .await
                 .map_err(self.sqlx_err())?;
         let library_ids = rows.iter().map(|row| row.id.clone()).collect::<Vec<_>>();
@@ -313,7 +313,7 @@ impl Database {
                    AND l.deletion_state = 'ACTIVE'
                  ORDER BY l.name, l.id, r.canonical_path, r.id",
             )
-            .fetch_all(&self.pool)
+            .fetch_all(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
         let mut identities = Vec::<StoredLibraryIdentity>::new();
@@ -351,7 +351,7 @@ impl Database {
              FROM libraries WHERE id = ? AND deletion_state = 'ACTIVE'",
             )
             .bind(id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
         let Some(row) = row else {
@@ -461,7 +461,7 @@ impl Database {
              FROM library_cover_jobs WHERE id = ?",
         )
         .bind(id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.read_pool())
         .await
         .map_err(self.sqlx_err())?
         .map(stored_library_cover_job)
@@ -497,7 +497,7 @@ impl Database {
             .bind(offset.max(0))
         };
         query
-            .fetch_all(&self.pool)
+            .fetch_all(self.read_pool())
             .await
             .map_err(self.sqlx_err())?
             .into_iter()
@@ -513,7 +513,7 @@ impl Database {
             "SELECT id FROM library_cover_jobs
              WHERE status IN ('PENDING', 'RUNNING') ORDER BY created_at, id LIMIT 10000",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(self.read_pool())
         .await
         .map_err(self.sqlx_err())
     }
@@ -529,7 +529,7 @@ impl Database {
              ) THEN 1 ELSE 0 END",
         )
         .bind(library_id)
-        .fetch_one(&self.pool)
+        .fetch_one(self.read_pool())
         .await
         .map(|value: i64| value != 0)
         .map_err(self.sqlx_err())
@@ -934,7 +934,7 @@ impl Database {
             "SELECT CASE WHEN EXISTS(SELECT 1 FROM libraries WHERE id = ?) THEN 1 ELSE 0 END",
         )
         .bind(library_id)
-        .fetch_one(&self.pool)
+        .fetch_one(self.read_pool())
         .await
         .map(|value: i64| value != 0)
         .map_err(self.sqlx_err())

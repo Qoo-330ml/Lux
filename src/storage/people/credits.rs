@@ -997,6 +997,7 @@ impl Database {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) async fn clear_person_credits(&self, item_id: &str) -> Result<u64, StorageError> {
         let _metadata_write_guard = if self.is_sqlite() {
             Some(
@@ -1046,6 +1047,98 @@ impl Database {
             .map_err(self.sqlx_err())?;
         transaction.commit().await.map_err(self.sqlx_err())?;
         Ok(links_deleted.saturating_add(legacy_deleted))
+    }
+
+    /// Batched variant of [`Self::clear_person_credits`] that clears normalized links, item
+    /// mappings, legacy credits, and person-index states for a page of items in one transaction.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn clear_person_credits_batch(
+        &self,
+        item_ids: &[String],
+    ) -> Result<u64, StorageError> {
+        if item_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut unique_ids = item_ids.to_vec();
+        unique_ids.sort_unstable();
+        unique_ids.dedup();
+
+        let _metadata_write_guard = if self.is_sqlite() {
+            Some(
+                super::super::acquire_write_lock_without_outbox_signal(
+                    &self.metadata_write_lock,
+                    "person_credits_metadata_write",
+                )
+                .await,
+            )
+        } else {
+            None
+        };
+        let _write_guard = super::super::acquire_write_lock_without_outbox_signal(
+            &self.person_credits_write_lock,
+            "person_credits",
+        )
+        .await;
+        let mut transaction = self.begin_metadata_write_transaction().await?;
+        let mut total_deleted = 0_u64;
+        for chunk in unique_ids.chunks(crate::storage::sql_helpers::DEFAULT_SQL_IN_CHUNK_SIZE) {
+            let placeholders = sql_placeholders(chunk.len());
+            let links_sql = format!(
+                "DELETE FROM person_credit_links
+                 WHERE item_seq IN (
+                     SELECT item_seq FROM person_credit_items WHERE item_id IN ({placeholders})
+                 )"
+            );
+            let mut links_stmt = self.query_dynamic(sqlx::AssertSqlSafe(links_sql));
+            for id in chunk {
+                links_stmt = links_stmt.bind(id);
+            }
+            let links_deleted = links_stmt
+                .execute(&mut *transaction)
+                .await
+                .map_err(self.sqlx_err())?
+                .rows_affected();
+
+            let items_sql =
+                format!("DELETE FROM person_credit_items WHERE item_id IN ({placeholders})");
+            let mut items_stmt = self.query_dynamic(sqlx::AssertSqlSafe(items_sql));
+            for id in chunk {
+                items_stmt = items_stmt.bind(id);
+            }
+            items_stmt
+                .execute(&mut *transaction)
+                .await
+                .map_err(self.sqlx_err())?;
+
+            let legacy_sql =
+                format!("DELETE FROM person_credits WHERE item_id IN ({placeholders})");
+            let mut legacy_stmt = self.query_dynamic(sqlx::AssertSqlSafe(legacy_sql));
+            for id in chunk {
+                legacy_stmt = legacy_stmt.bind(id);
+            }
+            let legacy_deleted = legacy_stmt
+                .execute(&mut *transaction)
+                .await
+                .map_err(self.sqlx_err())?
+                .rows_affected();
+
+            let state_sql =
+                format!("DELETE FROM person_index_item_state WHERE item_id IN ({placeholders})");
+            let mut state_stmt = self.query_dynamic(sqlx::AssertSqlSafe(state_sql));
+            for id in chunk {
+                state_stmt = state_stmt.bind(id);
+            }
+            state_stmt
+                .execute(&mut *transaction)
+                .await
+                .map_err(self.sqlx_err())?;
+
+            total_deleted = total_deleted
+                .saturating_add(links_deleted)
+                .saturating_add(legacy_deleted);
+        }
+        transaction.commit().await.map_err(self.sqlx_err())?;
+        Ok(total_deleted)
     }
 }
 

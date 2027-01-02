@@ -53,7 +53,8 @@ async fn explain(
 /// hardcoded index list, so the migrated schema and the repaired schema used to differ. The list
 /// below is the repaired schema, which is what a new install keeps. `docs/INDEX-AUDIT.md` records
 /// the three indexes that only survive because of the repair and the owner decision they need.
-const EXPECTED_MEDIA_ITEM_INDEXES: [&str; 20] = [
+const EXPECTED_MEDIA_ITEM_INDEXES: [&str; 21] = [
+    "idx_media_items_episode_premiere",
     "idx_media_items_home_unavailable_series",
     "idx_media_items_identity_key",
     "idx_media_items_identity_merge_title",

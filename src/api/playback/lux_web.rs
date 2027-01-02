@@ -2040,12 +2040,14 @@ pub(in super::super) fn client_user_agent(headers: &HeaderMap) -> Option<&str> {
 }
 
 pub(in super::super) async fn lux_web_playback_event(
-    WebCsrfUser(user): WebCsrfUser,
+    WebCsrfAuth(auth): WebCsrfAuth,
     headers: HeaderMap,
     Path(session_id): Path<String>,
     State(state): State<ReadyAppState>,
     Json(request): Json<WebPlaybackEventRequest>,
 ) -> JsonResult {
+    let user = auth.user;
+    let remote_ip = auth.client_ip.map(|ip| ip.to_string());
     if request.event_id.is_empty()
         || request.sequence < 0
         || request.position_ticks < 0
@@ -2164,7 +2166,7 @@ pub(in super::super) async fn lux_web_playback_event(
     let mut admission_renewed_in_record = false;
     if claim == WebPlaybackEventClaim::Accepted {
         let database = state.database();
-        let (previous_session, remote_ip, identity, (played_percent, resume_min_ticks)) = tokio::try_join!(
+        let (previous_session, identity, (played_percent, resume_min_ticks)) = tokio::try_join!(
             async {
                 state
                     .playback_progress()
@@ -2172,7 +2174,6 @@ pub(in super::super) async fn lux_web_playback_event(
                     .await
                     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
             },
-            async { Ok::<_, StatusCode>(request_client_ip(&headers, &state).await) },
             resolve_web_playback_client_identity(&headers, &state),
             async {
                 database
@@ -2616,12 +2617,14 @@ pub(in super::super) struct LuxProgressRequest {
 }
 
 pub(in super::super) async fn lux_post_progress(
-    WebCsrfUser(user): WebCsrfUser,
+    WebCsrfAuth(auth): WebCsrfAuth,
     headers: HeaderMap,
     Path(item_id): Path<String>,
     State(state): State<ReadyAppState>,
     Json(request): Json<LuxProgressRequest>,
 ) -> ApiResult<StatusCode> {
+    let user = auth.user;
+    let remote_ip = auth.client_ip.map(|ip| ip.to_string());
     if request.position_ticks < 0 || request.duration_ticks.is_some_and(|duration| duration < 0) {
         return Err(StatusCode::BAD_REQUEST.into());
     }
@@ -2642,7 +2645,7 @@ pub(in super::super) async fn lux_post_progress(
     let user_id = user.id.to_string();
     let play_session_id = format!("lux-web:{user_id}:{item_id}");
     let playback_state = request.state;
-    let (previous_session, remote_ip, identity, (played_percent, resume_min_ticks)) = tokio::try_join!(
+    let (previous_session, identity, (played_percent, resume_min_ticks)) = tokio::try_join!(
         async {
             state
                 .playback_progress()
@@ -2650,7 +2653,6 @@ pub(in super::super) async fn lux_post_progress(
                 .await
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
         },
-        async { Ok::<_, StatusCode>(request_client_ip(&headers, &state).await) },
         resolve_web_playback_client_identity(&headers, &state),
         async {
             database

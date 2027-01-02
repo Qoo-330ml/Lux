@@ -84,6 +84,7 @@ describe("admin realtime events", () => {
     act(() => socket().message({ type: "ready", version: 1 }));
     act(() => vi.advanceTimersByTime(250));
     expect(invalidate.mock.calls.map(([options]) => options)).toEqual([
+      { queryKey: ["admin", "plugins", "ui-mounts"], exact: true },
       { queryKey: ["admin", "metadata-jobs", "all", "base"], exact: true },
       { queryKey: ["admin", "logs"], exact: true },
     ]);
@@ -106,7 +107,7 @@ describe("admin realtime events", () => {
 
     act(() => socket().ready());
     act(() => vi.advanceTimersByTime(250));
-    expect(invalidate).toHaveBeenCalledTimes(2);
+    expect(invalidate).toHaveBeenCalledTimes(3);
 
     invalidate.mockClear();
     act(() => socket().serverClose(1006));
@@ -116,6 +117,7 @@ describe("admin realtime events", () => {
     act(() => socket().ready());
     act(() => vi.advanceTimersByTime(250));
     expect(invalidate.mock.calls.map(([options]) => options)).toEqual([
+      { queryKey: ["admin", "plugins", "ui-mounts"], exact: true },
       { queryKey: ["admin", "metadata-jobs", "all", "base"], exact: true },
       { queryKey: ["admin", "logs"], exact: true },
     ]);
@@ -266,6 +268,8 @@ describe("admin realtime events", () => {
     expect(invalidate.mock.calls.map(([options]) => options)).toEqual([
       { queryKey: ["admin", "metadata-jobs", "all", "base"], exact: true },
       { queryKey: ["admin", "logs"], exact: true },
+      { queryKey: ["admin", "plugins", "ui-mounts"], exact: true },
+      { queryKey: ["libraries"], exact: true },
     ]);
 
     // Leaving the console and coming back sweeps again: frames that arrived while it was
@@ -276,7 +280,7 @@ describe("admin realtime events", () => {
     renderTree(true);
     await act(async () => await Promise.resolve());
     act(() => vi.advanceTimersByTime(250));
-    expect(invalidate).toHaveBeenCalledTimes(2);
+    expect(invalidate).toHaveBeenCalledTimes(4);
   });
 
   it("marks an unmounted query stale so the next mount refetches it (LUX-898)", async () => {

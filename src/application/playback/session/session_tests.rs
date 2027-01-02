@@ -2,8 +2,8 @@ use std::{os::unix::fs::PermissionsExt, path::Path, sync::Arc};
 
 use super::{
     EMBY_DIRECT_STREAM_TTL_SECONDS, PlaybackAssetAdmission, PlaybackResourceUserState,
-    ResourceSigner, SessionStartLocks, apply_server_capabilities, emby_hls_start_key,
-    unix_timestamp,
+    ResourceSigner, SessionStartLocks, WebPlaybackSessionCaches, apply_server_capabilities,
+    emby_hls_start_key, unix_timestamp,
 };
 use crate::{
     application::{
@@ -676,6 +676,7 @@ async fn stopping_a_session_revokes_its_playback_tokens() -> Result<(), Box<dyn 
         start_locks: SessionStartLocks::default(),
         cleanup: Default::default(),
         ip_cidr_cache: Arc::new(crate::auth::cache::ParsedIpCidrCache::default()),
+        caches: WebPlaybackSessionCaches::default(),
     };
     service.stop("session-a", &owner_id).await?;
 
@@ -768,6 +769,7 @@ async fn hls_resource_authorization_reads_the_session_row_once()
         start_locks: SessionStartLocks::default(),
         cleanup: Default::default(),
         ip_cidr_cache: Arc::new(crate::auth::cache::ParsedIpCidrCache::default()),
+        caches: WebPlaybackSessionCaches::default(),
     };
 
     let resource = "hls:index.m3u8";
@@ -857,6 +859,7 @@ async fn asset_admission_fixture(
         start_locks: SessionStartLocks::default(),
         cleanup: Default::default(),
         ip_cidr_cache: Arc::new(crate::auth::cache::ParsedIpCidrCache::default()),
+        caches: WebPlaybackSessionCaches::default(),
     };
     Ok((temp_dir, database, service, user_id))
 }
@@ -1285,6 +1288,7 @@ async fn stop_refuses_sessions_owned_by_another_user() -> Result<(), Box<dyn std
         start_locks: SessionStartLocks::default(),
         cleanup: Default::default(),
         ip_cidr_cache: Arc::new(crate::auth::cache::ParsedIpCidrCache::default()),
+        caches: WebPlaybackSessionCaches::default(),
     };
     let owner_id = owner.id.to_string();
     service
@@ -1354,6 +1358,7 @@ async fn stats_are_scoped_to_the_owning_user_and_live_sessions()
         start_locks: SessionStartLocks::default(),
         cleanup: Default::default(),
         ip_cidr_cache: Arc::new(crate::auth::cache::ParsedIpCidrCache::default()),
+        caches: WebPlaybackSessionCaches::default(),
     };
     let owner_id = owner.id.to_string();
     let now = unix_timestamp();
@@ -1447,6 +1452,7 @@ async fn admin_transcoding_listing_costs_one_statement_regardless_of_session_cou
         start_locks: SessionStartLocks::default(),
         cleanup: Default::default(),
         ip_cidr_cache: Arc::new(crate::auth::cache::ParsedIpCidrCache::default()),
+        caches: WebPlaybackSessionCaches::default(),
     };
     let owner_id = owner.id.to_string();
     let now = unix_timestamp();
@@ -1655,6 +1661,7 @@ async fn stopped_events_release_server_hls_resources() -> Result<(), Box<dyn std
         start_locks: SessionStartLocks::default(),
         cleanup: Default::default(),
         ip_cidr_cache: Arc::new(crate::auth::cache::ParsedIpCidrCache::default()),
+        caches: WebPlaybackSessionCaches::default(),
     };
     let user_id = user.id.to_string();
     service
@@ -1758,6 +1765,7 @@ async fn failed_hls_manifest_stops_session_and_removes_resources()
         start_locks: SessionStartLocks::default(),
         cleanup: Default::default(),
         ip_cidr_cache: Arc::new(crate::auth::cache::ParsedIpCidrCache::default()),
+        caches: WebPlaybackSessionCaches::default(),
     };
     let user_id = user.id.to_string();
     let now = unix_timestamp();
@@ -1889,6 +1897,7 @@ while :; do sleep 1; done
         start_locks: SessionStartLocks::default(),
         cleanup: Default::default(),
         ip_cidr_cache: Arc::new(crate::auth::cache::ParsedIpCidrCache::default()),
+        caches: WebPlaybackSessionCaches::default(),
     };
     let user_id = user.id.to_string();
 
@@ -1979,6 +1988,7 @@ async fn failed_emby_segment_restart_stops_session_and_removes_resources()
         start_locks: SessionStartLocks::default(),
         cleanup: Default::default(),
         ip_cidr_cache: Arc::new(crate::auth::cache::ParsedIpCidrCache::default()),
+        caches: WebPlaybackSessionCaches::default(),
     };
     let user_id = user.id.to_string();
     let created = service
@@ -2074,6 +2084,7 @@ async fn emby_hls_offer_replaces_an_active_session_only_when_the_new_asset_start
         start_locks: SessionStartLocks::default(),
         cleanup: Default::default(),
         ip_cidr_cache: Arc::new(crate::auth::cache::ParsedIpCidrCache::default()),
+        caches: WebPlaybackSessionCaches::default(),
     };
     let user_id = user.id.to_string();
     let capabilities = PlaybackCapabilities {
@@ -2438,13 +2449,15 @@ async fn playback_access_rules_use_single_blacklist_query_and_cached_cidr()
     .execute(database.pool())
     .await?;
 
+    let ip_cidr_cache = Arc::new(crate::auth::cache::ParsedIpCidrCache::default());
     let service = WebPlaybackSessionService {
         database: database.clone(),
         signer: Arc::new(ResourceSigner::random()),
         hls: HlsManager::new_for_tests(config.config_dir.clone(), "/usr/bin/false".to_owned()),
         start_locks: SessionStartLocks::default(),
         cleanup: Default::default(),
-        ip_cidr_cache: Arc::new(crate::auth::cache::ParsedIpCidrCache::default()),
+        caches: WebPlaybackSessionCaches::with_parsed_cidrs(Arc::clone(&ip_cidr_cache)),
+        ip_cidr_cache,
     };
     let expires_at = now + 60;
     let signature = service
@@ -2467,12 +2480,19 @@ async fn playback_access_rules_use_single_blacklist_query_and_cached_cidr()
     );
     assert_eq!(service.ip_cidr_cache.len(), 1);
 
-    // Repeating with another non-matching IP reuses the cached parsed CIDR.
+    // Repeating with another non-matching IP hits the epoch-gated resource cache (0 DB queries)
+    // and still evaluates the live IP against the cached parsed CIDR.
+    database.reset_query_count();
     let verified =
         service.verify_resource_signature("acl-session", "direct", expires_at, &signature)?;
     service
         .authorize_verified_resource_with_ip(verified, Some("198.51.100.11".parse()?))
         .await?;
+    assert_eq!(
+        database.query_count(),
+        0,
+        "warm resource context cache should avoid redundant DB round-trips"
+    );
     assert_eq!(service.ip_cidr_cache.len(), 1);
 
     // A matching IP stops the session immediately and returns NotActive (410).
@@ -2528,6 +2548,7 @@ async fn resource_authorization_reflects_live_demotion_disable_and_policy_revoca
         start_locks: SessionStartLocks::default(),
         cleanup: Default::default(),
         ip_cidr_cache: Arc::new(crate::auth::cache::ParsedIpCidrCache::default()),
+        caches: WebPlaybackSessionCaches::default(),
     };
     let expires_at = now + 60;
     let signature = service
@@ -2540,6 +2561,7 @@ async fn resource_authorization_reflects_live_demotion_disable_and_policy_revoca
         .bind(&user_id)
         .execute(database.pool())
         .await?;
+    database.auth_cache().invalidate_users();
     let verified = service.verify_resource_signature(
         "live-user-session",
         "hls:index.m3u8",
@@ -2563,6 +2585,7 @@ async fn resource_authorization_reflects_live_demotion_disable_and_policy_revoca
         .bind(&user_id)
         .execute(database.pool())
         .await?;
+    database.auth_cache().invalidate_users();
     let verified = service.verify_resource_signature(
         "live-user-session",
         "hls:index.m3u8",
@@ -2583,6 +2606,7 @@ async fn resource_authorization_reflects_live_demotion_disable_and_policy_revoca
         .bind(&user_id)
         .execute(database.pool())
         .await?;
+    database.auth_cache().invalidate_users();
     let verified = service.verify_resource_signature(
         "live-user-session",
         "hls:index.m3u8",

@@ -11,8 +11,8 @@ use hexgate_core::{
     StorageDriver, VfsFile, VfsKind, normalize_cloud_path,
 };
 use hexgate_db::{
-    DownloadEpisodePlanRow, MediaPipelineJobRow, OrganizerRecordRow, RemoteFileCacheRow,
-    ShareTransferOriginalNameRow, ShareTransferSnapshotRow, Store,
+    DownloadEpisodePlanRow, MediaPipelineJobRow, OrganizerRecordRow, OrganizerResultCommitItem,
+    RemoteFileCacheRow, ShareTransferOriginalNameRow, ShareTransferSnapshotRow, Store,
     normalize_organizer_correction_title,
 };
 use serde::{Deserialize, Serialize};
@@ -1607,12 +1607,12 @@ impl OrganizerEngine {
                         }
                     }
                 }
+                const OVERWRITE_DELETE_BATCH_SIZE: usize = 50;
                 if !fatal_aborted && !report.cancelled {
+                    let mut eligible_in_place: Vec<(usize, String)> =
+                        Vec::with_capacity(in_place_renamed.len());
+                    let mut overwrite_pairs: Vec<(usize, String, String)> = Vec::new();
                     for (idx, dst_dir_id) in in_place_renamed {
-                        if is_cancelled(cancel_ref) {
-                            report.cancelled = true;
-                            break;
-                        }
                         let item = &report.items[idx];
                         if failed_reasons.contains_key(&item.file.id) {
                             continue;
@@ -1621,24 +1621,45 @@ impl OrganizerEngine {
                         if needed_rename && !renamed_indices.contains(&idx) {
                             continue;
                         }
-                        if let Some(old_id) = deferred_overwrites.get(&idx)
-                            && let Err(e) = driver.delete_files(std::slice::from_ref(old_id)).await
-                        {
+                        if let Some(old_id) = deferred_overwrites.get(&idx) {
+                            overwrite_pairs.push((idx, item.file.id.clone(), old_id.clone()));
+                        }
+                        eligible_in_place.push((idx, dst_dir_id));
+                    }
+                    for del_chunk in overwrite_pairs.chunks(OVERWRITE_DELETE_BATCH_SIZE) {
+                        if is_cancelled(cancel_ref) {
+                            report.cancelled = true;
+                            break;
+                        }
+                        let del_ids: Vec<String> = del_chunk
+                            .iter()
+                            .map(|(_, _, old_id)| old_id.clone())
+                            .collect();
+                        if let Err(e) = driver.delete_files(&del_ids).await {
                             let msg = format!("洗版覆盖删除旧文件失败: {e}");
                             report.errors.push(msg.clone());
-                            failed_reasons.insert(item.file.id.clone(), msg);
+                            for (_, fid, _) in del_chunk {
+                                failed_reasons.insert(fid.clone(), msg.clone());
+                            }
                             if is_fatal_cloud_err(&e) {
                                 fatal_aborted = true;
                                 break;
                             }
-                            continue;
                         }
-                        succeeded_indices.insert(idx);
-                        succeeded_parent_ids.insert(idx, dst_dir_id);
-                        mutated_paths.push(item.file.path.clone());
-                        report
-                            .strm_paths
-                            .push(normalize_cloud_path(&item.target_path));
+                    }
+                    if !fatal_aborted && !report.cancelled {
+                        for (idx, dst_dir_id) in eligible_in_place {
+                            let item = &report.items[idx];
+                            if failed_reasons.contains_key(&item.file.id) {
+                                continue;
+                            }
+                            succeeded_indices.insert(idx);
+                            succeeded_parent_ids.insert(idx, dst_dir_id);
+                            mutated_paths.push(item.file.path.clone());
+                            report
+                                .strm_paths
+                                .push(normalize_cloud_path(&item.target_path));
+                        }
                     }
                 }
                 if !fatal_aborted && !report.cancelled {
@@ -1672,32 +1693,40 @@ impl OrganizerEngine {
                                 break;
                             }
                         }
-                        let mut ready_to_move: Vec<&(usize, String, String, String)> =
-                            Vec::with_capacity(pending.len());
-                        for entry in pending {
-                            let (idx, fid, _, _) = entry;
+                        let overwrite_batch: Vec<(String, String)> = pending
+                            .iter()
+                            .filter_map(|(idx, fid, _, _)| {
+                                deferred_overwrites
+                                    .get(idx)
+                                    .map(|old_id| (fid.clone(), old_id.clone()))
+                            })
+                            .collect();
+                        for del_chunk in overwrite_batch.chunks(OVERWRITE_DELETE_BATCH_SIZE) {
                             if is_cancelled(cancel_ref) {
                                 report.cancelled = true;
                                 break;
                             }
-                            if let Some(old_id) = deferred_overwrites.get(idx)
-                                && let Err(e) =
-                                    driver.delete_files(std::slice::from_ref(old_id)).await
-                            {
+                            let del_ids: Vec<String> =
+                                del_chunk.iter().map(|(_, old_id)| old_id.clone()).collect();
+                            if let Err(e) = driver.delete_files(&del_ids).await {
                                 let msg = format!("洗版覆盖删除旧文件失败: {e}");
                                 report.errors.push(msg.clone());
-                                failed_reasons.insert(fid.clone(), msg);
+                                for (fid, _) in del_chunk {
+                                    failed_reasons.insert(fid.clone(), msg.clone());
+                                }
                                 if is_fatal_cloud_err(&e) {
                                     fatal_aborted = true;
                                     break;
                                 }
-                                continue;
                             }
-                            ready_to_move.push(entry);
                         }
                         if fatal_aborted || report.cancelled {
                             break;
                         }
+                        let ready_to_move: Vec<&(usize, String, String, String)> = pending
+                            .into_iter()
+                            .filter(|(_, fid, _, _)| !failed_reasons.contains_key(fid))
+                            .collect();
                         if ready_to_move.is_empty() {
                             continue;
                         }
@@ -1740,7 +1769,10 @@ impl OrganizerEngine {
 
         report.failed += failed_reasons.len();
         let driver_acct = driver.account_name();
-        for (idx, item) in report.items.iter_mut().enumerate() {
+        let mut commit_indices: Vec<usize> = Vec::with_capacity(report.items.len());
+        let mut commit_items: Vec<OrganizerResultCommitItem> =
+            Vec::with_capacity(report.items.len());
+        for (idx, item) in report.items.iter().enumerate() {
             let (status, current_path, message) = if item.needs_review {
                 if !processed_review_indices.contains(&idx) {
                     continue;
@@ -1784,7 +1816,7 @@ impl OrganizerEngine {
                 item.file.pick_code.clone()
             };
 
-            if status == "success" {
+            let (remote_file_delete, remote_file_upsert) = if status == "success" {
                 let parent_id = succeeded_parent_ids
                     .get(&idx)
                     .cloned()
@@ -1794,28 +1826,66 @@ impl OrganizerEngine {
                             .cloned()
                     })
                     .unwrap_or_default();
-                self.sync_remote_file_cache_after_move(
-                    driver_acct,
-                    &item.file.path,
-                    &item.target_path,
-                    &item.target_dir,
-                    &parent_id,
-                    &item.target_name,
-                    &effective_file_id,
-                    item.file.size,
-                    item.file
-                        .modified_at
-                        .map(|t| t.timestamp())
-                        .unwrap_or_else(|| Utc::now().timestamp()),
-                    &effective_pick_code,
-                    &item.file.sha1,
-                )
-                .await;
-            }
+                let old_norm = normalize_cloud_path(&item.file.path);
+                let new_norm = normalize_cloud_path(&item.target_path);
+                let parent_norm = normalize_cloud_path(&item.target_dir);
+                let del = (old_norm != "/" && old_norm != new_norm)
+                    .then(|| (driver_acct.to_owned(), old_norm));
+                let upsert = (new_norm != "/" && !effective_file_id.trim().is_empty()).then(|| {
+                    RemoteFileCacheRow {
+                        id: 0,
+                        driver_name: driver_acct.to_owned(),
+                        parent_path: parent_norm,
+                        path: new_norm,
+                        file_id: effective_file_id.clone(),
+                        parent_id,
+                        name: item.target_name.clone(),
+                        is_dir: false,
+                        size: item.file.size,
+                        modified_at: item
+                            .file
+                            .modified_at
+                            .map(|t| t.timestamp())
+                            .unwrap_or_else(|| Utc::now().timestamp()),
+                        pick_code: effective_pick_code.clone(),
+                        sha1: item.file.sha1.clone(),
+                        updated_at: String::new(),
+                    }
+                });
+                (del, upsert)
+            } else {
+                (None, None)
+            };
 
-            let rec_id = self
-                .store
-                .insert_organizer_record(&OrganizerRecordRow {
+            let episode_plan_upsert = if item.episode_plan_id > 0 {
+                ep_plan_index
+                    .get_by_id(item.episode_plan_id)
+                    .map(|existing| {
+                        let (plan_status, plan_target, plan_note) = match status.as_str() {
+                            "success" => ("completed", item.target_path.as_str(), ""),
+                            "skipped" => ("skipped", current_path.as_str(), message.as_str()),
+                            "needs_review" => ("needs_review", "", message.as_str()),
+                            _ => ("failed", "", message.as_str()),
+                        };
+                        let mut updated = existing.clone();
+                        updated.organize_status = plan_status.to_owned();
+                        let trimmed_target = plan_target.trim();
+                        if !trimmed_target.is_empty() {
+                            updated.target_path = trimmed_target.to_owned();
+                        }
+                        let trimmed_note = plan_note.trim();
+                        if !trimmed_note.is_empty() || updated.organize_status == "completed" {
+                            updated.note = trimmed_note.to_owned();
+                        }
+                        updated
+                    })
+            } else {
+                None
+            };
+
+            commit_indices.push(idx);
+            commit_items.push(OrganizerResultCommitItem {
+                record: OrganizerRecordRow {
                     id: 0,
                     pipeline_job_id,
                     task_index: options.task_index,
@@ -1828,10 +1898,10 @@ impl OrganizerEngine {
                             MediaKind::Tv | MediaKind::Anime => "tv".into(),
                             _ => "movie".into(),
                         }),
-                    status: status.clone(),
+                    status,
                     original_name: item.file.name.clone(),
                     original_path: item.file.path.clone(),
-                    current_path: current_path.clone(),
+                    current_path,
                     remote_file_id: effective_file_id,
                     pick_code: effective_pick_code,
                     sha1: item.file.sha1.clone(),
@@ -1855,42 +1925,34 @@ impl OrganizerEngine {
                     quality: item.parsed.resolution.clone(),
                     source: item.parsed.source.clone(),
                     video_codec: item.parsed.video_codec.clone(),
-                    message: message.clone(),
+                    message,
                     manual_override: false,
                     created_at: String::new(),
                     updated_at: String::new(),
-                })
-                .await
-                .unwrap_or(0);
+                },
+                confidence: item.confidence.clone(),
+                review_reason: item.review_reason.clone(),
+                ambiguous_count: item.ambiguous_count,
+                remote_file_delete,
+                remote_file_upsert,
+                episode_plan_upsert,
+            });
+        }
 
-            item.record_id = rec_id;
-            if rec_id > 0 {
-                let _ = self
-                    .store
-                    .upsert_organizer_record_meta(
-                        rec_id,
-                        &item.confidence,
-                        &item.review_reason,
-                        item.ambiguous_count,
-                    )
-                    .await;
-            }
-            if item.episode_plan_id > 0 {
-                let (plan_status, plan_target, plan_note) = match status.as_str() {
-                    "success" => ("completed", item.target_path.as_str(), ""),
-                    "skipped" => ("skipped", current_path.as_str(), message.as_str()),
-                    "needs_review" => ("needs_review", "", message.as_str()),
-                    _ => ("failed", "", message.as_str()),
-                };
-                mark_episode_plan_status(
-                    &self.store,
-                    &ep_plan_index,
-                    item.episode_plan_id,
-                    plan_status,
-                    plan_target,
-                    plan_note,
-                )
-                .await;
+        if !commit_items.is_empty() {
+            match self
+                .store
+                .commit_organizer_results_batch(&commit_items)
+                .await
+            {
+                Ok(record_ids) => {
+                    for (idx, rec_id) in commit_indices.into_iter().zip(record_ids) {
+                        report.items[idx].record_id = rec_id;
+                    }
+                }
+                Err(e) => {
+                    warn!(error = %e, count = commit_items.len(), "failed to batch commit organizer results");
+                }
             }
         }
 

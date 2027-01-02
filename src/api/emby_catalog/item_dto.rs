@@ -158,6 +158,8 @@ pub(super) struct EmbyCatalogItemView<'a> {
     user_state: Option<&'a crate::storage::StoredUserItemState>,
     options: EmbyItemJsonOptions<'a>,
     include_user_data: bool,
+    image_type_limit: Option<i64>,
+    enabled_image_types: Option<&'a [String]>,
     strm_path: Option<&'a str>,
     preferred_source_id: Option<&'a str>,
     people: Option<&'a [crate::application::people::ActorView]>,
@@ -179,6 +181,8 @@ impl<'a> EmbyCatalogItemView<'a> {
             user_state,
             options,
             include_user_data: true,
+            image_type_limit: None,
+            enabled_image_types: None,
             strm_path: None,
             preferred_source_id: None,
             people: None,
@@ -188,9 +192,21 @@ impl<'a> EmbyCatalogItemView<'a> {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn with_include_user_data(mut self, include_user_data: bool) -> Self {
         self.include_user_data = include_user_data;
+        self
+    }
+
+    pub(super) fn with_image_type_limit(mut self, image_type_limit: Option<i64>) -> Self {
+        self.image_type_limit = image_type_limit;
+        self
+    }
+
+    pub(super) fn with_enabled_image_types(
+        mut self,
+        enabled_image_types: Option<&'a [String]>,
+    ) -> Self {
+        self.enabled_image_types = enabled_image_types;
         self
     }
 
@@ -231,40 +247,64 @@ impl<'a> EmbyCatalogItemView<'a> {
 struct EmbyImageTagsView<'a, 'b> {
     item_type: &'a str,
     tags: &'b EmbyItemImageTags<'a>,
+    allowed: Option<&'a [String]>,
+}
+
+impl EmbyImageTagsView<'_, '_> {
+    fn allows(&self, key_lower: &str) -> bool {
+        self.allowed
+            .is_none_or(|allowed| allowed.iter().any(|candidate| candidate == key_lower))
+    }
 }
 
 impl Serialize for EmbyImageTagsView<'_, '_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(None)?;
-        if let Some(tag) = self.tags.poster {
-            map.serialize_entry("Primary", tag)?;
-        } else if self.item_type == "EPISODE"
-            && let Some(tag) = self.tags.thumb
-        {
-            // Filmly requests episode thumbnails through the standard Primary
-            // image tag. A local Kodi-style `-thumb` image is the episode's
-            // primary artwork when no dedicated poster exists.
-            map.serialize_entry("Primary", tag)?;
+        if self.allows("primary") {
+            if let Some(tag) = self.tags.poster {
+                map.serialize_entry("Primary", tag)?;
+            } else if self.item_type == "EPISODE"
+                && let Some(tag) = self.tags.thumb
+            {
+                // Filmly requests episode thumbnails through the standard Primary
+                // image tag. A local Kodi-style `-thumb` image is the episode's
+                // primary artwork when no dedicated poster exists.
+                map.serialize_entry("Primary", tag)?;
+            }
         }
-        if let Some(tag) = self.tags.logo {
+        if self.allows("logo")
+            && let Some(tag) = self.tags.logo
+        {
             map.serialize_entry("Logo", tag)?;
         }
-        if let Some(tag) = self.tags.thumb {
+        if self.allows("thumb")
+            && let Some(tag) = self.tags.thumb
+        {
             map.serialize_entry("Thumb", tag)?;
         }
-        if let Some(tag) = self.tags.banner {
+        if self.allows("banner")
+            && let Some(tag) = self.tags.banner
+        {
             map.serialize_entry("Banner", tag)?;
         }
-        if let Some(tag) = self.tags.disc {
+        if self.allows("disc")
+            && let Some(tag) = self.tags.disc
+        {
             map.serialize_entry("Disc", tag)?;
         }
-        if let Some(tag) = self.tags.art {
+        if self.allows("art")
+            && let Some(tag) = self.tags.art
+        {
             map.serialize_entry("Art", tag)?;
         }
-        if let Some(tag) = self.tags.wallpaper {
+        if self.allows("wallpaper")
+            && let Some(tag) = self.tags.wallpaper
+        {
             map.serialize_entry("Wallpaper", tag)?;
         }
-        if let Some(tag) = self.tags.fanart_tags.first().copied().or(self.tags.fanart) {
+        if self.allows("backdrop")
+            && let Some(tag) = self.tags.fanart_tags.first().copied().or(self.tags.fanart)
+        {
             // Emby exposes the first backdrop through `ImageTags` as well as the
             // full list in `BackdropImageTags`. Filmly derives its backdrop tag
             // from `ImageTags["Backdrop"]`, so an item without this key renders no
@@ -278,21 +318,33 @@ impl Serialize for EmbyImageTagsView<'_, '_> {
 struct EmbyBackdropTagsView<'a> {
     fanart: Option<&'a str>,
     fanart_tags: &'a [&'a str],
+    allowed: Option<&'a [String]>,
+    limit: Option<usize>,
 }
 
 impl Serialize for EmbyBackdropTagsView<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self
+            .allowed
+            .is_some_and(|allowed| !allowed.iter().any(|candidate| candidate == "backdrop"))
+        {
+            return serializer.serialize_seq(Some(0))?.end();
+        }
         if self.fanart_tags.is_empty() {
             match self.fanart {
-                Some(tag) => {
+                Some(tag) if self.limit.is_none_or(|limit| limit > 0) => {
                     let mut seq = serializer.serialize_seq(Some(1))?;
                     seq.serialize_element(tag)?;
                     seq.end()
                 }
-                None => serializer.serialize_seq(Some(0))?.end(),
+                _ => serializer.serialize_seq(Some(0))?.end(),
             }
         } else {
-            self.fanart_tags.serialize(serializer)
+            let slice = match self.limit {
+                Some(limit) if self.fanart_tags.len() > limit => &self.fanart_tags[..limit],
+                _ => self.fanart_tags,
+            };
+            slice.serialize(serializer)
         }
     }
 }
@@ -603,20 +655,32 @@ impl Serialize for EmbyCatalogItemView<'_> {
         map.serialize_entry("Type", emby_item_type(&item.item_type))?;
         map.serialize_entry("IsFolder", &self.is_folder_override.unwrap_or(is_folder))?;
         map.serialize_entry("ParentId", &parent_id)?;
-        map.serialize_entry(
-            "ImageTags",
-            &EmbyImageTagsView {
-                item_type: &item.item_type,
-                tags,
-            },
-        )?;
-        map.serialize_entry(
-            "BackdropImageTags",
-            &EmbyBackdropTagsView {
-                fanart: tags.fanart,
-                fanart_tags: tags.fanart_tags.as_slice(),
-            },
-        )?;
+        if self.image_type_limit == Some(0) {
+            map.serialize_entry("ImageTags", &EmptyObject)?;
+            map.serialize_entry("BackdropImageTags", EMPTY_STR_SLICE)?;
+        } else {
+            let backdrop_limit = self
+                .image_type_limit
+                .filter(|limit| *limit > 0)
+                .map(|limit| limit as usize);
+            map.serialize_entry(
+                "ImageTags",
+                &EmbyImageTagsView {
+                    item_type: &item.item_type,
+                    tags,
+                    allowed: self.enabled_image_types,
+                },
+            )?;
+            map.serialize_entry(
+                "BackdropImageTags",
+                &EmbyBackdropTagsView {
+                    fanart: tags.fanart,
+                    fanart_tags: tags.fanart_tags.as_slice(),
+                    allowed: self.enabled_image_types,
+                    limit: backdrop_limit,
+                },
+            )?;
+        }
         if self.include_user_data {
             map.serialize_entry(
                 "UserData",

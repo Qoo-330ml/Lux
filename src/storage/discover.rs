@@ -91,7 +91,10 @@ impl Database {
                 }
             }
 
-            let rows = query.fetch_all(&self.pool).await.map_err(self.sqlx_err())?;
+            let rows = query
+                .fetch_all(self.read_pool())
+                .await
+                .map_err(self.sqlx_err())?;
             for row in rows {
                 if !filter_libraries_in_sql && !allowed_libraries.contains(row.library_id.as_str())
                 {

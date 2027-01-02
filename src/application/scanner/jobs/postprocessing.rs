@@ -153,23 +153,163 @@ fn classify_queued_file_change_kind(path: &Path) -> Option<QueuedFileChangeKind>
     None
 }
 
+fn clone_scan_local_metadata_source(
+    source: &StoredScanLocalMetadataSource,
+) -> StoredScanLocalMetadataSource {
+    StoredScanLocalMetadataSource {
+        source_id: source.source_id.clone(),
+        item_id: source.item_id.clone(),
+        item_type: source.item_type.clone(),
+        probe_status: source.probe_status.clone(),
+        series_id: source.series_id.clone(),
+        season_id: source.season_id.clone(),
+        season_number: source.season_number,
+        root_path: source.root_path.clone(),
+        relative_path: source.relative_path.clone(),
+    }
+}
+
 fn clone_scan_local_metadata_sources(
     sources: &[StoredScanLocalMetadataSource],
 ) -> Vec<StoredScanLocalMetadataSource> {
     sources
         .iter()
-        .map(|source| StoredScanLocalMetadataSource {
-            source_id: source.source_id.clone(),
-            item_id: source.item_id.clone(),
-            item_type: source.item_type.clone(),
-            probe_status: source.probe_status.clone(),
-            series_id: source.series_id.clone(),
-            season_id: source.season_id.clone(),
-            season_number: source.season_number,
-            root_path: source.root_path.clone(),
-            relative_path: source.relative_path.clone(),
-        })
+        .map(clone_scan_local_metadata_source)
         .collect()
+}
+
+struct IndexedDirectoryMediaSources {
+    sources: Vec<crate::storage::StoredMediaSourcePath>,
+    by_stem_exact: HashMap<String, Vec<usize>>,
+    by_danmaku_path: HashMap<PathBuf, Vec<usize>>,
+}
+
+impl IndexedDirectoryMediaSources {
+    fn from_sources(sources: Vec<crate::storage::StoredMediaSourcePath>) -> Self {
+        let mut by_stem_exact: HashMap<String, Vec<usize>> = HashMap::with_capacity(sources.len());
+        let mut by_danmaku_path: HashMap<PathBuf, Vec<usize>> =
+            HashMap::with_capacity(sources.len());
+        for (index, source) in sources.iter().enumerate() {
+            let relative = Path::new(&source.relative_path);
+            if let Some(stem) = relative.file_stem().and_then(|value| value.to_str()) {
+                by_stem_exact
+                    .entry(stem.to_owned())
+                    .or_default()
+                    .push(index);
+            }
+            if let Ok(danmaku_path) = crate::application::danmaku::danmaku_sidecar_path(relative) {
+                by_danmaku_path.entry(danmaku_path).or_default().push(index);
+            }
+        }
+        Self {
+            sources,
+            by_stem_exact,
+            by_danmaku_path,
+        }
+    }
+
+    fn sources_for_subtitle_stem(
+        &self,
+        subtitle_stem: &str,
+    ) -> Vec<&crate::storage::StoredMediaSourcePath> {
+        let mut matched_indices = Vec::new();
+        let mut candidate = subtitle_stem;
+        loop {
+            if let Some(indices) = self.by_stem_exact.get(candidate) {
+                matched_indices.extend_from_slice(indices);
+            }
+            let Some((prefix, _)) = candidate.rsplit_once('.') else {
+                break;
+            };
+            candidate = prefix;
+        }
+        if matched_indices.len() > 1 {
+            matched_indices.sort_unstable();
+            matched_indices.dedup();
+        }
+        matched_indices
+            .into_iter()
+            .filter_map(|index| self.sources.get(index))
+            .collect()
+    }
+
+    fn sources_for_exact_stem(&self, stem: &str) -> Vec<&crate::storage::StoredMediaSourcePath> {
+        self.by_stem_exact
+            .get(stem)
+            .map(|indices| {
+                indices
+                    .iter()
+                    .filter_map(|index| self.sources.get(*index))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn sources_for_danmaku_path(
+        &self,
+        sidecar_relative_path: &Path,
+    ) -> Vec<&crate::storage::StoredMediaSourcePath> {
+        self.by_danmaku_path
+            .get(sidecar_relative_path)
+            .map(|indices| {
+                indices
+                    .iter()
+                    .filter_map(|index| self.sources.get(*index))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+const MAX_CACHED_FILE_CHANGE_DIRECTORIES: usize = 256;
+
+struct GroupLocalMetadataSources {
+    sources: Arc<Vec<StoredScanLocalMetadataSource>>,
+    by_stem_lower: HashMap<String, Vec<usize>>,
+}
+
+impl GroupLocalMetadataSources {
+    fn from_sources(sources: Vec<StoredScanLocalMetadataSource>) -> Self {
+        let mut by_stem_lower: HashMap<String, Vec<usize>> = HashMap::with_capacity(sources.len());
+        for (index, source) in sources.iter().enumerate() {
+            if let Some(stem) = Path::new(&source.relative_path)
+                .file_stem()
+                .and_then(|value| value.to_str())
+            {
+                by_stem_lower
+                    .entry(stem.to_ascii_lowercase())
+                    .or_default()
+                    .push(index);
+            }
+        }
+        Self {
+            sources: Arc::new(sources),
+            by_stem_lower,
+        }
+    }
+
+    fn clone_sources_for_nfo(&self, sidecar_path: &Path) -> Vec<StoredScanLocalMetadataSource> {
+        let file_name_lower = sidecar_path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .map(str::to_ascii_lowercase);
+        if matches!(
+            file_name_lower.as_deref(),
+            Some("movie.nfo" | "tvshow.nfo" | "season.nfo")
+        ) {
+            return clone_scan_local_metadata_sources(&self.sources);
+        }
+        if let Some(stem) = sidecar_path.file_stem().and_then(|value| value.to_str())
+            && let Some(indices) = self.by_stem_lower.get(&stem.to_ascii_lowercase())
+        {
+            return indices
+                .iter()
+                .filter_map(|index| self.sources.get(*index))
+                .map(clone_scan_local_metadata_source)
+                .collect();
+        }
+        clone_scan_local_metadata_sources(&self.sources)
+    }
 }
 
 fn is_extrafanart_image_relative_path(relative_path: &Path) -> bool {
@@ -1264,21 +1404,26 @@ impl ScanJobService {
         Ok(Some((revision, true)))
     }
 
-    async fn list_directory_media_sources_cached<'a>(
+    async fn list_directory_media_sources_cached(
         &self,
-        cache: &'a mut HashMap<(String, String), Vec<crate::storage::StoredMediaSourcePath>>,
+        cache: &mut HashMap<(String, String), Arc<IndexedDirectoryMediaSources>>,
         library_root_id: &str,
         relative_directory: &str,
-    ) -> Result<&'a [crate::storage::StoredMediaSourcePath], ScanJobError> {
+    ) -> Result<Arc<IndexedDirectoryMediaSources>, ScanJobError> {
         let key = (library_root_id.to_owned(), relative_directory.to_owned());
-        if !cache.contains_key(&key) {
-            let sources = self
-                .database
-                .list_media_sources_for_external_subtitle(library_root_id, relative_directory)
-                .await?;
-            cache.insert(key.clone(), sources);
+        if let Some(cached) = cache.get(&key) {
+            return Ok(Arc::clone(cached));
         }
-        Ok(cache.get(&key).map(Vec::as_slice).unwrap_or_default())
+        if cache.len() >= MAX_CACHED_FILE_CHANGE_DIRECTORIES {
+            cache.clear();
+        }
+        let sources = self
+            .database
+            .list_media_sources_for_external_subtitle(library_root_id, relative_directory)
+            .await?;
+        let indexed = Arc::new(IndexedDirectoryMediaSources::from_sources(sources));
+        cache.insert(key, Arc::clone(&indexed));
+        Ok(indexed)
     }
 
     pub(super) async fn process_queued_external_subtitle_changes(
@@ -1292,6 +1437,7 @@ impl ScanJobService {
             .await?;
         let limit = i64::try_from(batch_size.max(1)).unwrap_or(i64::MAX);
         let mut after = None;
+        let mut sources_cache = HashMap::new();
         loop {
             let changes = self
                 .database
@@ -1301,7 +1447,6 @@ impl ScanJobService {
                 return Ok(());
             }
             let mut restart_from_beginning = false;
-            let mut sources_cache = HashMap::new();
             for change in &changes {
                 if !matches!(
                     classify_queued_file_change_kind(Path::new(&change.relative_path)),
@@ -1379,6 +1524,7 @@ impl ScanJobService {
             &self.resources,
         );
         let mut canonical_cache = SidecarCanonicalPathCache::default();
+        let mut dir_sources_cache = HashMap::new();
         let mut saw_external_subtitle = false;
         let mut after = None;
         loop {
@@ -1408,7 +1554,6 @@ impl ScanJobService {
             }
 
             let mut restart_from_beginning = false;
-            let mut dir_sources_cache = HashMap::new();
             for change in media_info_changes {
                 let Some((revision, claimed)) = self
                     .claim_queued_file_change(job_id, change, cancellation)
@@ -1491,22 +1636,27 @@ impl ScanJobService {
         change: &StoredScanJobPath,
         revision: i64,
         cancellation: &AtomicBool,
-        sources_cache: &mut HashMap<(String, String), Vec<crate::storage::StoredMediaSourcePath>>,
+        sources_cache: &mut HashMap<(String, String), Arc<IndexedDirectoryMediaSources>>,
     ) -> Result<QueuedFileChangeStep, ScanJobError> {
         let sidecar_relative_path = Path::new(&change.relative_path);
         let relative_directory = sidecar_relative_path
             .parent()
             .map(|directory| directory.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let sources = self
+        let indexed_sources = self
             .list_directory_media_sources_cached(
                 sources_cache,
                 &change.library_root_id,
                 &relative_directory,
             )
             .await?;
+        let candidate_sources = sidecar_relative_path
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .map(|stem| indexed_sources.sources_for_subtitle_stem(stem))
+            .unwrap_or_default();
         let mut tracks = Vec::new();
-        for source in sources {
+        for source in candidate_sources {
             let media_path = Path::new(&source.root_path).join(&source.relative_path);
             let sidecar_path = Path::new(&source.root_path).join(&change.relative_path);
             if media_path.parent() != sidecar_path.parent() {
@@ -1561,7 +1711,7 @@ impl ScanJobService {
         change: &StoredScanJobPath,
         revision: i64,
         cancellation: &AtomicBool,
-        sources_cache: &mut HashMap<(String, String), Vec<crate::storage::StoredMediaSourcePath>>,
+        sources_cache: &mut HashMap<(String, String), Arc<IndexedDirectoryMediaSources>>,
     ) -> Result<QueuedFileChangeStep, ScanJobError> {
         let sidecar_relative_path = Path::new(&change.relative_path);
         let Some(sidecar_source_stem) = media_info_sidecar_source_stem(sidecar_relative_path)
@@ -1572,25 +1722,21 @@ impl ScanJobService {
             .parent()
             .map(|directory| directory.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let sources = self
+        let indexed_sources = self
             .list_directory_media_sources_cached(
                 sources_cache,
                 &change.library_root_id,
                 &relative_directory,
             )
             .await?;
-        let strm_sources = sources
-            .iter()
+        let strm_sources = indexed_sources
+            .sources_for_exact_stem(sidecar_source_stem)
+            .into_iter()
             .filter(|source| {
                 let media_relative_path = Path::new(&source.relative_path);
                 let media_path = Path::new(&source.root_path).join(media_relative_path);
                 let sidecar_path = Path::new(&source.root_path).join(sidecar_relative_path);
-                media_path.parent() == sidecar_path.parent()
-                    && is_strm_file(media_relative_path)
-                    && media_relative_path
-                        .file_stem()
-                        .and_then(|stem| stem.to_str())
-                        == Some(sidecar_source_stem)
+                media_path.parent() == sidecar_path.parent() && is_strm_file(media_relative_path)
             })
             .collect::<Vec<_>>();
 
@@ -1693,27 +1839,21 @@ impl ScanJobService {
         change: &StoredScanJobPath,
         revision: i64,
         cancellation: &AtomicBool,
-        sources_cache: &mut HashMap<(String, String), Vec<crate::storage::StoredMediaSourcePath>>,
+        sources_cache: &mut HashMap<(String, String), Arc<IndexedDirectoryMediaSources>>,
     ) -> Result<QueuedFileChangeStep, ScanJobError> {
         let sidecar_relative_path = Path::new(&change.relative_path);
         let relative_directory = sidecar_relative_path
             .parent()
             .map(|directory| directory.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let sources = self
+        let indexed_sources = self
             .list_directory_media_sources_cached(
                 sources_cache,
                 &change.library_root_id,
                 &relative_directory,
             )
             .await?;
-        let matching_sources = sources
-            .iter()
-            .filter(|source| {
-                crate::application::danmaku::danmaku_sidecar_path(Path::new(&source.relative_path))
-                    .is_ok_and(|path| path == sidecar_relative_path)
-            })
-            .collect::<Vec<_>>();
+        let matching_sources = indexed_sources.sources_for_danmaku_path(sidecar_relative_path);
 
         let applied = if change.change_kind == "REMOVE" {
             let missing_source_ids = matching_sources
@@ -1855,8 +1995,7 @@ impl ScanJobService {
         let mut any_home_changed = false;
         for ((root_id, _, _), group_changes) in grouped {
             let root_entries = entries_by_root.get(&root_id);
-            let mut group_sources: Option<Vec<crate::storage::StoredScanLocalMetadataSource>> =
-                None;
+            let mut group_sources: Option<GroupLocalMetadataSources> = None;
             for change in group_changes {
                 let Some((revision, claimed)) = self
                     .claim_queued_file_change(job_id, change, cancellation)
@@ -1884,15 +2023,18 @@ impl ScanJobService {
                     continue;
                 };
                 if group_sources.is_none() {
-                    group_sources = Some(
-                        self.database
-                            .list_scan_local_metadata_sources_for_file_change(std::slice::from_ref(
-                                &entry.id,
-                            ))
-                            .await?,
-                    );
+                    let loaded = self
+                        .database
+                        .list_scan_local_metadata_sources_for_file_change(std::slice::from_ref(
+                            &entry.id,
+                        ))
+                        .await?;
+                    group_sources = Some(GroupLocalMetadataSources::from_sources(loaded));
                 }
-                let sources = group_sources.as_deref().unwrap_or_default();
+                let Some(indexed_group) = group_sources.as_ref() else {
+                    continue;
+                };
+                let sources = indexed_group.sources.as_slice();
                 if sources.is_empty() {
                     let completed = self
                         .set_file_change_state(job_id, change, revision, "DONE", None)
@@ -1947,7 +2089,7 @@ impl ScanJobService {
                 let (state, error, changed_result) = if is_nfo {
                     match enricher
                         .enrich_scan_local_metadata_file_change_nfo(
-                            clone_scan_local_metadata_sources(sources),
+                            indexed_group.clone_sources_for_nfo(&sidecar_path),
                             &sidecar_path,
                         )
                         .await

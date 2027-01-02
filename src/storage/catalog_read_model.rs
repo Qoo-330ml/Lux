@@ -861,7 +861,8 @@ pub(crate) struct ReadModelPageQuery<'a> {
 
 /// Ordering clause for a read-model library page, aligned with `catalog_item_order` so every sort
 /// keeps NULLs last, breaks ties deterministically by `sort_title`, and stays compatible with
-/// `idx_catalog_items_sort` and `idx_catalog_items_recent_sort_added`.
+/// `idx_catalog_items_sort`, `idx_catalog_items_recent_sort_added`, `idx_catalog_items_rating_sort`,
+/// and `idx_catalog_items_production_year_sort`.
 fn read_model_order_clause(sort: ReadModelSort, descending: bool) -> &'static str {
     match (sort, descending) {
         (ReadModelSort::SortTitle, false) => "ci.sort_title ASC, ci.item_id ASC",
@@ -885,6 +886,117 @@ fn read_model_order_clause(sort: ReadModelSort, descending: bool) -> &'static st
             "CASE WHEN ci.production_year IS NULL THEN 1 ELSE 0 END ASC, ci.production_year ASC, ci.sort_title ASC, ci.item_id ASC"
         }
     }
+}
+
+fn read_model_outer_order_clause(sort: ReadModelSort, descending: bool) -> &'static str {
+    match (sort, descending) {
+        (ReadModelSort::SortTitle, false) => "sort_title ASC, item_id ASC",
+        (ReadModelSort::SortTitle, true) => "sort_title DESC, item_id DESC",
+        (ReadModelSort::EffectiveAddedAt, true) => {
+            "recent_added_at DESC, sort_title ASC, item_id ASC"
+        }
+        (ReadModelSort::EffectiveAddedAt, false) => {
+            "recent_added_at ASC, sort_title ASC, item_id ASC"
+        }
+        (ReadModelSort::Rating, true) => {
+            "CASE WHEN rating IS NULL THEN 1 ELSE 0 END ASC, rating DESC, sort_title ASC, item_id ASC"
+        }
+        (ReadModelSort::Rating, false) => {
+            "CASE WHEN rating IS NULL THEN 1 ELSE 0 END ASC, rating ASC, sort_title ASC, item_id ASC"
+        }
+        (ReadModelSort::ProductionYear, true) => {
+            "CASE WHEN production_year IS NULL THEN 1 ELSE 0 END ASC, production_year DESC, sort_title ASC, item_id ASC"
+        }
+        (ReadModelSort::ProductionYear, false) => {
+            "CASE WHEN production_year IS NULL THEN 1 ELSE 0 END ASC, production_year ASC, sort_title ASC, item_id ASC"
+        }
+    }
+}
+
+const READ_MODEL_SORT_INDEX_ITEM_TYPES: [&str; 4] = ["MOVIE", "SERIES", "VIDEO", "BOX_SET"];
+const READ_MODEL_CONTAINER_ITEM_TYPES: [&str; 4] = ["SERIES", "SEASON", "BOX_SET", "FOLDER"];
+
+fn build_shadow_catalog_library_page_sql(page: &ReadModelPageQuery<'_>) -> (String, String, bool) {
+    let order_clause = read_model_order_clause(page.sort, page.descending);
+    let outer_order_clause = read_model_outer_order_clause(page.sort, page.descending);
+    let mut base_where_builder = SqlWhereBuilder::new();
+    base_where_builder
+        .push("ci.library_id = ?")
+        .push("ci.removed_at IS NULL")
+        .push("ci.merged_into IS NULL");
+    if !page.item_types.is_empty() {
+        let placeholders = sql_placeholders(page.item_types.len());
+        base_where_builder.push(format!("ci.item_type IN ({placeholders})"));
+        // Constant literal predicate so SQLite and PostgreSQL match the partial WHERE clause of
+        // `idx_catalog_items_rating_sort` and `idx_catalog_items_production_year_sort`.
+        if page
+            .item_types
+            .iter()
+            .all(|item_type| READ_MODEL_SORT_INDEX_ITEM_TYPES.contains(&item_type.as_str()))
+        {
+            base_where_builder.push("ci.item_type IN ('MOVIE', 'SERIES', 'VIDEO', 'BOX_SET')");
+        }
+    }
+    if !page.excluded_item_types.is_empty() {
+        let placeholders = sql_placeholders(page.excluded_item_types.len());
+        base_where_builder.push(format!("ci.item_type NOT IN ({placeholders})"));
+    }
+    let base_where = base_where_builder.to_predicates();
+    let includes_containers = if page.item_types.is_empty() {
+        !READ_MODEL_CONTAINER_ITEM_TYPES
+            .iter()
+            .all(|container_type| {
+                page.excluded_item_types
+                    .iter()
+                    .any(|excluded| excluded == container_type)
+            })
+    } else {
+        page.item_types.iter().any(|item_type| {
+            READ_MODEL_CONTAINER_ITEM_TYPES.contains(&item_type.as_str())
+                && !page
+                    .excluded_item_types
+                    .iter()
+                    .any(|excluded| excluded == item_type)
+        })
+    };
+    let list_query = if !includes_containers {
+        format!(
+            "SELECT ci.item_id FROM catalog_items ci
+             WHERE {base_where}
+               AND ci.has_available_source = 1
+             ORDER BY {order_clause}
+             LIMIT ? OFFSET ?"
+        )
+    } else {
+        // Mirror the disjoint `COUNT` split with a bounded `UNION ALL` so each branch can walk
+        // the matching sort index in order instead of falling back to `MULTI-INDEX OR` + full sort.
+        format!(
+            "SELECT item_id FROM (
+                 SELECT item_id, sort_title, recent_added_at, rating, production_year FROM (
+                     SELECT ci.item_id, ci.sort_title, ci.recent_added_at, ci.rating, ci.production_year
+                     FROM catalog_items ci
+                     WHERE {base_where}
+                       AND ci.has_available_source = 1
+                     ORDER BY {order_clause}
+                     LIMIT ?
+                 ) AS available_branch
+                 UNION ALL
+                 SELECT item_id, sort_title, recent_added_at, rating, production_year FROM (
+                     SELECT ci.item_id, ci.sort_title, ci.recent_added_at, ci.rating, ci.production_year
+                     FROM catalog_items ci
+                     WHERE {base_where}
+                       AND ci.has_available_source = 0
+                       AND ci.item_type IN ('SERIES', 'SEASON', 'BOX_SET', 'FOLDER')
+                       AND {CATALOG_VISIBLE_CHILD_EXISTS_SQL}
+                     ORDER BY {order_clause}
+                     LIMIT ?
+                 ) AS container_branch
+             ) AS combined_page
+             ORDER BY {outer_order_clause}
+             LIMIT ? OFFSET ?"
+        )
+    };
+    (base_where, list_query, includes_containers)
 }
 
 /// Split `EXISTS` child-visibility predicate for source-less containers (`SERIES`, `SEASON`,
@@ -934,53 +1046,39 @@ impl Database {
             library_id,
             item_types,
             excluded_item_types,
-            sort,
-            descending,
             offset,
             limit,
             include_total,
+            ..
         } = *page;
-        let order_clause = read_model_order_clause(sort, descending);
-        // Mirrors `CATALOG_VISIBLE_PREDICATE`: an item with a source is visible, and so is a
-        // series, season, box set or folder without one when a visible child (or collection
-        // member) exists. Requiring `has_available_source = 1` alone hid every series.
-        let mut base_where_builder = SqlWhereBuilder::new();
-        base_where_builder
-            .push("ci.library_id = ?")
-            .push("ci.removed_at IS NULL")
-            .push("ci.merged_into IS NULL");
-        if !item_types.is_empty() {
-            let placeholders = sql_placeholders(item_types.len());
-            base_where_builder.push(format!("ci.item_type IN ({placeholders})"));
-        }
-        if !excluded_item_types.is_empty() {
-            let placeholders = sql_placeholders(excluded_item_types.len());
-            base_where_builder.push(format!("ci.item_type NOT IN ({placeholders})"));
-        }
-        let base_where = base_where_builder.to_predicates();
-        let list_query = format!(
-            "SELECT ci.item_id FROM catalog_items ci
-             WHERE {base_where}
-               AND (ci.has_available_source = 1
-                    OR (ci.item_type IN ('SERIES', 'SEASON', 'BOX_SET', 'FOLDER')
-                        AND ci.has_available_source = 0
-                        AND {CATALOG_VISIBLE_CHILD_EXISTS_SQL}))
-             ORDER BY {order_clause}
-             LIMIT ? OFFSET ?"
-        );
+        let (base_where, list_query, includes_containers) =
+            build_shadow_catalog_library_page_sql(page);
+        let branch_limit = limit.max(0).saturating_add(offset.max(0));
         let list_future = async {
-            let mut statement = self
-                .query_as_dynamic::<(String,)>(sqlx::AssertSqlSafe(list_query))
-                .bind(library_id);
-            for item_type in item_types {
-                statement = statement.bind(item_type);
-            }
-            for item_type in excluded_item_types {
-                statement = statement.bind(item_type);
+            let mut statement = self.query_as_dynamic::<(String,)>(sqlx::AssertSqlSafe(list_query));
+            if !includes_containers {
+                statement = statement.bind(library_id);
+                for item_type in item_types {
+                    statement = statement.bind(item_type);
+                }
+                for item_type in excluded_item_types {
+                    statement = statement.bind(item_type);
+                }
+                statement = statement.bind(limit).bind(offset);
+            } else {
+                for _ in 0..2 {
+                    statement = statement.bind(library_id);
+                    for item_type in item_types {
+                        statement = statement.bind(item_type);
+                    }
+                    for item_type in excluded_item_types {
+                        statement = statement.bind(item_type);
+                    }
+                    statement = statement.bind(branch_limit);
+                }
+                statement = statement.bind(limit).bind(offset);
             }
             statement
-                .bind(limit)
-                .bind(offset)
                 .fetch_all(self.read_pool())
                 .await
                 .map_err(self.sqlx_err())
@@ -996,13 +1094,6 @@ impl Database {
             "SELECT COUNT(*) FROM catalog_items ci
              WHERE {base_where} AND ci.has_available_source = 1"
         );
-        let container_count_query = format!(
-            "SELECT COUNT(*) FROM catalog_items ci
-             WHERE {base_where}
-               AND ci.has_available_source = 0
-               AND ci.item_type IN ('SERIES', 'SEASON', 'BOX_SET', 'FOLDER')
-               AND {CATALOG_VISIBLE_CHILD_EXISTS_SQL}"
-        );
         let count_branch = |sql: String| {
             let mut count_statement = self
                 .query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(sql))
@@ -1015,6 +1106,22 @@ impl Database {
             }
             count_statement
         };
+        if !includes_containers {
+            let (ids, available_total) = tokio::try_join!(list_future, async {
+                count_branch(available_count_query)
+                    .fetch_one(self.read_pool())
+                    .await
+                    .map_err(self.sqlx_err())
+            })?;
+            return Ok((ids, available_total));
+        }
+        let container_count_query = format!(
+            "SELECT COUNT(*) FROM catalog_items ci
+             WHERE {base_where}
+               AND ci.has_available_source = 0
+               AND ci.item_type IN ('SERIES', 'SEASON', 'BOX_SET', 'FOLDER')
+               AND {CATALOG_VISIBLE_CHILD_EXISTS_SQL}"
+        );
         let (ids, available_total, container_total) = tokio::try_join!(
             list_future,
             async {
@@ -1031,6 +1138,46 @@ impl Database {
             },
         )?;
         Ok((ids, available_total.saturating_add(container_total)))
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn explain_shadow_catalog_library_page(
+        &self,
+        page: &ReadModelPageQuery<'_>,
+    ) -> Result<Vec<String>, StorageError> {
+        let (_, list_query, includes_containers) = build_shadow_catalog_library_page_sql(page);
+        let explain = format!("EXPLAIN QUERY PLAN {list_query}");
+        let branch_limit = page.limit.max(0).saturating_add(page.offset.max(0));
+        let mut statement = self.query(sqlx::AssertSqlSafe(explain));
+        if !includes_containers {
+            statement = statement.bind(page.library_id);
+            for item_type in page.item_types {
+                statement = statement.bind(item_type);
+            }
+            for item_type in page.excluded_item_types {
+                statement = statement.bind(item_type);
+            }
+            statement = statement.bind(page.limit).bind(page.offset);
+        } else {
+            for _ in 0..2 {
+                statement = statement.bind(page.library_id);
+                for item_type in page.item_types {
+                    statement = statement.bind(item_type);
+                }
+                for item_type in page.excluded_item_types {
+                    statement = statement.bind(item_type);
+                }
+                statement = statement.bind(branch_limit);
+            }
+            statement = statement.bind(page.limit).bind(page.offset);
+        }
+        let rows = statement
+            .fetch_all(self.read_pool())
+            .await
+            .map_err(self.sqlx_err())?;
+        rows.into_iter()
+            .map(|row| row.try_get::<String, _>("detail").map_err(self.sqlx_err()))
+            .collect()
     }
 }
 
@@ -1303,15 +1450,27 @@ impl Database {
 
     /// Same as [`Self::read_model_rows_for_ids`] with the full projection for callers (such as
     /// continue watching) that hydrate an already-ordered list of item ids.
+    #[cfg(test)]
     pub(crate) async fn read_model_rows_in_id_order(
         &self,
         ids: &[String],
     ) -> Result<Vec<StoredCatalogRow>, StorageError> {
-        self.read_model_rows_for_ids(ids, CatalogRowProjection::Full)
+        self.read_model_rows_in_id_order_with_projection(ids, CatalogRowProjection::Full)
             .await
     }
 
-    async fn read_model_rows_for_ids(
+    /// Hydrates an already-ordered list of item ids from `catalog_items` with an explicit row
+    /// projection so home rails and card grids can request [`CatalogRowProjection::Summary`]
+    /// without joining `media_streams`.
+    pub(crate) async fn read_model_rows_in_id_order_with_projection(
+        &self,
+        ids: &[String],
+        projection: CatalogRowProjection,
+    ) -> Result<Vec<StoredCatalogRow>, StorageError> {
+        self.read_model_rows_for_ids(ids, projection).await
+    }
+
+    pub(crate) async fn read_model_rows_for_ids(
         &self,
         ids: &[String],
         projection: CatalogRowProjection,
@@ -2110,5 +2269,115 @@ mod tests {
                 ("cte-series-only-merged".to_owned(), 600, 300),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn shadow_catalog_library_page_uses_rating_and_year_partial_indexes_without_temp_sort() {
+        let (_temp, database) = test_database().await.expect("test database");
+        sqlx::query(
+            "INSERT INTO libraries (id, name, kind, is_enabled)
+             VALUES ('sort-lib', 'Movies', 'MOVIE', 1)",
+        )
+        .execute(database.pool())
+        .await
+        .expect("library");
+        for idx in 0..25_i64 {
+            let id = format!("sort-movie-{idx:02}");
+            sqlx::query(
+                "INSERT INTO media_items (
+                     id, library_id, item_type, title, sort_title,
+                     rating, production_year, identification_status, has_available_source
+                 ) VALUES (?, 'sort-lib', 'MOVIE', ?, ?, ?, ?, 'LOCAL_CONFIRMED', 1)",
+            )
+            .bind(&id)
+            .bind(format!("Movie {idx:02}"))
+            .bind(format!("movie {idx:02}"))
+            .bind(5.0 + (idx as f64) * 0.1)
+            .bind(2000 + idx)
+            .execute(database.pool())
+            .await
+            .expect("movie fixture");
+        }
+        while database
+            .drain_catalog_items_incremental(100)
+            .await
+            .expect("drain read model")
+            > 0
+        {}
+
+        let movie_types = vec!["MOVIE".to_owned()];
+        let rating_page = ReadModelPageQuery {
+            library_id: "sort-lib",
+            item_types: &movie_types,
+            excluded_item_types: &[],
+            sort: ReadModelSort::Rating,
+            descending: true,
+            offset: 0,
+            limit: 10,
+            include_total: true,
+        };
+        let rating_plan = database
+            .explain_shadow_catalog_library_page(&rating_page)
+            .await
+            .expect("explain rating sort");
+        assert!(
+            rating_plan
+                .iter()
+                .any(|detail| detail.contains("idx_catalog_items_rating_sort")),
+            "expected idx_catalog_items_rating_sort in query plan: {rating_plan:?}"
+        );
+        assert!(
+            rating_plan
+                .iter()
+                .all(|detail| !detail.contains("USE TEMP B-TREE FOR ORDER BY")),
+            "unexpected temp B-tree sort for rating page: {rating_plan:?}"
+        );
+
+        let year_page = ReadModelPageQuery {
+            library_id: "sort-lib",
+            item_types: &movie_types,
+            excluded_item_types: &[],
+            sort: ReadModelSort::ProductionYear,
+            descending: true,
+            offset: 0,
+            limit: 10,
+            include_total: true,
+        };
+        let year_plan = database
+            .explain_shadow_catalog_library_page(&year_page)
+            .await
+            .expect("explain year sort");
+        assert!(
+            year_plan
+                .iter()
+                .any(|detail| detail.contains("idx_catalog_items_production_year_sort")),
+            "expected idx_catalog_items_production_year_sort in query plan: {year_plan:?}"
+        );
+        assert!(
+            year_plan
+                .iter()
+                .all(|detail| !detail.contains("USE TEMP B-TREE FOR ORDER BY")),
+            "unexpected temp B-tree sort for production_year page: {year_plan:?}"
+        );
+
+        let (rating_ids, rating_total) = database
+            .shadow_catalog_library_page(&rating_page)
+            .await
+            .expect("rating page");
+        assert_eq!(rating_total, 25);
+        assert_eq!(rating_ids.len(), 10);
+        assert_eq!(rating_ids[0], "sort-movie-24");
+
+        // Verify Summary projection through read_model_rows_in_id_order_with_projection skips streams.
+        let summary_rows = database
+            .read_model_rows_in_id_order_with_projection(
+                &rating_ids[..3],
+                CatalogRowProjection::Summary,
+            )
+            .await
+            .expect("summary rows");
+        assert_eq!(summary_rows.len(), 3);
+        assert_eq!(summary_rows[0].item_id, "sort-movie-24");
+        assert!(summary_rows.iter().all(|row| row.stream_id.is_none()));
     }
 }

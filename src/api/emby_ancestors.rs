@@ -118,21 +118,13 @@ pub(super) async fn emby_item_ancestors(
     };
 
     let user_id = principal.user_id_string();
-    let render_ancestors = async {
+    let load_ancestors_ctx = async {
         if ancestor_items.is_empty() {
-            return Ok(Vec::with_capacity(1));
+            return Ok(None);
         }
-        let page_len = ancestor_items.len() as i64;
-        let ancestor_page = CatalogPage::new(ancestor_items, page_len, 0, page_len);
-        emby_catalog_items_for_user(
-            &state,
-            &user_id,
-            &ancestor_page,
-            query.fields.as_deref(),
-            auth_principal.can_download(),
-            auth_principal.can_manage_server(),
-        )
-        .await
+        load_emby_catalog_batch_context(&state, &user_id, &ancestor_items, query.fields.as_deref())
+            .await
+            .map(Some)
     };
     let resolve_library_node = async {
         if item.library_id == GLOBAL_COLLECTION_LIBRARY_ID {
@@ -181,14 +173,18 @@ pub(super) async fn emby_item_ancestors(
         }
     };
 
-    let (mut ancestors, library_node) =
-        match tokio::try_join!(render_ancestors, resolve_library_node) {
+    let (ancestors_ctx, library_node) =
+        match tokio::try_join!(load_ancestors_ctx, resolve_library_node) {
             Ok(result) => result,
             Err(status) => return status.into_response(),
         };
-    if let Some(library_node) = library_node {
-        ancestors.push(library_node);
-    }
 
-    Json(ancestors).into_response()
+    emby_catalog_ancestors_response(
+        &ancestor_items,
+        ancestors_ctx.as_ref(),
+        &state.server_id,
+        auth_principal.can_download(),
+        auth_principal.can_manage_server(),
+        library_node.as_ref(),
+    )
 }

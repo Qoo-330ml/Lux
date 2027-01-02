@@ -1,8 +1,10 @@
 import { Download, Ellipsis, Image as ImageIcon, Lock, MessageSquareText, Pencil, RefreshCw, ScanLine, ScanSearch, Split, Subtitles, Trash2, Unlock, X } from "lucide-react";
+import { QueryClientContext } from "@tanstack/react-query";
 import { createPortal } from "react-dom";
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { useCallback, useContext, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import type { MediaItem, MetadataRefreshMode } from "../../lib/api/types";
 import { imageUrl } from "../../lib/media/display";
+import { useItemMetadataRefreshMode } from "./useItemMetadataRefreshMode";
 import { usePopoverPosition } from "./usePopoverPosition";
 
 type MediaActionMenuProps = {
@@ -16,7 +18,7 @@ type MediaActionMenuProps = {
   onIdentify?: () => void;
   onLockMetadata?: () => void;
   onUnlockMetadata?: () => void;
-  onRefreshMetadata?: () => void;
+  onRefreshMetadata?: (mode?: MetadataRefreshMode) => void;
   refreshMode?: MetadataRefreshMode;
   onScanFolder?: () => void;
   onManageMergeSources?: () => void;
@@ -178,16 +180,7 @@ export function MediaActionMenu({ item, canDownload = true, onEditMetadata, onEd
     || Boolean(onManageMergeSources);
   const posterUrl = imageUrl(item, "poster");
   const downloadUrl = mediaDownloadUrl(item, sourceId);
-  const refreshLabel = refreshMode === "FULL_REFRESH"
-    ? "全量刷新元数据"
-    : refreshMode === "FILL_MISSING"
-      ? "补全缺失元数据"
-      : "刷新元数据";
-  const refreshTitle = refreshMode === "FULL_REFRESH"
-    ? "重新获取并覆盖未锁定的元数据和图片"
-    : refreshMode === "FILL_MISSING"
-      ? "只补全缺失的元数据和图片"
-      : undefined;
+  const hasQueryClient = Boolean(useContext(QueryClientContext));
 
   useEffect(() => {
     if (!contextPoint || isFolder || !hasAnyAction) return;
@@ -377,17 +370,17 @@ export function MediaActionMenu({ item, canDownload = true, onEditMetadata, onEd
             </button>
           ) : null}
           {onRefreshMetadata && !isVideo ? (
-            <button
-              className="lux-media-action"
-              data-action="refresh-metadata"
-              type="button"
-              role="menuitem"
-              title={refreshTitle}
-              onClick={() => runMenuAction(onRefreshMetadata)}
-            >
-              <RefreshCw size={17} aria-hidden="true" />
-              <span>{refreshLabel}</span>
-            </button>
+            hasQueryClient && refreshMode === undefined ? (
+              <LazyRefreshMetadataMenuItem
+                item={item}
+                onTrigger={(mode) => runMenuAction(() => onRefreshMetadata(mode))}
+              />
+            ) : (
+              <RefreshMetadataMenuButton
+                refreshMode={refreshMode}
+                onClick={() => runMenuAction(() => onRefreshMetadata(refreshMode))}
+              />
+            )
           ) : null}
           {onScanFolder ? (
             <button
@@ -441,5 +434,54 @@ export function MediaActionMenu({ item, canDownload = true, onEditMetadata, onEd
         document.body,
       ) : null}
     </div>
+  );
+}
+
+function LazyRefreshMetadataMenuItem({
+  item,
+  onTrigger,
+}: {
+  item: MediaItem;
+  onTrigger: (mode?: MetadataRefreshMode) => void;
+}) {
+  const resolvedMode = useItemMetadataRefreshMode(item, true);
+  return (
+    <RefreshMetadataMenuButton
+      refreshMode={resolvedMode}
+      onClick={() => onTrigger(resolvedMode)}
+    />
+  );
+}
+
+function RefreshMetadataMenuButton({
+  refreshMode,
+  onClick,
+}: {
+  refreshMode?: MetadataRefreshMode;
+  onClick: () => void;
+}) {
+  const refreshLabel = refreshMode === "FULL_REFRESH"
+    ? "全量刷新元数据"
+    : refreshMode === "FILL_MISSING"
+      ? "补全缺失元数据"
+      : "刷新元数据";
+  const refreshTitle = refreshMode === "FULL_REFRESH"
+    ? "重新获取并覆盖未锁定的元数据和图片"
+    : refreshMode === "FILL_MISSING"
+      ? "只补全缺失的元数据和图片"
+      : undefined;
+
+  return (
+    <button
+      className="lux-media-action"
+      data-action="refresh-metadata"
+      type="button"
+      role="menuitem"
+      title={refreshTitle}
+      onClick={onClick}
+    >
+      <RefreshCw size={17} aria-hidden="true" />
+      <span>{refreshLabel}</span>
+    </button>
   );
 }

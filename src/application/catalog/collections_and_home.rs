@@ -39,10 +39,6 @@ impl CatalogService {
             return Err(CatalogError::AccessDenied);
         }
         let content_restrictions = self.content_restrictions_for_principal(principal).await?;
-        let total = self
-            .database
-            .count_catalog_children(parent_id, item_types, content_restrictions.as_ref())
-            .await?;
         let storage_sort = sort.map(|(sort_by, descending)| {
             let sort_by = match sort_by {
                 CatalogSort::Name => StorageCatalogSort::Name,
@@ -54,17 +50,21 @@ impl CatalogService {
             };
             (sort_by, descending)
         });
-        let rows = self
-            .database
-            .list_catalog_children(
+        let (total, rows) = tokio::try_join!(
+            self.database.count_catalog_children(
+                parent_id,
+                item_types,
+                content_restrictions.as_ref(),
+            ),
+            self.database.list_catalog_children(
                 parent_id,
                 item_types,
                 storage_sort,
                 content_restrictions.as_ref(),
                 offset,
                 limit,
-            )
-            .await?;
+            ),
+        )?;
         let mut items = assemble_items(rows);
         if matches!(item_types, "SEASON" | "EPISODE") {
             self.populate_item_details_and_episode_counts(
@@ -97,24 +97,26 @@ impl CatalogService {
         // the season's parent series and keep the season filter on the
         // selected season. Standard requests continue to use the supplied
         // series ID unchanged.
-        let route_item = assemble_items(self.database.find_catalog_rows(series_id).await?)
-            .into_iter()
-            .next();
-        let (resolved_series_id, resolved_season_id) = match route_item {
-            Some(item) if item.item_type == "SEASON" => (
-                item.parent_id.unwrap_or_else(|| series_id.to_owned()),
-                Some(series_id.to_owned()),
-            ),
-            _ => (series_id.to_owned(), season_id.map(str::to_owned)),
+        let route_item = self
+            .database
+            .find_catalog_item_kind_and_parent(series_id)
+            .await?;
+        let (resolved_series_id, resolved_season_id, season_verified) = match route_item {
+            Some(item) if item.item_type == "SEASON" => {
+                let verified = item.parent_id.is_some();
+                (
+                    item.parent_id.unwrap_or_else(|| series_id.to_owned()),
+                    Some(series_id.to_owned()),
+                    verified,
+                )
+            }
+            _ => (series_id.to_owned(), season_id.map(str::to_owned), false),
         };
-        if let Some(season_id) = resolved_season_id.as_deref() {
+        if !season_verified && let Some(season_id) = resolved_season_id.as_deref() {
             let season = self
                 .database
-                .find_catalog_rows(season_id)
-                .await
-                .map(assemble_items)?
-                .into_iter()
-                .next()
+                .find_catalog_item_kind_and_parent(season_id)
+                .await?
                 .filter(|item| {
                     item.item_type == "SEASON"
                         && item.parent_id.as_deref() == Some(resolved_series_id.as_str())
@@ -134,16 +136,26 @@ impl CatalogService {
                 limit,
             )
             .await?;
-        let rows = self.database.list_catalog_rows_by_ids(&item_ids).await?;
-        let items_by_id = assemble_items(rows)
+        if item_ids.is_empty() {
+            return Ok(CatalogPage::new(Vec::new(), total, offset, limit));
+        }
+        let (rows, details) = tokio::try_join!(
+            self.database.list_catalog_rows_by_ids(&item_ids),
+            self.database.list_catalog_details_by_ids(&item_ids),
+        )?;
+        let mut items_by_id = assemble_items(rows)
             .into_iter()
             .map(|item| (item.id.clone(), item))
             .collect::<HashMap<_, _>>();
-        let mut items = item_ids
-            .iter()
-            .filter_map(|item_id| items_by_id.get(item_id).cloned())
-            .collect::<Vec<_>>();
-        self.populate_item_details(&mut items).await?;
+        let mut items = Vec::with_capacity(item_ids.len());
+        for item_id in &item_ids {
+            if let Some(mut item) = items_by_id.remove(item_id) {
+                if let Some(detail) = details.get(item_id) {
+                    apply_catalog_detail(&mut item, detail);
+                }
+                items.push(item);
+            }
+        }
         Ok(CatalogPage::new(items, total, offset, limit))
     }
 
@@ -227,15 +239,17 @@ impl CatalogService {
         offset: i64,
         limit: i64,
     ) -> Result<CatalogPage, CatalogError> {
-        let rows = self.database.list_catalog_rows_by_ids(&member_ids).await?;
+        if member_ids.is_empty() {
+            return Ok(CatalogPage::new(Vec::new(), total, offset, limit));
+        }
+        let (rows, details) = tokio::try_join!(
+            self.database.list_catalog_rows_by_ids(&member_ids),
+            self.database.list_catalog_details_by_ids(&member_ids),
+        )?;
         let mut items_by_id = assemble_items(rows)
             .into_iter()
             .map(|item| (item.id.clone(), item))
             .collect::<HashMap<_, _>>();
-        let details = self
-            .database
-            .list_catalog_details_by_ids(&member_ids)
-            .await?;
         let mut items = Vec::with_capacity(member_ids.len());
         for member_id in member_ids {
             if let Some(mut item) = items_by_id.remove(&member_id) {
@@ -314,6 +328,7 @@ impl CatalogService {
             limit,
             true,
             content_restrictions.as_ref(),
+            crate::storage::CatalogRowProjection::Summary,
         )
         .await
     }
@@ -359,6 +374,7 @@ impl CatalogService {
             limit,
             true,
             content_restrictions,
+            crate::storage::CatalogRowProjection::Full,
         )
         .await
     }
@@ -378,6 +394,7 @@ impl CatalogService {
             limit,
             true,
             content_restrictions,
+            crate::storage::CatalogRowProjection::Summary,
         )
         .await
     }
@@ -392,6 +409,7 @@ impl CatalogService {
             .await?)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn list_continue_watching_for_library_ids_with_grouping(
         &self,
         library_ids: &[String],
@@ -400,6 +418,7 @@ impl CatalogService {
         limit: i64,
         include_next_unplayed_episode: bool,
         content_restrictions: Option<&UserContentRestrictions>,
+        projection: crate::storage::CatalogRowProjection,
     ) -> Result<CatalogPage, CatalogError> {
         let (played_percent, minimum_ticks) = self.database.home_resume_settings(user_id).await?;
         let pointer_query = ResumePointerQuery {
@@ -416,8 +435,9 @@ impl CatalogService {
             && include_next_unplayed_episode
             && self.read_model_ready().await
         {
-            if let Some((items, total)) =
-                self.continue_watching_from_pointers(&pointer_query).await?
+            if let Some((items, total)) = self
+                .continue_watching_from_pointers(&pointer_query, projection)
+                .await?
             {
                 return Ok(CatalogPage::new(items, total, offset, limit));
             }
@@ -456,6 +476,7 @@ impl CatalogService {
     async fn continue_watching_from_pointers(
         &self,
         query: &ResumePointerQuery<'_>,
+        projection: crate::storage::CatalogRowProjection,
     ) -> Result<Option<(Vec<CatalogItem>, i64)>, CatalogError> {
         let (ids, total) = self.database.list_resume_pointer_ids(query).await?;
         if ids.is_empty() {
@@ -469,7 +490,10 @@ impl CatalogService {
                 .is_some();
             return Ok(rebuilt.then_some((Vec::new(), 0)));
         }
-        let rows = self.database.read_model_rows_in_id_order(&ids).await?;
+        let rows = self
+            .database
+            .read_model_rows_in_id_order_with_projection(&ids, projection)
+            .await?;
         let mut present = HashSet::with_capacity(ids.len());
         for row in &rows {
             present.insert(row.item_id.as_str());
@@ -639,9 +663,14 @@ impl CatalogService {
             self.compare_recently_added(&read_model_query, &item_ids, total)
                 .await;
         }
-        let rows = self.database.list_catalog_rows_by_ids(&item_ids).await?;
+        if item_ids.is_empty() {
+            return Ok(CatalogPage::new(Vec::new(), total, offset, limit));
+        }
+        let (rows, details) = tokio::try_join!(
+            self.database.list_catalog_rows_by_ids(&item_ids),
+            self.database.list_catalog_details_by_ids(&item_ids),
+        )?;
         let mut items = assemble_items(rows);
-        let details = self.database.list_catalog_details_by_ids(&item_ids).await?;
         for item in &mut items {
             if let Some(detail) = details.get(&item.id) {
                 apply_catalog_detail(item, detail);
@@ -660,12 +689,17 @@ impl CatalogService {
         offset: i64,
         limit: i64,
     ) -> Result<Option<CatalogPage>, CatalogError> {
-        let rows = self.database.list_catalog_rows_by_ids(item_ids).await?;
+        if item_ids.is_empty() {
+            return Ok(Some(CatalogPage::new(Vec::new(), total, offset, limit)));
+        }
+        let (rows, details) = tokio::try_join!(
+            self.database.list_catalog_rows_by_ids(item_ids),
+            self.database.list_catalog_details_by_ids(item_ids),
+        )?;
         let mut items = assemble_items(rows);
         if items.len() != item_ids.len() {
             return Ok(None);
         }
-        let details = self.database.list_catalog_details_by_ids(item_ids).await?;
         for item in &mut items {
             if let Some(detail) = details.get(&item.id) {
                 apply_catalog_detail(item, detail);
@@ -777,16 +811,39 @@ impl CatalogService {
                 .is_some();
             return Ok(rebuilt.then(Vec::new));
         }
+        let total_ids = grouped_ids.iter().map(|(_, ids)| ids.len()).sum();
+        let mut all_ids = Vec::with_capacity(total_ids);
+        let mut seen_ids = HashSet::with_capacity(total_ids);
+        for (_, ids) in &grouped_ids {
+            for id in ids {
+                if seen_ids.insert(id.as_str()) {
+                    all_ids.push(id.clone());
+                }
+            }
+        }
+        let rows = self
+            .database
+            .read_model_rows_for_ids(&all_ids, crate::storage::CatalogRowProjection::Summary)
+            .await?;
+        let mut items = assemble_items(rows);
+        if items.len() != all_ids.len() {
+            return Ok(None);
+        }
+        self.populate_episode_counts(&mut items, None).await?;
+        let mut items_by_id = items
+            .into_iter()
+            .map(|item| (item.id.clone(), item))
+            .collect::<HashMap<_, _>>();
         let mut grouped = Vec::with_capacity(grouped_ids.len());
         for (library_id, ids) in grouped_ids {
-            let rows = self.database.list_catalog_rows_by_ids(&ids).await?;
-            let mut items = assemble_items(rows);
-            if items.len() != ids.len() {
-                return Ok(None);
+            let mut library_items = Vec::with_capacity(ids.len());
+            for id in ids {
+                let Some(item) = items_by_id.remove(&id) else {
+                    return Ok(None);
+                };
+                library_items.push(item);
             }
-            self.populate_episode_counts(&mut items, None).await?;
-            let items = reorder_catalog_items(items, &ids);
-            grouped.push((library_id, items));
+            grouped.push((library_id, library_items));
         }
         Ok(Some(grouped))
     }
@@ -877,10 +934,15 @@ impl CatalogService {
             .find_recommendation_daily_batch(user_id, &library_scope_key, batch_key)
             .await?
         {
-            let rows = self.database.list_catalog_rows_by_ids(&item_ids).await?;
-            let mut items = reorder_catalog_items(assemble_items(rows), &item_ids);
+            if item_ids.is_empty() {
+                return Ok(Vec::new());
+            }
             // Same reason as the fresh batch below: a slide is looked up by its external ids.
-            let details = self.database.list_catalog_details_by_ids(&item_ids).await?;
+            let (rows, details) = tokio::try_join!(
+                self.database.list_catalog_rows_by_ids(&item_ids),
+                self.database.list_catalog_details_by_ids(&item_ids),
+            )?;
+            let mut items = reorder_catalog_items(assemble_items(rows), &item_ids);
             apply_catalog_details(&mut items, &details);
             items.retain(|item| {
                 library_ids
@@ -902,12 +964,17 @@ impl CatalogService {
                 content_restrictions.cloned(),
             )
             .await?;
-        let rows = self.database.list_catalog_rows_by_ids(&item_ids).await?;
-        let mut items = reorder_catalog_items(assemble_items(rows), &item_ids);
+        if item_ids.is_empty() {
+            return Ok(Vec::new());
+        }
         // The stored detail row is where an item's external identifiers live, and the carousel is read
         // by them: the client asks the ratings service about a slide by TMDb / IMDb / TVDb id, so a
         // slide assembled without this answers an empty providerIds and has nothing to ask about.
-        let details = self.database.list_catalog_details_by_ids(&item_ids).await?;
+        let (rows, details) = tokio::try_join!(
+            self.database.list_catalog_rows_by_ids(&item_ids),
+            self.database.list_catalog_details_by_ids(&item_ids),
+        )?;
+        let mut items = reorder_catalog_items(assemble_items(rows), &item_ids);
         apply_catalog_details(&mut items, &details);
         items.retain(|item| {
             library_ids
@@ -964,9 +1031,9 @@ impl CatalogService {
                     batch_key,
                 )
                 .await?;
-            let rows = service
+            let candidates = service
                 .database
-                .list_recommendation_candidate_pool_with_restrictions(
+                .list_recommendation_candidate_pool_lean_with_restrictions(
                     &user_id,
                     &library_ids,
                     RECOMMENDATION_CANDIDATE_POOL_PER_TYPE,
@@ -975,15 +1042,18 @@ impl CatalogService {
                     content_restrictions.as_ref(),
                 )
                 .await?;
-            let items = daily_recommendation_items_with_cooldown(
-                assemble_items(rows),
+            let ordered = daily_recommendation_items_with_cooldown(
+                candidates,
                 &user_id,
                 batch_key,
                 RECOMMENDATION_FEATURED_LIMIT,
                 RECOMMENDATION_CANDIDATE_POOL as usize,
                 &recent_batches,
             );
-            let item_ids = items.iter().map(|item| item.id.clone()).collect::<Vec<_>>();
+            let item_ids = ordered
+                .into_iter()
+                .map(|candidate| candidate.id)
+                .collect::<Vec<_>>();
             let inserted = service
                 .database
                 .save_recommendation_daily_batch(&user_id, &library_scope_key, batch_key, &item_ids)
@@ -1015,14 +1085,15 @@ impl CatalogService {
             .filter(|item| item.item_type == "SERIES" || item.item_type == "SEASON")
             .map(|item| item.id.clone())
             .collect::<Vec<_>>();
-        let episode_counts = self
-            .database
-            .list_episode_counts(&item_ids, content_restrictions)
-            .await?;
-        let details = self
-            .database
-            .list_catalog_details_without_episode_counts_by_ids(&item_ids)
-            .await?;
+        if item_ids.is_empty() {
+            return Ok(());
+        }
+        let (episode_counts, details) = tokio::try_join!(
+            self.database
+                .list_episode_counts(&item_ids, content_restrictions),
+            self.database
+                .list_catalog_details_without_episode_counts_by_ids(&item_ids),
+        )?;
         for item in &mut *items {
             if let Some(detail) = details.get(&item.id) {
                 item.season_count = Some(detail.season_count);
@@ -1038,6 +1109,9 @@ impl CatalogService {
         items: &mut [CatalogItem],
         content_restrictions: Option<&UserContentRestrictions>,
     ) -> Result<(), CatalogError> {
+        if items.is_empty() {
+            return Ok(());
+        }
         let item_ids = items.iter().map(|item| item.id.clone()).collect::<Vec<_>>();
         let episode_item_ids = items
             .iter()
@@ -1047,8 +1121,15 @@ impl CatalogService {
         let (details, episode_counts) = tokio::try_join!(
             self.database
                 .list_catalog_details_without_episode_counts_by_ids(&item_ids),
-            self.database
-                .list_episode_counts(&episode_item_ids, content_restrictions),
+            async {
+                if episode_item_ids.is_empty() {
+                    Ok(HashMap::new())
+                } else {
+                    self.database
+                        .list_episode_counts(&episode_item_ids, content_restrictions)
+                        .await
+                }
+            },
         )?;
         for item in &mut *items {
             if let Some(detail) = details.get(&item.id) {
@@ -1057,17 +1138,6 @@ impl CatalogService {
                 item.series_name = detail.series_name.clone();
             }
             item.episode_count = episode_counts.get(&item.id).copied();
-        }
-        Ok(())
-    }
-
-    async fn populate_item_details(&self, items: &mut [CatalogItem]) -> Result<(), CatalogError> {
-        let item_ids = items.iter().map(|item| item.id.clone()).collect::<Vec<_>>();
-        let details = self.database.list_catalog_details_by_ids(&item_ids).await?;
-        for item in items {
-            if let Some(detail) = details.get(&item.id) {
-                apply_catalog_detail(item, detail);
-            }
         }
         Ok(())
     }
@@ -1310,9 +1380,42 @@ impl CatalogService {
         if let Some(allowed_libraries) = allowed_libraries {
             items.retain(|item| allowed_libraries.contains(&item.library_id));
         }
-        self.populate_item_details(&mut items).await?;
-        self.populate_image_tags(&mut items).await?;
-        self.populate_chapters(&mut items).await?;
+        if items.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let filtered_ids = items.iter().map(|item| item.id.clone()).collect::<Vec<_>>();
+        let tag_ids = collect_image_tag_lookup_ids(&items);
+        let source_ids = items
+            .iter()
+            .flat_map(|item| item.media_sources.iter().map(|source| source.id.clone()))
+            .collect::<Vec<_>>();
+        let (details, tags, chapters) = tokio::try_join!(
+            self.database.list_catalog_details_by_ids(&filtered_ids),
+            self.database.list_catalog_image_tags_by_ids(&tag_ids),
+            async {
+                if source_ids.is_empty() {
+                    Ok(HashMap::new())
+                } else {
+                    self.database
+                        .list_media_chapters_by_source_ids(&source_ids)
+                        .await
+                }
+            },
+        )?;
+        for item in &mut items {
+            if let Some(detail) = details.get(&item.id) {
+                apply_catalog_detail(item, detail);
+            }
+            for source in &mut item.media_sources {
+                source.chapters = chapters
+                    .get(&source.id)
+                    .map(|source_chapters| {
+                        source_chapters.iter().map(CatalogChapter::from).collect()
+                    })
+                    .unwrap_or_default();
+            }
+        }
+        apply_image_tags(&mut items, &tags);
         Ok(items
             .into_iter()
             .map(|item| (item.id.clone(), item))
@@ -1336,8 +1439,16 @@ impl CatalogService {
         if item_ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let mut items = assemble_items(self.database.list_catalog_rows_by_ids(item_ids).await?);
-        self.populate_item_details(&mut items).await?;
+        let (rows, details) = tokio::try_join!(
+            self.database.list_catalog_rows_by_ids(item_ids),
+            self.database.list_catalog_details_by_ids(item_ids),
+        )?;
+        let mut items = assemble_items(rows);
+        for item in &mut items {
+            if let Some(detail) = details.get(&item.id) {
+                apply_catalog_detail(item, detail);
+            }
+        }
         Ok(items
             .into_iter()
             .map(|item| (item.id.clone(), item))
@@ -1389,74 +1500,15 @@ impl CatalogService {
     }
 
     pub async fn populate_image_tags(&self, items: &mut [CatalogItem]) -> Result<(), CatalogError> {
-        let item_ids = items.iter().map(|item| item.id.clone()).collect::<Vec<_>>();
+        if items.is_empty() {
+            return Ok(());
+        }
+        let all_ids = collect_image_tag_lookup_ids(items);
         let tags = self
             .database
-            .list_catalog_image_tags_by_ids(&item_ids)
+            .list_catalog_image_tags_by_ids(&all_ids)
             .await?;
-        for item in &mut *items {
-            item.fanart_image_tags.clear();
-            let Some(item_tags) = tags.get(&item.id) else {
-                continue;
-            };
-            for tag in item_tags {
-                if tag.image_type != "FANART" && tag.image_index != 0 {
-                    continue;
-                }
-                match tag.image_type.as_str() {
-                    "POSTER" => item.poster_image_tag = Some(tag.id.clone()),
-                    "FANART" => item.fanart_image_tags.push(tag.id.clone()),
-                    "THUMB" => item.thumb_image_tag = Some(tag.id.clone()),
-                    "LOGO" => item.logo_image_tag = Some(tag.id.clone()),
-                    "BANNER" => item.banner_image_tag = Some(tag.id.clone()),
-                    "DISC" => item.disc_image_tag = Some(tag.id.clone()),
-                    "ART" => item.art_image_tag = Some(tag.id.clone()),
-                    "WALLPAPER" => item.wallpaper_image_tag = Some(tag.id.clone()),
-                    _ => {}
-                }
-            }
-            item.fanart_image_tag = item.fanart_image_tags.first().cloned();
-        }
-        let series_ids = items
-            .iter()
-            .filter(|item| matches!(item.item_type.as_str(), "SEASON" | "EPISODE"))
-            .filter_map(|item| item.series_id.clone().or_else(|| item.parent_id.clone()))
-            .collect::<Vec<_>>();
-        if !series_ids.is_empty() {
-            let series_tags = self
-                .database
-                .list_catalog_image_tags_by_ids(&series_ids)
-                .await?;
-            for item in items
-                .iter_mut()
-                .filter(|item| matches!(item.item_type.as_str(), "SEASON" | "EPISODE"))
-            {
-                let Some(series_id) = item.series_id.clone().or_else(|| item.parent_id.clone())
-                else {
-                    continue;
-                };
-                let Some(tags) = series_tags.get(&series_id) else {
-                    continue;
-                };
-                let mut fanart = Vec::new();
-                for tag in tags {
-                    match tag.image_type.as_str() {
-                        "POSTER" if tag.image_index == 0 => {
-                            item.series_primary_image_tag = Some(tag.id.clone())
-                        }
-                        "FANART" if tag.image_index == 0 => fanart.push(tag.id.clone()),
-                        "LOGO" if tag.image_index == 0 => {
-                            item.series_logo_image_tag = Some(tag.id.clone())
-                        }
-                        "THUMB" if tag.image_index == 0 => {
-                            item.series_thumb_image_tag = Some(tag.id.clone())
-                        }
-                        _ => {}
-                    }
-                }
-                item.series_fanart_image_tags = fanart;
-            }
-        }
+        apply_image_tags(items, &tags);
         Ok(())
     }
 
@@ -1687,18 +1739,15 @@ impl CatalogService {
         if ancestor_ids.is_empty() {
             return Ok(Some((item, Vec::new())));
         }
-        let rows = self
-            .database
-            .list_ancestor_catalog_rows_by_ids(&ancestor_ids)
-            .await?;
+        let (rows, details) = tokio::try_join!(
+            self.database
+                .list_ancestor_catalog_rows_by_ids(&ancestor_ids),
+            self.database.list_catalog_details_by_ids(&ancestor_ids),
+        )?;
         let mut items_by_id = assemble_items(rows)
             .into_iter()
             .map(|ancestor| (ancestor.id.clone(), ancestor))
             .collect::<HashMap<_, _>>();
-        let details = self
-            .database
-            .list_catalog_details_by_ids(&ancestor_ids)
-            .await?;
         let mut ancestors = Vec::with_capacity(ancestor_ids.len());
         for ancestor_id in ancestor_ids {
             let Some(mut ancestor) = items_by_id.remove(&ancestor_id) else {
@@ -1733,12 +1782,22 @@ impl CatalogService {
         search: CatalogSearchQuery<'_>,
     ) -> Result<CatalogPage, CatalogError> {
         let (ids, total) = self.database.search_catalog_item_ids(&search).await?;
-        let rows = self.database.list_catalog_rows_by_ids(&ids).await?;
+        if ids.is_empty() {
+            return Ok(CatalogPage::new(
+                Vec::new(),
+                total,
+                search.offset,
+                search.limit,
+            ));
+        }
+        let (rows, details) = tokio::try_join!(
+            self.database.list_catalog_rows_by_ids(&ids),
+            self.database.list_catalog_details_by_ids(&ids),
+        )?;
         let mut items_by_id = assemble_items(rows)
             .into_iter()
             .map(|item| (item.id.clone(), item))
             .collect::<HashMap<_, _>>();
-        let details = self.database.list_catalog_details_by_ids(&ids).await?;
         let mut items = Vec::with_capacity(ids.len());
         for item_id in ids {
             // The row is only needed once; taking it out of the map avoids a deep clone per result.
@@ -1751,5 +1810,72 @@ impl CatalogService {
             items.push(item);
         }
         Ok(CatalogPage::new(items, total, search.offset, search.limit))
+    }
+}
+
+fn collect_image_tag_lookup_ids(items: &[CatalogItem]) -> Vec<String> {
+    let mut seen = HashSet::with_capacity(items.len());
+    let mut all_ids = Vec::with_capacity(items.len());
+    for item in items {
+        if seen.insert(item.id.as_str()) {
+            all_ids.push(item.id.clone());
+        }
+        if matches!(item.item_type.as_str(), "SEASON" | "EPISODE")
+            && let Some(series_id) = item.series_id.as_deref().or(item.parent_id.as_deref())
+            && seen.insert(series_id)
+        {
+            all_ids.push(series_id.to_owned());
+        }
+    }
+    all_ids
+}
+
+fn apply_image_tags(
+    items: &mut [CatalogItem],
+    tags: &HashMap<String, Vec<crate::storage::StoredCatalogImageTag>>,
+) {
+    for item in items {
+        item.fanart_image_tags.clear();
+        if let Some(item_tags) = tags.get(&item.id) {
+            for tag in item_tags {
+                if tag.image_type != "FANART" && tag.image_index != 0 {
+                    continue;
+                }
+                match tag.image_type.as_str() {
+                    "POSTER" => item.poster_image_tag = Some(tag.id.clone()),
+                    "FANART" => item.fanart_image_tags.push(tag.id.clone()),
+                    "THUMB" => item.thumb_image_tag = Some(tag.id.clone()),
+                    "LOGO" => item.logo_image_tag = Some(tag.id.clone()),
+                    "BANNER" => item.banner_image_tag = Some(tag.id.clone()),
+                    "DISC" => item.disc_image_tag = Some(tag.id.clone()),
+                    "ART" => item.art_image_tag = Some(tag.id.clone()),
+                    "WALLPAPER" => item.wallpaper_image_tag = Some(tag.id.clone()),
+                    _ => {}
+                }
+            }
+            item.fanart_image_tag = item.fanart_image_tags.first().cloned();
+        }
+        if matches!(item.item_type.as_str(), "SEASON" | "EPISODE")
+            && let Some(series_id) = item.series_id.as_deref().or(item.parent_id.as_deref())
+            && let Some(series_tags) = tags.get(series_id)
+        {
+            let mut fanart = Vec::new();
+            for tag in series_tags {
+                match tag.image_type.as_str() {
+                    "POSTER" if tag.image_index == 0 => {
+                        item.series_primary_image_tag = Some(tag.id.clone())
+                    }
+                    "FANART" if tag.image_index == 0 => fanart.push(tag.id.clone()),
+                    "LOGO" if tag.image_index == 0 => {
+                        item.series_logo_image_tag = Some(tag.id.clone())
+                    }
+                    "THUMB" if tag.image_index == 0 => {
+                        item.series_thumb_image_tag = Some(tag.id.clone())
+                    }
+                    _ => {}
+                }
+            }
+            item.series_fanart_image_tags = fanart;
+        }
     }
 }

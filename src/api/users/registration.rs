@@ -193,7 +193,7 @@ pub(super) fn registration_request_body_error(headers: &HeaderMap, too_large: bo
 }
 
 pub(super) fn registration_connection_peer(headers: &HeaderMap) -> Option<std::net::IpAddr> {
-    header_str(headers, "x-lux-peer-ip")?.parse().ok()
+    current_request_peer_ip_lossy(headers)
 }
 
 pub(in super::super) async fn auth_submit_public_user_registration(

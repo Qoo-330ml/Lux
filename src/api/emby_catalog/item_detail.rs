@@ -1126,23 +1126,6 @@ impl Serialize for EmbyPersonView<'_> {
     }
 }
 
-pub(in super::super) fn emby_person_json_with_fields(
-    actor: crate::application::people::ActorView,
-    server_id: &str,
-    fields: Option<&str>,
-) -> Value {
-    emby_person_json_with_field_set(actor, server_id, EmbyFieldSet::parse(fields))
-}
-
-pub(super) fn emby_person_json_with_field_set(
-    actor: crate::application::people::ActorView,
-    server_id: &str,
-    field_set: EmbyFieldSet,
-) -> Value {
-    serde_json::to_value(EmbyPersonView::person(&actor, server_id, field_set))
-        .unwrap_or(Value::Null)
-}
-
 pub(in super::super) fn emby_stable_named_id(kind: &str, name: &str) -> String {
     let mut digest = Sha256::new();
     digest.update(b"lux-emby:");

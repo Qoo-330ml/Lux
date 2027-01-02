@@ -11,6 +11,7 @@ use reqwest::{Client, Url};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::fs;
+use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
@@ -378,79 +379,80 @@ impl PluginStore {
             );
             return Err(PluginStoreError::InvalidPackage);
         }
-        let bytes = read_limited_body(
-            response,
-            MAX_PACKAGE_BYTES,
-            PluginStoreError::InvalidPackage,
-        )
-        .await
-        .inspect_err(|error| {
-            tracing::warn!(
-                plugin_id = %entry.id,
-                version = %entry.version,
-                url = %safe_url,
-                %error,
-                "plugin package body download failed"
-            );
-        })?;
         let expected = expected.to_ascii_lowercase();
         let temporary = self
             .config_dir
             .join(format!(".lux-plugin-{}.zip", Uuid::now_v7()));
-        let bytes = bytes.to_vec();
-        let path = temporary.clone();
-        let plugin_id_for_log = entry.id.clone();
-        let version_for_log = entry.version.clone();
-        let safe_url_for_log = safe_url.clone();
-        let result = match tokio::task::spawn_blocking(move || {
-            let actual = format!("{:x}", Sha256::digest(&bytes));
-            if actual != expected {
-                tracing::warn!(
-                    plugin_id = %plugin_id_for_log,
-                    version = %version_for_log,
-                    url = %safe_url_for_log,
-                    expected_sha256 = %expected,
-                    actual_sha256 = %actual,
-                    bytes = bytes.len(),
-                    "plugin package SHA-256 checksum mismatch"
-                );
-                return Err(PluginStoreError::PackageIntegrityMismatch);
-            }
-            let mut file = std::fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&path)
-                .map_err(PluginStoreError::Io)?;
-            file.write_all(&bytes).map_err(PluginStoreError::Io)?;
-            file.sync_all().map_err(PluginStoreError::Io)?;
-            Ok(path)
-        })
-        .await
-        {
-            Ok(result) => result,
-            Err(error) => {
-                let _ = fs::remove_file(&temporary).await;
-                return Err(PluginStoreError::Io(std::io::Error::other(
-                    error.to_string(),
-                )));
-            }
-        };
-        match result {
-            Ok(path) => Ok(path),
-            Err(error) => {
-                if matches!(error, PluginStoreError::Io(_)) {
-                    tracing::warn!(
-                        plugin_id = %entry.id,
-                        version = %entry.version,
-                        path = %temporary.display(),
-                        %error,
-                        "failed to write downloaded plugin archive to disk"
-                    );
+        fs::create_dir_all(&self.config_dir)
+            .await
+            .map_err(PluginStoreError::Io)?;
+        let file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temporary)
+            .await
+            .map_err(PluginStoreError::Io)?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+        let mut hasher = Sha256::new();
+        let mut total_bytes: usize = 0;
+        let mut response = response;
+        let stream_result: Result<(), PluginStoreError> = async {
+            while let Some(chunk) = response.chunk().await.map_err(PluginStoreError::Http)? {
+                total_bytes = total_bytes.saturating_add(chunk.len());
+                if total_bytes > MAX_PACKAGE_BYTES {
+                    return Err(PluginStoreError::InvalidPackage);
                 }
-                let _ = fs::remove_file(&temporary).await;
-                Err(error)
+                hasher.update(&chunk);
+                writer
+                    .write_all(&chunk)
+                    .await
+                    .map_err(PluginStoreError::Io)?;
             }
+            writer.flush().await.map_err(PluginStoreError::Io)?;
+            writer
+                .into_inner()
+                .sync_all()
+                .await
+                .map_err(PluginStoreError::Io)?;
+            Ok(())
         }
+        .await;
+        if let Err(error) = stream_result {
+            if matches!(error, PluginStoreError::Io(_)) {
+                tracing::warn!(
+                    plugin_id = %entry.id,
+                    version = %entry.version,
+                    path = %temporary.display(),
+                    %error,
+                    "failed to write downloaded plugin archive to disk"
+                );
+            } else {
+                tracing::warn!(
+                    plugin_id = %entry.id,
+                    version = %entry.version,
+                    url = %safe_url,
+                    %error,
+                    "plugin package body download failed"
+                );
+            }
+            let _ = fs::remove_file(&temporary).await;
+            return Err(error);
+        }
+        let actual = format!("{:x}", hasher.finalize());
+        if actual != expected {
+            tracing::warn!(
+                plugin_id = %entry.id,
+                version = %entry.version,
+                url = %safe_url,
+                expected_sha256 = %expected,
+                actual_sha256 = %actual,
+                bytes = total_bytes,
+                "plugin package SHA-256 checksum mismatch"
+            );
+            let _ = fs::remove_file(&temporary).await;
+            return Err(PluginStoreError::PackageIntegrityMismatch);
+        }
+        Ok(temporary)
     }
 
     pub async fn fetch_icon(
@@ -573,7 +575,12 @@ async fn read_limited_body(
     maximum: usize,
     too_large: PluginStoreError,
 ) -> Result<Vec<u8>, PluginStoreError> {
-    let mut bytes = Vec::new();
+    let initial_capacity = match response.content_length() {
+        Some(len) if len > maximum as u64 => return Err(too_large),
+        Some(len) => usize::try_from(len).unwrap_or(maximum).min(maximum),
+        None => 0,
+    };
+    let mut bytes = Vec::with_capacity(initial_capacity);
     while let Some(chunk) = response.chunk().await.map_err(PluginStoreError::Http)? {
         if bytes.len().saturating_add(chunk.len()) > maximum {
             return Err(too_large);

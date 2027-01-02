@@ -10,8 +10,21 @@ use hexgate_core::{HexError, Result};
 use sqlx::{QueryBuilder, Sqlite};
 
 use crate::models::*;
-use crate::repos::{Store, db_err, now_iso};
+use crate::repos::{Store, db_err, normalize_utc_rfc3339, now_iso};
 use crate::{parse_compat_timestamp, with_busy_retry};
+
+/// Lightweight status projection of `subscription_share_list_cache` omitting the `entries_gzip` BLOB.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ShareListCacheStatusRow {
+    pub share_code: String,
+    pub status: String,
+    pub expires_at: String,
+}
+
+fn fts_trigram_quote(s: &str) -> String {
+    let escaped = s.replace('"', "\"\"");
+    format!("\"{escaped}\"")
+}
 
 pub const SMART_MEMORY_CONFLICT_MSG: &str = "smart subscription memory revision conflict";
 
@@ -395,7 +408,7 @@ impl Store {
                WHERE s.status = 'active'
                  AND w.in_scope = 1
                  AND w.status IN ('wanted', 'waiting', 'awaiting_subtitles')
-                 AND (w.next_search_at IS NULL OR w.next_search_at = '' OR datetime(w.next_search_at) <= datetime(?))
+                 AND (w.next_search_at IS NULL OR w.next_search_at = '' OR w.next_search_at <= ?)
                ORDER BY s.last_activity_at ASC, w.subscription_id ASC
                LIMIT ?"#,
         )
@@ -848,7 +861,7 @@ impl Store {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
+            .map(normalize_utc_rfc3339);
 
         let mut seen_ids = HashSet::new();
         let mut out = Vec::new();
@@ -867,9 +880,9 @@ impl Store {
                 QueryBuilder::<Sqlite>::new("SELECT * FROM resource_candidates WHERE tmdb_id = ");
             qb.push_bind(filter.tmdb_id);
             if let Some(ref now) = now_str {
-                qb.push(" AND (expires_at IS NULL OR expires_at = '' OR datetime(expires_at) > datetime(");
+                qb.push(" AND (expires_at IS NULL OR expires_at = '' OR expires_at > ");
                 qb.push_bind(now.as_str());
-                qb.push("))");
+                qb.push(")");
             }
             qb.push(" ORDER BY last_seen_at DESC, id DESC LIMIT ");
             qb.push_bind(limit);
@@ -892,9 +905,9 @@ impl Store {
             qb.push_bind(imdb_upper);
             qb.push(")");
             if let Some(ref now) = now_str {
-                qb.push(" AND (expires_at IS NULL OR expires_at = '' OR datetime(expires_at) > datetime(");
+                qb.push(" AND (expires_at IS NULL OR expires_at = '' OR expires_at > ");
                 qb.push_bind(now.as_str());
-                qb.push("))");
+                qb.push(")");
             }
             qb.push(" ORDER BY last_seen_at DESC, id DESC LIMIT ");
             qb.push_bind(limit);
@@ -913,9 +926,9 @@ impl Store {
                 QueryBuilder::<Sqlite>::new("SELECT * FROM resource_candidates WHERE douban_id = ");
             qb.push_bind(douban);
             if let Some(ref now) = now_str {
-                qb.push(" AND (expires_at IS NULL OR expires_at = '' OR datetime(expires_at) > datetime(");
+                qb.push(" AND (expires_at IS NULL OR expires_at = '' OR expires_at > ");
                 qb.push_bind(now.as_str());
-                qb.push("))");
+                qb.push(")");
             }
             qb.push(" ORDER BY last_seen_at DESC, id DESC LIMIT ");
             qb.push_bind(limit);
@@ -927,7 +940,9 @@ impl Store {
             append_unique(rows);
         }
 
-        let mut kw_patterns = Vec::new();
+        let use_fts = self.candidates_fts_enabled();
+        let mut fts_terms = Vec::new();
+        let mut like_patterns = Vec::new();
         let mut seen_kw = HashSet::new();
         for raw_title in &filter.titles {
             let kw = compact_candidate_keyword(raw_title);
@@ -943,14 +958,41 @@ impl Store {
                 continue;
             }
             if seen_kw.insert(kw.clone()) {
-                kw_patterns.push(format!("%{}%", escape_sql_like(&kw)));
+                if use_fts && char_len >= 3 {
+                    fts_terms.push(fts_trigram_quote(&kw));
+                } else {
+                    like_patterns.push(format!("%{}%", escape_sql_like(&kw)));
+                }
             }
         }
 
-        if !kw_patterns.is_empty() {
+        if !fts_terms.is_empty() {
+            has_filter = true;
+            let fts_expr = fts_terms.join(" OR ");
+            let mut qb = QueryBuilder::<Sqlite>::new(
+                "SELECT * FROM resource_candidates WHERE id IN (SELECT rowid FROM resource_candidates_fts WHERE resource_candidates_fts MATCH ",
+            );
+            qb.push_bind(fts_expr);
+            qb.push(")");
+            if let Some(ref now) = now_str {
+                qb.push(" AND (expires_at IS NULL OR expires_at = '' OR expires_at > ");
+                qb.push_bind(now.as_str());
+                qb.push(")");
+            }
+            qb.push(" ORDER BY last_seen_at DESC, id DESC LIMIT ");
+            qb.push_bind(limit);
+            let rows: Vec<ResourceCandidateRow> = qb
+                .build_query_as()
+                .fetch_all(self.pool())
+                .await
+                .map_err(db_err)?;
+            append_unique(rows);
+        }
+
+        if !like_patterns.is_empty() {
             has_filter = true;
             let mut qb = QueryBuilder::<Sqlite>::new("SELECT * FROM resource_candidates WHERE (");
-            for (idx, pat) in kw_patterns.iter().enumerate() {
+            for (idx, pat) in like_patterns.iter().enumerate() {
                 if idx > 0 {
                     qb.push(" OR ");
                 }
@@ -960,9 +1002,9 @@ impl Store {
             }
             qb.push(")");
             if let Some(ref now) = now_str {
-                qb.push(" AND (expires_at IS NULL OR expires_at = '' OR datetime(expires_at) > datetime(");
+                qb.push(" AND (expires_at IS NULL OR expires_at = '' OR expires_at > ");
                 qb.push_bind(now.as_str());
-                qb.push("))");
+                qb.push(")");
             }
             qb.push(" ORDER BY last_seen_at DESC, id DESC LIMIT ");
             qb.push_bind(limit);
@@ -983,11 +1025,9 @@ impl Store {
         let mut qb_recent =
             QueryBuilder::<Sqlite>::new("SELECT * FROM resource_candidates WHERE 1 = 1");
         if let Some(ref now) = now_str {
-            qb_recent.push(
-                " AND (expires_at IS NULL OR expires_at = '' OR datetime(expires_at) > datetime(",
-            );
+            qb_recent.push(" AND (expires_at IS NULL OR expires_at = '' OR expires_at > ");
             qb_recent.push_bind(now.as_str());
-            qb_recent.push("))");
+            qb_recent.push(")");
         }
         qb_recent.push(" ORDER BY last_seen_at DESC, id DESC LIMIT ");
         qb_recent.push_bind(recent_cap);
@@ -1427,7 +1467,7 @@ impl Store {
                 let out = if !act.dedupe_key.trim().is_empty() {
                     let existing: Option<SubscriptionActivityRow> = sqlx::query_as(
                         r#"SELECT * FROM subscription_activities
-                           WHERE subscription_id = ? AND dedupe_key = ? AND datetime(updated_at) >= datetime(?)
+                           WHERE subscription_id = ? AND dedupe_key = ? AND updated_at >= ?
                            ORDER BY updated_at DESC LIMIT 1"#,
                     )
                     .bind(act.subscription_id)
@@ -1682,6 +1722,7 @@ impl Store {
         } else {
             row.status.trim()
         };
+        let norm_expires = normalize_utc_rfc3339(&row.expires_at);
         sqlx::query(
             r#"INSERT INTO subscription_share_list_cache
                (share_code, provider, status, share_title, entries_gzip, expires_at, updated_at)
@@ -1699,7 +1740,7 @@ impl Store {
         .bind(status)
         .bind(&row.share_title)
         .bind(&row.entries_gzip)
-        .bind(&row.expires_at)
+        .bind(&norm_expires)
         .bind(&now)
         .execute(self.pool())
         .await
@@ -1707,16 +1748,102 @@ impl Store {
         Ok(())
     }
 
+    /// Batch-fetch active (non-expired) share list cache statuses omitting `entries_gzip` BLOBs.
+    pub async fn load_share_list_cache_statuses_batch(
+        &self,
+        share_codes: &[String],
+    ) -> Result<HashMap<String, ShareListCacheStatusRow>> {
+        let mut out = HashMap::new();
+        let mut seen = BTreeSet::new();
+        let mut unique: Vec<String> = Vec::with_capacity(share_codes.len());
+        for raw in share_codes {
+            let code = raw.trim().to_ascii_lowercase();
+            if !code.is_empty() && seen.insert(code.clone()) {
+                unique.push(code);
+            }
+        }
+        if unique.is_empty() {
+            return Ok(out);
+        }
+        let now = Utc::now();
+        for chunk in unique.chunks(400) {
+            let mut qb = QueryBuilder::<Sqlite>::new(
+                "SELECT share_code, status, expires_at FROM subscription_share_list_cache WHERE share_code IN (",
+            );
+            let mut sep = qb.separated(", ");
+            for code in chunk {
+                sep.push_bind(code.as_str());
+            }
+            sep.push_unseparated(")");
+            let rows: Vec<ShareListCacheStatusRow> = qb
+                .build_query_as()
+                .fetch_all(self.pool())
+                .await
+                .map_err(db_err)?;
+            for row in rows {
+                if parse_compat_timestamp(&row.expires_at).is_some_and(|exp| now < exp) {
+                    out.insert(row.share_code.clone(), row);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub async fn prune_expired_share_list_cache(&self) -> Result<u64> {
         let now = now_iso();
-        let res = sqlx::query(
-            "DELETE FROM subscription_share_list_cache WHERE datetime(expires_at) <= datetime(?)",
-        )
-        .bind(&now)
-        .execute(self.pool())
-        .await
-        .map_err(db_err)?;
+        let res = sqlx::query("DELETE FROM subscription_share_list_cache WHERE expires_at <= ?")
+            .bind(&now)
+            .execute(self.pool())
+            .await
+            .map_err(db_err)?;
         Ok(res.rows_affected())
+    }
+
+    /// Batch-fetch active (non-expired) `subscription_share_skips` rows for a subscription and share codes.
+    pub async fn load_share_skips_batch(
+        &self,
+        subscription_id: i64,
+        share_codes: &[String],
+    ) -> Result<HashMap<String, SubscriptionShareSkipRow>> {
+        let mut out = HashMap::new();
+        if subscription_id <= 0 {
+            return Ok(out);
+        }
+        let mut seen = BTreeSet::new();
+        let mut unique: Vec<String> = Vec::with_capacity(share_codes.len());
+        for raw in share_codes {
+            let code = raw.trim().to_ascii_lowercase();
+            if !code.is_empty() && seen.insert(code.clone()) {
+                unique.push(code);
+            }
+        }
+        if unique.is_empty() {
+            return Ok(out);
+        }
+        let now = Utc::now();
+        for chunk in unique.chunks(400) {
+            let mut qb = QueryBuilder::<Sqlite>::new(
+                "SELECT * FROM subscription_share_skips WHERE subscription_id = ",
+            );
+            qb.push_bind(subscription_id);
+            qb.push(" AND share_code IN (");
+            let mut sep = qb.separated(", ");
+            for code in chunk {
+                sep.push_bind(code.as_str());
+            }
+            sep.push_unseparated(")");
+            let rows: Vec<SubscriptionShareSkipRow> = qb
+                .build_query_as()
+                .fetch_all(self.pool())
+                .await
+                .map_err(db_err)?;
+            for row in rows {
+                if parse_compat_timestamp(&row.expires_at).is_some_and(|exp| now < exp) {
+                    out.insert(row.share_code.clone(), row);
+                }
+            }
+        }
+        Ok(out)
     }
 
     pub async fn get_share_skip(
@@ -1754,6 +1881,8 @@ impl Store {
         }
         let now = Utc::now();
         let now_str = now.to_rfc3339();
+        let norm_expires = normalize_utc_rfc3339(expires_at);
+        let expires_at = norm_expires.as_str();
 
         with_busy_retry(|| {
             let code = code.clone();
@@ -1825,13 +1954,11 @@ impl Store {
 
     pub async fn prune_expired_share_skips(&self) -> Result<u64> {
         let now = now_iso();
-        let res = sqlx::query(
-            "DELETE FROM subscription_share_skips WHERE datetime(expires_at) <= datetime(?)",
-        )
-        .bind(&now)
-        .execute(self.pool())
-        .await
-        .map_err(db_err)?;
+        let res = sqlx::query("DELETE FROM subscription_share_skips WHERE expires_at <= ?")
+            .bind(&now)
+            .execute(self.pool())
+            .await
+            .map_err(db_err)?;
         Ok(res.rows_affected())
     }
 
@@ -2200,7 +2327,7 @@ impl Store {
                 let mut tx = self.begin_immediate().await?;
                 // Evict expired claims globally before inserting.
                 sqlx::query(
-                    "DELETE FROM download_episode_claims WHERE expires_at IS NOT NULL AND expires_at <> '' AND datetime(expires_at) <= datetime(?)",
+                    "DELETE FROM download_episode_claims WHERE expires_at IS NOT NULL AND expires_at <> '' AND expires_at <= ?",
                 )
                 .bind(&now)
                 .execute(&mut *tx)
@@ -2215,6 +2342,7 @@ impl Store {
                     if scope.is_empty() {
                         continue;
                     }
+                    let norm_expires = c.expires_at.as_deref().map(normalize_utc_rfc3339);
                     let res = sqlx::query(
                         r#"INSERT OR IGNORE INTO download_episode_claims
                            (scope_key, episode, subscription_id, wanted_item_id, attempt_id,
@@ -2229,7 +2357,7 @@ impl Store {
                     .bind(&c.task_id)
                     .bind(&c.source_type)
                     .bind(&c.owner)
-                    .bind(&c.expires_at)
+                    .bind(norm_expires.as_deref())
                     .bind(&now)
                     .bind(&now)
                     .execute(&mut *tx)
@@ -2394,7 +2522,7 @@ impl Store {
     pub async fn release_expired_episode_claims(&self) -> Result<u64> {
         let now = now_iso();
         let res = sqlx::query(
-            "DELETE FROM download_episode_claims WHERE expires_at IS NOT NULL AND expires_at <> '' AND datetime(expires_at) <= datetime(?)",
+            "DELETE FROM download_episode_claims WHERE expires_at IS NOT NULL AND expires_at <> '' AND expires_at <= ?",
         )
         .bind(&now)
         .execute(self.pool())
@@ -2410,10 +2538,10 @@ impl Store {
     ) -> Result<Vec<DownloadEpisodeClaimRow>> {
         let now = now_iso();
         let mut qb = QueryBuilder::<Sqlite>::new(
-            "SELECT * FROM download_episode_claims WHERE (expires_at IS NULL OR expires_at = '' OR datetime(expires_at) > datetime(",
+            "SELECT * FROM download_episode_claims WHERE (expires_at IS NULL OR expires_at = '' OR expires_at > ",
         );
         qb.push_bind(now.as_str());
-        qb.push("))");
+        qb.push(")");
         if let Some(sub_id) = subscription_id.filter(|&id| id > 0) {
             qb.push(" AND subscription_id = ");
             qb.push_bind(sub_id);

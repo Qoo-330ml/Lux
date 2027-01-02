@@ -542,19 +542,20 @@ pub(in super::super) async fn handle_emby_playback_event(
     state_name: &'static str,
     is_progress_callback: bool,
 ) -> Response {
-    let user = match require_emby_user(&headers, &state, query.api_key.as_deref()).await {
-        Ok(user) => user,
-        Err(status) => {
-            tracing::warn!(
-                event = "emby_playback_callback_rejected",
-                stage = "authentication",
-                status_code = status.as_u16(),
-                playback_state = state_name,
-                "rejected emby playback callback"
-            );
-            return status.into_response();
-        }
-    };
+    let (user, client_ip) =
+        match require_emby_user_with_ip(&headers, &state, query.api_key.as_deref()).await {
+            Ok(resolved) => resolved,
+            Err(status) => {
+                tracing::warn!(
+                    event = "emby_playback_callback_rejected",
+                    stage = "authentication",
+                    status_code = status.as_u16(),
+                    playback_state = state_name,
+                    "rejected emby playback callback"
+                );
+                return status.into_response();
+            }
+        };
     if request.position_ticks < 0
         || request.duration_ticks.is_some_and(|duration| duration < 0)
         || request.item_id.is_empty()
@@ -590,24 +591,28 @@ pub(in super::super) async fn handle_emby_playback_event(
         .as_deref()
         .filter(|value| !value.is_empty())
         .map(str::to_owned);
-    let requested_previous_session =
-        if let Some(play_session_id) = requested_play_session_id.as_deref() {
-            match state
-                .playback_progress()
-                .find_session(&user.id.to_string(), play_session_id)
-                .await
-            {
-                Ok(session) => session,
-                Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    let user_id_for_lookup = user.id.to_string();
+    let (requested_previous_session, resolved_item_library_id) = match tokio::try_join!(
+        async {
+            if let Some(play_session_id) = requested_play_session_id.as_deref() {
+                state
+                    .playback_progress()
+                    .find_session(&user_id_for_lookup, play_session_id)
+                    .await
+                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+            } else {
+                Ok(None)
             }
-        } else {
-            None
-        };
-    // Resolved once here and reused by the access check below: the global collection branch
-    // replaces the item with one of its copies, so that branch keeps its own lookup.
-    let resolved_item_library_id = match database.find_item_library_id(&internal_item_id).await {
-        Ok(library_id) => library_id,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        },
+        async {
+            database
+                .find_item_library_id(&internal_item_id)
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+        },
+    ) {
+        Ok(resolved) => resolved,
+        Err(status) => return status.into_response(),
     };
     let is_global_collection_work = resolved_item_library_id
         .as_deref()
@@ -948,7 +953,7 @@ pub(in super::super) async fn handle_emby_playback_event(
             occurred_at,
         ),
     );
-    let remote_ip = request_client_ip(&headers, &state).await;
+    let remote_ip = client_ip.map(|ip| ip.to_string());
     let activity_remote_ip = remote_ip.as_deref().or_else(|| {
         previous_session
             .as_ref()
@@ -2009,6 +2014,32 @@ pub(in super::super) async fn emby_sessions(
     }
 }
 
+/// Owned snapshot of active Emby playback sessions that serializes directly via borrowed
+/// [`EmbySessionView`] elements without allocating intermediate `serde_json::Value` DOM trees.
+pub(in super::super) struct EmbySessionSnapshot {
+    sessions: Vec<crate::storage::StoredPlaybackSession>,
+    web_sessions: std::collections::HashMap<String, crate::storage::StoredWebPlaybackSession>,
+    user_names: std::collections::HashMap<String, String>,
+    catalog_items: std::collections::HashMap<String, CatalogItem>,
+}
+
+impl Serialize for EmbySessionSnapshot {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.sessions.len()))?;
+        for session in &self.sessions {
+            let view = EmbySessionView::new(
+                session,
+                self.catalog_items.get(&session.item_id),
+                self.web_sessions.get(&session.play_session_id),
+                self.user_names.get(&session.user_id).map(String::as_str),
+            );
+            seq.serialize_element(&view)?;
+        }
+        seq.end()
+    }
+}
+
 /// Builds the `Data` array of `GET /Sessions`, shared with the `/embywebsocket` `Sessions`
 /// message.
 ///
@@ -2020,7 +2051,7 @@ pub(in super::super) async fn emby_session_entries(
     state: &ReadyAppState,
     auth_principal: &crate::auth::users::AuthenticationPrincipal,
     active_within_seconds: Option<i64>,
-) -> Result<Vec<Value>, StatusCode> {
+) -> Result<EmbySessionSnapshot, StatusCode> {
     let database = state.database();
     let user_id = auth_principal
         .user_id()
@@ -2037,7 +2068,12 @@ pub(in super::super) async fn emby_session_entries(
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     if sessions.is_empty() {
-        return Ok(Vec::new());
+        return Ok(EmbySessionSnapshot {
+            sessions,
+            web_sessions: std::collections::HashMap::new(),
+            user_names: std::collections::HashMap::new(),
+            catalog_items: std::collections::HashMap::new(),
+        });
     }
     let emby_play_session_ids = sessions
         .iter()
@@ -2096,17 +2132,12 @@ pub(in super::super) async fn emby_session_entries(
     };
     let (web_sessions, user_names, catalog_items) =
         tokio::try_join!(web_sessions_future, user_names_future, catalog_items_future)?;
-    Ok(sessions
-        .iter()
-        .map(|session| {
-            emby_session_json(
-                session,
-                catalog_items.get(&session.item_id),
-                web_sessions.get(&session.play_session_id),
-                user_names.get(&session.user_id).map(String::as_str),
-            )
-        })
-        .collect::<Vec<_>>())
+    Ok(EmbySessionSnapshot {
+        sessions,
+        web_sessions,
+        user_names,
+        catalog_items,
+    })
 }
 
 pub(in super::super) async fn emby_stop_session(
@@ -2163,163 +2194,286 @@ pub(in super::super) async fn emby_stop_session(
     }
 }
 
-pub(in super::super) fn emby_session_json(
-    session: &crate::storage::StoredPlaybackSession,
-    catalog_item: Option<&CatalogItem>,
-    web_session: Option<&crate::storage::StoredWebPlaybackSession>,
-    user_name: Option<&str>,
-) -> Value {
-    let runtime_ticks = session_runtime_ticks(session, catalog_item);
-    let (play_method, transcoding_info) = emby_session_playback_details(session, web_session);
-    let mut now_playing_item = json!({
-        "Id": emby_public_id(&session.item_id),
-        "RunTimeTicks": runtime_ticks,
-        "Overview": catalog_item
-            .and_then(|item| item.overview.as_deref())
-            .unwrap_or_default(),
-        "OriginalTitle": catalog_item
-            .and_then(|item| item.original_title.as_deref())
-            .unwrap_or_default(),
-        "ProductionYear": catalog_item
-            .and_then(|item| item.production_year)
-            .unwrap_or_default(),
-        "ImageTags": {},
-        "BackdropImageTags": [],
-        "ParentBackdropImageTags": [],
-        "ProviderIds": {},
-        "ParentId": "",
-        "SeriesId": "",
-        "SeasonName": "",
-    });
-    if let Some(item) = catalog_item
-        && let Value::Object(object) = &mut now_playing_item
-    {
-        let mut image_tags = serde_json::Map::new();
-        if let Some(tag) = item.poster_image_tag.as_ref() {
-            image_tags.insert("Primary".to_owned(), json!(tag));
+struct EmbySessionImageTagsView<'a>(Option<&'a CatalogItem>);
+
+impl Serialize for EmbySessionImageTagsView<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let Some(item) = self.0 else {
+            return serializer.serialize_map(Some(0))?.end();
+        };
+        let mut map = serializer.serialize_map(None)?;
+        if let Some(tag) = item.poster_image_tag.as_deref() {
+            map.serialize_entry("Primary", tag)?;
         } else if item.item_type == "EPISODE"
-            && let Some(tag) = item.thumb_image_tag.as_ref()
+            && let Some(tag) = item.thumb_image_tag.as_deref()
         {
-            image_tags.insert("Primary".to_owned(), json!(tag));
+            map.serialize_entry("Primary", tag)?;
         }
         for (name, tag) in [
-            ("Logo", item.logo_image_tag.as_ref()),
-            ("Thumb", item.thumb_image_tag.as_ref()),
-            ("Banner", item.banner_image_tag.as_ref()),
-            ("Disc", item.disc_image_tag.as_ref()),
-            ("Art", item.art_image_tag.as_ref()),
-            ("Wallpaper", item.wallpaper_image_tag.as_ref()),
+            ("Logo", item.logo_image_tag.as_deref()),
+            ("Thumb", item.thumb_image_tag.as_deref()),
+            ("Banner", item.banner_image_tag.as_deref()),
+            ("Disc", item.disc_image_tag.as_deref()),
+            ("Art", item.art_image_tag.as_deref()),
+            ("Wallpaper", item.wallpaper_image_tag.as_deref()),
         ] {
             if let Some(tag) = tag {
-                image_tags.insert(name.to_owned(), json!(tag));
+                map.serialize_entry(name, tag)?;
             }
         }
-        let backdrop_image_tags = if item.fanart_image_tags.is_empty() {
-            item.fanart_image_tag
-                .as_ref()
-                .map(|tag| vec![tag.clone()])
-                .unwrap_or_default()
-        } else {
-            item.fanart_image_tags.clone()
-        };
-        let series_id = item.series_id.clone().or_else(|| {
-            (item.item_type == "SEASON")
-                .then(|| item.parent_id.clone())
-                .flatten()
-        });
-        let season_name = match item.item_type.as_str() {
-            "SEASON" => Some(item.title.clone()),
-            "EPISODE" => item
-                .season_number
-                .map(|number| format!("Season {number:02}")),
-            _ => None,
-        };
-        let provider_ids = item
-            .provider_ids
-            .iter()
-            .map(|(name, value)| {
-                let name = match name.to_ascii_lowercase().as_str() {
-                    "tmdb" => "Tmdb",
-                    "tvdb" => "Tvdb",
-                    "imdb" => "Imdb",
-                    _ => name,
-                };
-                (name.to_owned(), value.clone())
-            })
-            .collect::<BTreeMap<_, _>>();
-        object.insert("Name".to_owned(), json!(item.title));
-        object.insert("Type".to_owned(), json!(emby_item_type(&item.item_type)));
-        object.insert(
-            "SeriesName".to_owned(),
-            json!(item.series_name.as_deref().unwrap_or_default()),
-        );
-        object.insert(
-            "ParentId".to_owned(),
-            json!(emby_public_id(
-                item.parent_id.as_deref().unwrap_or(&item.library_id)
-            )),
-        );
-        object.insert(
-            "SeriesId".to_owned(),
-            json!(
-                series_id
-                    .map(|value| emby_public_id(&value))
-                    .unwrap_or_default()
-            ),
-        );
-        object.insert(
-            "SeasonName".to_owned(),
-            json!(season_name.unwrap_or_default()),
-        );
-        object.insert("ImageTags".to_owned(), Value::Object(image_tags));
-        object.insert("BackdropImageTags".to_owned(), json!(backdrop_image_tags));
-        object.insert(
-            "ParentBackdropImageTags".to_owned(),
-            json!(item.series_fanart_image_tags),
-        );
-        object.insert("ProviderIds".to_owned(), json!(provider_ids));
-        if let Some(season_number) = item.season_number {
-            object.insert("ParentIndexNumber".to_owned(), json!(season_number));
-        }
-        if let Some(episode_number) = item.episode_number {
-            object.insert("IndexNumber".to_owned(), json!(episode_number));
-            // Older Emby clients, including some session-card consumers, use
-            // the legacy Index alias instead of IndexNumber.
-            object.insert("Index".to_owned(), json!(episode_number));
-        }
+        map.end()
     }
-    // Session consumers perform arithmetic and comparisons on these fields.
-    // Never serialize an Option here: null values from a partial playback
-    // callback make otherwise valid sessions unusable to those clients.
-    json!({
-        "Id": session.id,
-        "UserId": session.user_id,
-        "UserName": user_name.unwrap_or("Unknown"),
-        "UserPrimaryImageTag": Value::Null,
-        "ItemId": emby_public_id(&session.item_id),
-        "MediaSourceId": session.media_source_id.as_deref().unwrap_or(""),
-        "PlaySessionId": session.play_session_id,
-        "Client": session.client.as_deref().unwrap_or("Unknown"),
-        "DeviceId": session.device_id,
-        "DeviceName": session.device_name.as_deref().unwrap_or("Unknown"),
-        "DeviceType": session.device_type.as_deref().unwrap_or("Unknown"),
-        "ApplicationVersion": session.client_version.as_deref().unwrap_or("Unknown"),
-        "RemoteEndPoint": session.remote_ip.as_deref().unwrap_or(""),
-        "PlayState": {
-            "PositionTicks": session.position_ticks.max(0),
-            "IsPaused": session.is_paused,
-            "CanSeek": true,
-            "PlayMethod": play_method,
-            "VolumeLevel": 100,
-        },
-        "NowPlayingItem": now_playing_item,
-        "RunTimeTicks": runtime_ticks,
-        "LastActivityDate": emby_session_timestamp(session.last_event_at),
-        "TranscodingInfo": transcoding_info,
-    })
 }
 
-fn emby_session_timestamp(unix_seconds: i64) -> Value {
+struct EmbySessionBackdropTagsView<'a>(Option<&'a CatalogItem>);
+
+impl Serialize for EmbySessionBackdropTagsView<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let Some(item) = self.0 else {
+            return serializer.serialize_seq(Some(0))?.end();
+        };
+        if !item.fanart_image_tags.is_empty() {
+            item.fanart_image_tags.serialize(serializer)
+        } else if let Some(tag) = item.fanart_image_tag.as_deref() {
+            let mut seq = serializer.serialize_seq(Some(1))?;
+            seq.serialize_element(tag)?;
+            seq.end()
+        } else {
+            serializer.serialize_seq(Some(0))?.end()
+        }
+    }
+}
+
+struct EmbySessionProviderIdsView<'a>(Option<&'a CatalogItem>);
+
+impl Serialize for EmbySessionProviderIdsView<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let Some(item) = self.0 else {
+            return serializer.serialize_map(Some(0))?.end();
+        };
+        let mut normalized = BTreeMap::new();
+        for (name, value) in &item.provider_ids {
+            let key = if name.eq_ignore_ascii_case("tmdb") {
+                "Tmdb"
+            } else if name.eq_ignore_ascii_case("tvdb") {
+                "Tvdb"
+            } else if name.eq_ignore_ascii_case("imdb") {
+                "Imdb"
+            } else {
+                name.as_str()
+            };
+            normalized.insert(key, value.as_str());
+        }
+        let mut map = serializer.serialize_map(Some(normalized.len()))?;
+        for (k, v) in normalized {
+            map.serialize_entry(k, v)?;
+        }
+        map.end()
+    }
+}
+
+struct EmbySessionNowPlayingItemView<'a> {
+    public_item_id: &'a str,
+    runtime_ticks: i64,
+    catalog_item: Option<&'a CatalogItem>,
+}
+
+impl Serialize for EmbySessionNowPlayingItemView<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        const EMPTY_STRINGS: &[String] = &[];
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("Id", self.public_item_id)?;
+        map.serialize_entry("RunTimeTicks", &self.runtime_ticks)?;
+        map.serialize_entry(
+            "Overview",
+            self.catalog_item
+                .and_then(|item| item.overview.as_deref())
+                .unwrap_or_default(),
+        )?;
+        map.serialize_entry(
+            "OriginalTitle",
+            self.catalog_item
+                .and_then(|item| item.original_title.as_deref())
+                .unwrap_or_default(),
+        )?;
+        map.serialize_entry(
+            "ProductionYear",
+            &self
+                .catalog_item
+                .and_then(|item| item.production_year)
+                .unwrap_or_default(),
+        )?;
+        map.serialize_entry("ImageTags", &EmbySessionImageTagsView(self.catalog_item))?;
+        map.serialize_entry(
+            "BackdropImageTags",
+            &EmbySessionBackdropTagsView(self.catalog_item),
+        )?;
+        map.serialize_entry(
+            "ParentBackdropImageTags",
+            self.catalog_item
+                .map(|item| item.series_fanart_image_tags.as_slice())
+                .unwrap_or(EMPTY_STRINGS),
+        )?;
+        map.serialize_entry(
+            "ProviderIds",
+            &EmbySessionProviderIdsView(self.catalog_item),
+        )?;
+        if let Some(item) = self.catalog_item {
+            let parent_id = emby_public_id(item.parent_id.as_deref().unwrap_or(&item.library_id));
+            let series_id = item
+                .series_id
+                .as_deref()
+                .or_else(|| (item.item_type == "SEASON").then_some(item.parent_id.as_deref())?)
+                .map(emby_public_id);
+            let season_name: Option<std::borrow::Cow<'_, str>> = match item.item_type.as_str() {
+                "SEASON" => Some(std::borrow::Cow::Borrowed(item.title.as_str())),
+                "EPISODE" => item
+                    .season_number
+                    .map(|number| std::borrow::Cow::Owned(format!("Season {number:02}"))),
+                _ => None,
+            };
+            map.serialize_entry("ParentId", &parent_id)?;
+            map.serialize_entry("SeriesId", series_id.as_deref().unwrap_or_default())?;
+            map.serialize_entry("SeasonName", season_name.as_deref().unwrap_or_default())?;
+            map.serialize_entry("Name", &item.title)?;
+            map.serialize_entry("Type", emby_item_type(&item.item_type))?;
+            map.serialize_entry(
+                "SeriesName",
+                item.series_name.as_deref().unwrap_or_default(),
+            )?;
+            if let Some(season_number) = item.season_number {
+                map.serialize_entry("ParentIndexNumber", &season_number)?;
+            }
+            if let Some(episode_number) = item.episode_number {
+                map.serialize_entry("IndexNumber", &episode_number)?;
+                // Older Emby clients, including some session-card consumers, use
+                // the legacy Index alias instead of IndexNumber.
+                map.serialize_entry("Index", &episode_number)?;
+            }
+        } else {
+            map.serialize_entry("ParentId", "")?;
+            map.serialize_entry("SeriesId", "")?;
+            map.serialize_entry("SeasonName", "")?;
+        }
+        map.end()
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct EmbySessionPlayStateView {
+    position_ticks: i64,
+    is_paused: bool,
+    can_seek: bool,
+    play_method: &'static str,
+    volume_level: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct EmbySessionTranscodingInfoView<'a> {
+    container: &'a str,
+    video_codec: &'a str,
+    audio_codec: &'a str,
+    video_bitrate: i64,
+    audio_bitrate: i64,
+    bitrate: i64,
+    is_video_direct: bool,
+    is_audio_direct: bool,
+}
+
+pub(in super::super) struct EmbySessionView<'a> {
+    session: &'a crate::storage::StoredPlaybackSession,
+    catalog_item: Option<&'a CatalogItem>,
+    web_session: Option<&'a crate::storage::StoredWebPlaybackSession>,
+    user_name: Option<&'a str>,
+}
+
+impl<'a> EmbySessionView<'a> {
+    pub(in super::super) fn new(
+        session: &'a crate::storage::StoredPlaybackSession,
+        catalog_item: Option<&'a CatalogItem>,
+        web_session: Option<&'a crate::storage::StoredWebPlaybackSession>,
+        user_name: Option<&'a str>,
+    ) -> Self {
+        Self {
+            session,
+            catalog_item,
+            web_session,
+            user_name,
+        }
+    }
+}
+
+impl Serialize for EmbySessionView<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let session = self.session;
+        let runtime_ticks = session_runtime_ticks(session, self.catalog_item);
+        let (play_method, transcoding_info) =
+            emby_session_playback_details(session, self.web_session);
+        let public_item_id = emby_public_id(&session.item_id);
+        let last_activity_date = emby_session_timestamp(session.last_event_at);
+
+        // Session consumers perform arithmetic and comparisons on these fields.
+        // Never serialize an Option here: null values from a partial playback
+        // callback make otherwise valid sessions unusable to those clients.
+        let mut map = serializer.serialize_map(Some(18))?;
+        map.serialize_entry("Id", &session.id)?;
+        map.serialize_entry("UserId", &session.user_id)?;
+        map.serialize_entry("UserName", self.user_name.unwrap_or("Unknown"))?;
+        map.serialize_entry("UserPrimaryImageTag", &Option::<&str>::None)?;
+        map.serialize_entry("ItemId", &public_item_id)?;
+        map.serialize_entry(
+            "MediaSourceId",
+            session.media_source_id.as_deref().unwrap_or(""),
+        )?;
+        map.serialize_entry("PlaySessionId", &session.play_session_id)?;
+        map.serialize_entry("Client", session.client.as_deref().unwrap_or("Unknown"))?;
+        map.serialize_entry("DeviceId", &session.device_id)?;
+        map.serialize_entry(
+            "DeviceName",
+            session.device_name.as_deref().unwrap_or("Unknown"),
+        )?;
+        map.serialize_entry(
+            "DeviceType",
+            session.device_type.as_deref().unwrap_or("Unknown"),
+        )?;
+        map.serialize_entry(
+            "ApplicationVersion",
+            session.client_version.as_deref().unwrap_or("Unknown"),
+        )?;
+        map.serialize_entry("RemoteEndPoint", session.remote_ip.as_deref().unwrap_or(""))?;
+        map.serialize_entry(
+            "PlayState",
+            &EmbySessionPlayStateView {
+                position_ticks: session.position_ticks.max(0),
+                is_paused: session.is_paused,
+                can_seek: true,
+                play_method,
+                volume_level: 100,
+            },
+        )?;
+        map.serialize_entry(
+            "NowPlayingItem",
+            &EmbySessionNowPlayingItemView {
+                public_item_id: &public_item_id,
+                runtime_ticks,
+                catalog_item: self.catalog_item,
+            },
+        )?;
+        map.serialize_entry("RunTimeTicks", &runtime_ticks)?;
+        map.serialize_entry("LastActivityDate", &last_activity_date)?;
+        map.serialize_entry("TranscodingInfo", &transcoding_info)?;
+        map.end()
+    }
+}
+
+fn emby_session_timestamp(unix_seconds: i64) -> Option<String> {
     time::OffsetDateTime::from_unix_timestamp(unix_seconds)
         .ok()
         .and_then(|timestamp| {
@@ -2327,14 +2481,12 @@ fn emby_session_timestamp(unix_seconds: i64) -> Value {
                 .format(&time::format_description::well_known::Rfc3339)
                 .ok()
         })
-        .map(Value::String)
-        .unwrap_or(Value::Null)
 }
 
-fn emby_session_playback_details(
+fn emby_session_playback_details<'a>(
     session: &crate::storage::StoredPlaybackSession,
-    web_session: Option<&crate::storage::StoredWebPlaybackSession>,
-) -> (&'static str, Option<Value>) {
+    web_session: Option<&'a crate::storage::StoredWebPlaybackSession>,
+) -> (&'static str, EmbySessionTranscodingInfoView<'a>) {
     let Some(web_session) = web_session.filter(|session| session.plan == "SERVER_HLS") else {
         let play_method = if session.play_session_id.starts_with("lux-emby:") {
             "Transcode"
@@ -2343,18 +2495,18 @@ fn emby_session_playback_details(
         };
         return (
             play_method,
-            Some(json!({
+            EmbySessionTranscodingInfoView {
                 // Session-card consumers perform arithmetic on these fields,
                 // including for direct play and sessions without probe data.
-                "Container": "",
-                "VideoCodec": "",
-                "AudioCodec": "",
-                "VideoBitrate": 0,
-                "AudioBitrate": 0,
-                "Bitrate": 0,
-                "IsVideoDirect": play_method == "DirectPlay",
-                "IsAudioDirect": play_method == "DirectPlay",
-            })),
+                container: "",
+                video_codec: "",
+                audio_codec: "",
+                video_bitrate: 0,
+                audio_bitrate: 0,
+                bitrate: 0,
+                is_video_direct: play_method == "DirectPlay",
+                is_audio_direct: play_method == "DirectPlay",
+            },
         );
     };
     let play_method = if web_session.tier <= i64::from(ServerTier::Remux.number()) {
@@ -2373,16 +2525,16 @@ fn emby_session_playback_details(
     let audio_bitrate = web_session.audio_bitrate.unwrap_or_default();
     (
         play_method,
-        Some(json!({
-            "Container": container,
-            "VideoCodec": video_codec,
-            "AudioCodec": audio_codec,
-            "VideoBitrate": video_bitrate,
-            "AudioBitrate": audio_bitrate,
-            "Bitrate": total_bitrate,
-            "IsVideoDirect": web_session.tier <= i64::from(ServerTier::AudioTranscode.number()),
-            "IsAudioDirect": web_session.tier == i64::from(ServerTier::Remux.number()),
-        })),
+        EmbySessionTranscodingInfoView {
+            container,
+            video_codec,
+            audio_codec,
+            video_bitrate,
+            audio_bitrate,
+            bitrate: total_bitrate,
+            is_video_direct: web_session.tier <= i64::from(ServerTier::AudioTranscode.number()),
+            is_audio_direct: web_session.tier == i64::from(ServerTier::Remux.number()),
+        },
     )
 }
 

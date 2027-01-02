@@ -1,4 +1,88 @@
+use serde::ser::{SerializeMap, SerializeSeq};
+
 use super::*;
+
+struct EmbyEmptyObjectView;
+
+impl Serialize for EmbyEmptyObjectView {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_map(Some(0))?.end()
+    }
+}
+
+struct EmbyPersonsSliceView<'a> {
+    actors: &'a [crate::application::people::ActorView],
+    server_id: &'a str,
+    field_set: EmbyFieldSet,
+}
+
+impl Serialize for EmbyPersonsSliceView<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.actors.len()))?;
+        for actor in self.actors {
+            let view = EmbyPersonView::person(actor, self.server_id, self.field_set);
+            seq.serialize_element(&view)?;
+        }
+        seq.end()
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct EmbyPersonsResponseView<'a> {
+    items: EmbyPersonsSliceView<'a>,
+    total_record_count: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct EmbyFacetItemView<'a> {
+    name: &'a str,
+    id: String,
+    server_id: &'a str,
+    #[serde(rename = "Type")]
+    item_type: &'static str,
+    is_folder: bool,
+    child_count: i64,
+    image_tags: EmbyEmptyObjectView,
+    backdrop_image_tags: &'static [&'static str],
+}
+
+struct EmbyFacetsSliceView<'a> {
+    facets: &'a [crate::storage::StoredMediaFacet],
+    kind: Option<MediaFacetKind>,
+    server_id: &'a str,
+    type_name: &'static str,
+}
+
+impl Serialize for EmbyFacetsSliceView<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        const EMPTY_BACKDROPS: &[&str] = &[];
+        let mut seq = serializer.serialize_seq(Some(self.facets.len()))?;
+        for facet in self.facets {
+            let view = EmbyFacetItemView {
+                name: &facet.name,
+                id: emby_facet_id(self.kind, &facet.name_key),
+                server_id: self.server_id,
+                item_type: self.type_name,
+                is_folder: true,
+                child_count: facet.item_count,
+                image_tags: EmbyEmptyObjectView,
+                backdrop_image_tags: EMPTY_BACKDROPS,
+            };
+            seq.serialize_element(&view)?;
+        }
+        seq.end()
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct EmbyFacetsResponseView<'a> {
+    items: EmbyFacetsSliceView<'a>,
+    total_record_count: i64,
+    start_index: i64,
+}
 
 pub(in super::super) async fn emby_user_views(
     headers: HeaderMap,
@@ -436,13 +520,14 @@ pub(in super::super) async fn emby_persons(
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
     let field_set = EmbyFieldSet::parse(query.auth.fields.as_deref());
-    Json(json!({
-        "Items": actors
-            .into_iter()
-            .map(|actor| emby_person_json_with_field_set(actor, &state.server_id, field_set))
-            .collect::<Vec<_>>(),
-        "TotalRecordCount": total,
-    }))
+    Json(EmbyPersonsResponseView {
+        items: EmbyPersonsSliceView {
+            actors: &actors,
+            server_id: &state.server_id,
+            field_set,
+        },
+        total_record_count: total,
+    })
     .into_response()
 }
 
@@ -591,25 +676,16 @@ async fn emby_facets(
         Some(MediaFacetKind::Tag) => "Tag",
         None => "Year",
     };
-    Json(json!({
-        "Items": facets
-            .into_iter()
-            .map(|facet| {
-                json!({
-                    "Name": facet.name,
-                    "Id": emby_facet_id(kind, &facet.name_key),
-                    "ServerId": state.server_id,
-                    "Type": type_name,
-                    "IsFolder": true,
-                    "ChildCount": facet.item_count,
-                    "ImageTags": {},
-                    "BackdropImageTags": [],
-                })
-            })
-            .collect::<Vec<_>>(),
-        "TotalRecordCount": total,
-        "StartIndex": offset,
-    }))
+    Json(EmbyFacetsResponseView {
+        items: EmbyFacetsSliceView {
+            facets: &facets,
+            kind,
+            server_id: &state.server_id,
+            type_name,
+        },
+        total_record_count: total,
+        start_index: offset,
+    })
     .into_response()
 }
 
@@ -665,12 +741,10 @@ pub(in super::super) async fn emby_person(
         .find_person(&library_ids, "Actor", &person_id_or_name)
         .await
     {
-        Ok(Some(person)) => Json(emby_person_json_with_fields(
-            person,
-            &state.server_id,
-            query.auth.fields.as_deref(),
-        ))
-        .into_response(),
+        Ok(Some(person)) => {
+            let field_set = EmbyFieldSet::parse(query.auth.fields.as_deref());
+            Json(EmbyPersonView::person(&person, &state.server_id, field_set)).into_response()
+        }
         Ok(None) | Err(PeopleError::InvalidComponent(_)) => StatusCode::NOT_FOUND.into_response(),
         Err(PeopleError::Storage(_)) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),

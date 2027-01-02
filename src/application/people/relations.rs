@@ -1602,7 +1602,7 @@ impl PeopleService {
 
         let nfo_path = person_dir.join(PERSON_NFO);
         let index_dir = people_index_directory_at_root(&self.metadata_dir);
-        if let Err(error) = create_private_dir(&index_dir).await {
+        if let Err(error) = self.ensure_private_dir_once(&index_dir).await {
             tracing::warn!(
                 person_id = %provider_id,
                 %error,
@@ -1610,8 +1610,8 @@ impl PeopleService {
             );
         }
         let nfo_result = async {
-            let bytes = self
-                .person_nfo_bytes_with_existing(
+            let (bytes, changed) = self
+                .person_nfo_bytes_with_existing_and_changed(
                     &nfo_path,
                     &actor.name,
                     provider,
@@ -1620,9 +1620,10 @@ impl PeopleService {
                     identities,
                 )
                 .await?;
-            write_atomically_if_changed(&nfo_path, &bytes)
-                .await
-                .map(|_| ())
+            if changed {
+                write_atomically(&nfo_path, &bytes).await?;
+            }
+            Ok::<(), PeopleError>(())
         }
         .await;
         if let Err(error) = nfo_result {
@@ -1651,8 +1652,8 @@ impl PeopleService {
         }
 
         let mut profile_download_failed = false;
-        let image_file = match self
-            .ensure_profile_image(
+        let (image_file, mut image_or_index_changed) = match self
+            .ensure_profile_image_with_status(
                 provider_id,
                 provider,
                 actor.profile_url.as_deref(),
@@ -1661,14 +1662,14 @@ impl PeopleService {
             )
             .await
         {
-            Ok(image_file) => image_file,
+            Ok((image_file, changed)) => (image_file, changed),
             Err(error) => {
                 tracing::warn!(person_id = %provider_id, %error, "actor profile image was not cached");
                 if is_transient_profile_image_error(&error) {
                     profile_download_failed = true;
                 }
                 pending_assets.push(PENDING_PROFILE_IMAGE.to_owned());
-                None
+                (None, false)
             }
         };
         let image_available = image_file.is_some()
@@ -1714,11 +1715,14 @@ impl PeopleService {
                                         break;
                                     }
                                 };
-                                if let Err(error) =
-                                    write_atomically_if_changed(&index_path, &bytes).await
-                                {
-                                    result = Err(error);
-                                    break;
+                                match write_atomically_if_changed(&index_path, &bytes).await {
+                                    Ok(changed) => {
+                                        image_or_index_changed |= changed;
+                                    }
+                                    Err(error) => {
+                                        result = Err(error);
+                                        break;
+                                    }
                                 }
                             }
                             result
@@ -1749,23 +1753,32 @@ impl PeopleService {
                         .unwrap_or_default(),
                     person_key: Some(person_key.to_owned()),
                 };
-                if let Ok(bytes) = serde_json::to_vec_pretty(&index)
-                    && write_atomically_if_changed(&index_path, &bytes)
-                        .await
-                        .is_err()
-                {
-                    pending_assets.push(PENDING_PERSON_INDEX.to_owned());
+                if let Ok(bytes) = serde_json::to_vec_pretty(&index) {
+                    match write_atomically_if_changed(&index_path, &bytes).await {
+                        Ok(changed) => {
+                            image_or_index_changed |= changed;
+                        }
+                        Err(_) => {
+                            pending_assets.push(PENDING_PERSON_INDEX.to_owned());
+                        }
+                    }
                 }
             }
-            let mut invalidated_ids = identities
-                .iter()
-                .map(|identity| identity.id.as_str())
-                .collect::<Vec<_>>();
-            invalidated_ids.push(provider_id);
-            if let Some(person_key) = person_key {
-                invalidated_ids.push(person_key);
+            if image_or_index_changed {
+                let mut invalidated_ids = identities
+                    .iter()
+                    .map(|identity| identity.id.as_str())
+                    .collect::<Vec<_>>();
+                invalidated_ids.push(provider_id);
+                if let Some(person_key) = person_key {
+                    invalidated_ids.push(person_key);
+                }
+                self.invalidate_profile_image_cache_for_names(
+                    &invalidated_ids,
+                    Some(&person_dir),
+                    &[actor.name.as_str()],
+                );
             }
-            self.invalidate_profile_image_cache_for(&invalidated_ids, Some(&person_dir));
         }
 
         let result = PersonAssetResult {
@@ -1919,8 +1932,8 @@ impl PeopleService {
         manifest_restore_once: Option<&ManifestRestoreOnce>,
     ) -> Result<(), PeopleError> {
         let manifest_path = person_dir.join(PERSON_MANIFEST);
-        let _manifest_lock_guard = acquire_person_manifest_lock(&manifest_path).await?;
-        async {
+        let manifest_lock_guard = acquire_person_manifest_lock(&manifest_path).await?;
+        let outcome = async {
             let existing = read_people_file(&manifest_path).await?;
             let mut manifest = existing
                 .map(|bytes| {
@@ -2024,7 +2037,9 @@ impl PeopleService {
                 .await;
             Ok(())
         }
-        .await
+        .await;
+        manifest_lock_guard.release().await;
+        outcome
     }
 }
 

@@ -63,14 +63,14 @@ describe("admin fallback polling", () => {
 
   function renderPage(
     element: ReactNode,
-    options: { connection?: boolean; userConnectionState?: RealtimeConnectionState } = {},
+    options: { connection?: boolean; userConnectionState?: RealtimeConnectionState; initialEntries?: string[] } = {},
   ) {
     queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     act(() => {
       root = createRoot(container);
       root.render(
         <QueryClientProvider client={queryClient}>
-          <MemoryRouter>
+          <MemoryRouter initialEntries={options.initialEntries}>
             {options.connection ? <SharedConnection /> : null}
             <RealtimeConnectionContext.Provider value={options.userConnectionState ?? "disconnected"}>
               {element}
@@ -188,7 +188,7 @@ describe("admin fallback polling", () => {
     vi.spyOn(api, "adminLibraryCoverJobs").mockReturnValue(new Promise(() => {}));
     vi.spyOn(api, "adminLogs").mockReturnValue(new Promise(() => {}));
 
-    renderPage(<AdminOperationsPage />, { connection: true });
+    renderPage(<AdminOperationsPage />, { connection: true, initialEntries: ["/admin/jobs?tab=runs"] });
     const jobKeys = [
       queryKeys.adminStrmProbeJobs(""),
       queryKeys.adminChapterDetectionJobs(""),
@@ -220,10 +220,10 @@ describe("admin fallback polling", () => {
     vi.spyOn(api, "adminLibraryCoverJobs").mockReturnValue(new Promise(() => {}));
     vi.spyOn(api, "adminLogs").mockReturnValue(new Promise(() => {}));
 
-    renderPage(<AdminOperationsPage />, { connection: true });
+    renderPage(<AdminOperationsPage />, { connection: true, initialEntries: ["/admin/jobs?tab=runs"] });
     const realtimeJobKeys = [
       queryKeys.adminJobs(""),
-      queryKeys.adminMetadataJobs("", false),
+      queryKeys.adminMetadataJobs("", true),
     ];
     for (const key of realtimeJobKeys) expect(intervalOf(key)).toBe(queryRefreshIntervals.adminJobs);
 
@@ -232,6 +232,38 @@ describe("admin fallback polling", () => {
 
     act(() => socket().serverClose(1006));
     for (const key of realtimeJobKeys) expect(intervalOf(key)).toBe(queryRefreshIntervals.adminJobs);
+  });
+
+  it("gates inactive AdminOperationsPage tab queries and polling behind the active tab", () => {
+    vi.spyOn(api, "adminScheduledTasks").mockReturnValue(new Promise(() => {}));
+    vi.spyOn(api, "adminScheduledTaskPlans").mockReturnValue(new Promise(() => {}));
+    vi.spyOn(api, "adminLibraries").mockReturnValue(new Promise(() => {}));
+    const adminJobs = vi.spyOn(api, "adminJobs").mockReturnValue(new Promise(() => {}));
+    const adminMetadataJobs = vi.spyOn(api, "adminMetadataReidentifyJobs").mockReturnValue(new Promise(() => {}));
+    const adminStrmJobs = vi.spyOn(api, "adminStrmProbeJobs").mockReturnValue(new Promise(() => {}));
+    const adminChapterJobs = vi.spyOn(api, "adminChapterDetectionJobs").mockReturnValue(new Promise(() => {}));
+    const adminDanmakuJobs = vi.spyOn(api, "adminDanmakuMatchJobs").mockReturnValue(new Promise(() => {}));
+    const adminCoverJobs = vi.spyOn(api, "adminLibraryCoverJobs").mockReturnValue(new Promise(() => {}));
+    const adminLogs = vi.spyOn(api, "adminLogs").mockReturnValue(new Promise(() => {}));
+
+    renderPage(<AdminOperationsPage />, { connection: true });
+
+    expect(adminJobs).not.toHaveBeenCalled();
+    expect(adminMetadataJobs).not.toHaveBeenCalled();
+    expect(adminStrmJobs).not.toHaveBeenCalled();
+    expect(adminChapterJobs).not.toHaveBeenCalled();
+    expect(adminDanmakuJobs).not.toHaveBeenCalled();
+    expect(adminCoverJobs).not.toHaveBeenCalled();
+    expect(adminLogs).not.toHaveBeenCalled();
+    for (const key of [
+      queryKeys.adminJobs(""),
+      queryKeys.adminStrmProbeJobs(""),
+      queryKeys.adminChapterDetectionJobs(""),
+      queryKeys.adminDanmakuMatchJobs(""),
+      queryKeys.adminLibraryCoverJobs(""),
+    ]) {
+      expect(intervalOf(key)).toBe(false);
+    }
   });
 
   it("does not let a jobs frame refetch the task activity query on a user page", async () => {

@@ -100,6 +100,7 @@ async fn insert_global_access_rule(
     .bind(created_by)
     .execute(database.pool())
     .await?;
+    database.invalidate_auth_rule_cache();
     Ok(())
 }
 
@@ -4263,6 +4264,7 @@ async fn web_playback_proxy_candidates_authorize_head_and_get_and_honor_acl_and_
     sqlx::query("DELETE FROM user_access_blacklist_rules WHERE id = 'proxy-acl-lux-web'")
         .execute(database.pool())
         .await?;
+    database.invalidate_auth_rule_cache();
 
     // 6. CLIENT rule `"lux android"` blocks Lux Android proxy candidate and stops the session.
     insert_global_access_rule(
@@ -4298,6 +4300,7 @@ async fn web_playback_proxy_candidates_authorize_head_and_get_and_honor_acl_and_
     sqlx::query("DELETE FROM user_access_blacklist_rules WHERE id = 'proxy-acl-lux-android'")
         .execute(database.pool())
         .await?;
+    database.invalidate_auth_rule_cache();
 
     // 7. DEVICE rule: unrelated device fails closed for missing device context (`anon_proxy_url`),
     //    omits `proxy` candidate at issuance time for newly created sessions without device context,
@@ -4408,6 +4411,7 @@ async fn web_playback_proxy_candidates_authorize_head_and_get_and_honor_acl_and_
     sqlx::query("DELETE FROM user_access_blacklist_rules WHERE id = 'proxy-acl-unrelated-device'")
         .execute(database.pool())
         .await?;
+    database.invalidate_auth_rule_cache();
 
     insert_global_access_rule(
         &database,
@@ -4428,6 +4432,7 @@ async fn web_playback_proxy_candidates_authorize_head_and_get_and_honor_acl_and_
     sqlx::query("DELETE FROM user_access_blacklist_rules WHERE id = 'proxy-acl-android-device'")
         .execute(database.pool())
         .await?;
+    database.invalidate_auth_rule_cache();
 
     // 8. IP_CIDR rule blocks `proxy` candidate.
     insert_global_access_rule(
@@ -4449,6 +4454,7 @@ async fn web_playback_proxy_candidates_authorize_head_and_get_and_honor_acl_and_
     sqlx::query("DELETE FROM user_access_blacklist_rules WHERE id = 'proxy-acl-ip'")
         .execute(database.pool())
         .await?;
+    database.invalidate_auth_rule_cache();
 
     // 9. Disabling, soft-deleting, or resetting password revokes active direct playback tickets.
     let viewer_create = client
@@ -4675,6 +4681,7 @@ async fn web_playback_proxy_candidates_authorize_head_and_get_and_honor_acl_and_
     sqlx::query("DELETE FROM user_access_blacklist_rules WHERE id = 'proxy-acl-lux-android-tv'")
         .execute(database.pool())
         .await?;
+    database.invalidate_auth_rule_cache();
 
     // 11. Fail-closed on ticket registration failure: omits `proxy` candidate and leaves no
     //     active `PLAYBACK` token in `access_tokens`.

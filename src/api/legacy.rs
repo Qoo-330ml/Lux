@@ -216,13 +216,13 @@ use http_middleware::{
 };
 use http_middleware::{
     MAX_CONCURRENT_CATALOG_REQUESTS, MAX_IN_FLIGHT_CATALOG_REQUESTS, attach_peer_address,
-    header_str, is_api_or_emby_namespace_path, is_catalog_aggregation_path,
-    login_attempt_identity_for_unknown_id, login_attempt_identity_for_unknown_name,
-    login_attempt_identity_for_user, login_attempt_key, normalize_empty_api_service_unavailable,
-    reject_playback_token_outside_allow_list, reject_unmatched_api_path,
-    reject_unmatched_emby_video_path, request_access_ip, request_client_ip, request_is_remote,
-    safe_trace_path, trace_emby_media_stream_failure, trace_emby_playback_callback,
-    trace_emby_playback_info, web_logo, web_root,
+    current_request_peer_ip_lossy, header_str, is_api_or_emby_namespace_path,
+    is_catalog_aggregation_path, login_attempt_identity_for_unknown_id,
+    login_attempt_identity_for_unknown_name, login_attempt_identity_for_user, login_attempt_key,
+    normalize_empty_api_service_unavailable, reject_playback_token_outside_allow_list,
+    reject_unmatched_api_path, reject_unmatched_emby_video_path, request_access_ip,
+    request_client_ip, request_is_remote, safe_trace_path, trace_emby_playback_routes, web_logo,
+    web_root,
 };
 
 pub fn app() -> Router {

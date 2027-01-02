@@ -142,7 +142,6 @@ export default defineConfig({
           if (id.includes("@tanstack/react-query")) return "react-query";
           if (id.includes("@radix-ui") || id.includes("@floating-ui")) return "radix";
           if (id.includes("qrcode")) return "qrcode";
-          if (id.includes("lucide-react")) return "icons";
           if (id.includes("react-router")) return "router";
           if (id.includes("react-dom")) return "react-dom";
           if (/[\\/]react[\\/]/.test(id)) return "react";

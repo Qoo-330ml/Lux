@@ -526,14 +526,23 @@ html[data-lux-theme="light"] :where(.lux-hex-stage, [data-ui-slot="dialog"], [da
 
 @keyframes hg-stripe-slide {
   from {
-    background-position: 0 0;
+    transform: translateX(-20px);
   }
   to {
-    background-position: 20px 0;
+    transform: translateX(0);
   }
 }
 
 .hg-stripe-waiting {
+  position: relative;
+  overflow: hidden;
+}
+
+.hg-stripe-waiting::after {
+  content: "";
+  position: absolute;
+  inset: 0 0 0 -20px;
+  pointer-events: none;
   background-image: repeating-linear-gradient(
     -45deg,
     color-mix(in oklab, var(--hg-brand-accent) 70%, transparent),
@@ -543,6 +552,7 @@ html[data-lux-theme="light"] :where(.lux-hex-stage, [data-ui-slot="dialog"], [da
   );
   background-size: 20px 20px;
   animation: hg-stripe-slide 1.4s linear infinite;
+  will-change: transform;
 }
 
 .hg-cv-row {

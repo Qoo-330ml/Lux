@@ -24,7 +24,7 @@ use crate::identity::{
 use crate::orchestrator::{
     DeliveryCapabilities, DeliveryRoute, ResourceLinkKind, classify_resource_link,
     effective_delivery_order, episode_claim_scope_key, is_locked_dian115_reference,
-    load_wanted_selection_state, normalize_storage_provider, route_candidate_input,
+    load_wanted_selection_states_batch, normalize_storage_provider, route_candidate_input,
     save_wanted_selection_state,
 };
 use crate::ruleset::{
@@ -1456,6 +1456,13 @@ impl SubscriptionEngine {
         let now = Utc::now();
         let mut has_open = false;
         let mut in_scope_count = 0_usize;
+        let fulfilled_in_scope_ids: Vec<i64> = wanted
+            .iter()
+            .filter(|w| w.in_scope && w.status == "fulfilled")
+            .map(|w| w.id)
+            .collect();
+        let sel_states =
+            load_wanted_selection_states_batch(&self.store, &fulfilled_in_scope_ids).await?;
         for w in &wanted {
             if !w.in_scope {
                 continue;
@@ -1465,8 +1472,8 @@ impl SubscriptionEngine {
                 has_open = true;
                 break;
             }
-            let sel = crate::orchestrator::load_wanted_selection_state(&self.store, w.id).await?;
-            if has_active_part_followup_window(&w.status, sel.as_ref(), now) {
+            let sel = sel_states.get(&w.id);
+            if has_active_part_followup_window(&w.status, sel, now) {
                 has_open = true;
                 break;
             }
@@ -1677,12 +1684,20 @@ impl SubscriptionEngine {
         };
 
         let all_wanted = self.store.list_wanted_items(subscription_id).await?;
+        let all_wanted_ids: Vec<i64> = all_wanted.iter().map(|w| w.id).collect();
+        let wanted_states = load_wanted_selection_states_batch(&self.store, &all_wanted_ids)
+            .await
+            .unwrap_or_default();
         let mut locked_keys: Vec<(i64, i64, String)> = Vec::new();
         for w in &all_wanted {
-            if let Ok(Some(st)) = load_wanted_selection_state(&self.store, w.id).await
+            if let Some(st) = wanted_states.get(&w.id)
                 && !st.locked_series_key.trim().is_empty()
             {
-                locked_keys.push((w.season_number, w.episode_number, st.locked_series_key));
+                locked_keys.push((
+                    w.season_number,
+                    w.episode_number,
+                    st.locked_series_key.clone(),
+                ));
             }
         }
         let pending_wanted: Vec<SubscriptionWantedItemRow> = all_wanted
@@ -1715,8 +1730,8 @@ impl SubscriptionEngine {
             rank_score: f64,
         }
 
-        let mut share_dead_cache: HashMap<String, bool> = HashMap::new();
-        let mut share_skip_cache: HashMap<String, HashSet<String>> = HashMap::new();
+        let (share_dead_cache, share_skip_cache) =
+            preload_share_caches(&self.store, subscription_id, candidates).await?;
         let mut validated = Vec::new();
         for c in candidates {
             let source_rank = if !allowed_source_ids.is_empty() {
@@ -1736,7 +1751,7 @@ impl SubscriptionEngine {
             };
             let share_code = extract_115_share_code(&c.download_url);
             if let Some(ref sc) = share_code
-                && is_share_cache_dead(&self.store, sc, &mut share_dead_cache).await?
+                && share_dead_cache.get(sc).copied().unwrap_or(false)
             {
                 continue;
             }
@@ -1786,14 +1801,11 @@ impl SubscriptionEngine {
                 &seasons,
                 &pending_wanted,
             );
-            if let Some(ref sc) = share_code {
-                let skipped_units =
-                    load_share_skip_set(&self.store, subscription_id, sc, &mut share_skip_cache)
-                        .await?;
-                if !skipped_units.is_empty() {
-                    matched_units
-                        .retain(|u| !unit_matches_share_skip(&media.kind, u, &skipped_units));
-                }
+            if let Some(ref sc) = share_code
+                && let Some(skipped_units) = share_skip_cache.get(sc)
+                && !skipped_units.is_empty()
+            {
+                matched_units.retain(|u| !unit_matches_share_skip(&media.kind, u, skipped_units));
             }
             if matched_units.is_empty() {
                 continue;
@@ -1987,18 +1999,18 @@ impl SubscriptionEngine {
             .await?;
         let import_lead = estimate_import_lead_time(&all_wanted);
 
-        let mut prev_states: HashMap<i64, WantedSelectionState> = HashMap::new();
+        let all_wanted_ids: Vec<i64> = all_wanted.iter().map(|w| w.id).collect();
+        let prev_states = load_wanted_selection_states_batch(&self.store, &all_wanted_ids).await?;
         let mut locked_keys: Vec<(i64, i64, String)> = Vec::new();
         for w in &all_wanted {
-            if let Some(st) = load_wanted_selection_state(&self.store, w.id).await? {
-                if !st.locked_series_key.trim().is_empty() {
-                    locked_keys.push((
-                        w.season_number,
-                        w.episode_number,
-                        st.locked_series_key.clone(),
-                    ));
-                }
-                prev_states.insert(w.id, st);
+            if let Some(st) = prev_states.get(&w.id)
+                && !st.locked_series_key.trim().is_empty()
+            {
+                locked_keys.push((
+                    w.season_number,
+                    w.episode_number,
+                    st.locked_series_key.clone(),
+                ));
             }
         }
 
@@ -2070,8 +2082,8 @@ impl SubscriptionEngine {
             is_watchable: bool,
         }
 
-        let mut share_dead_cache: HashMap<String, bool> = HashMap::new();
-        let mut share_skip_cache: HashMap<String, HashSet<String>> = HashMap::new();
+        let (share_dead_cache, share_skip_cache) =
+            preload_share_caches(&self.store, subscription_id, candidates).await?;
         let mut evaluated: Vec<EvalCand> = Vec::new();
         for c in candidates {
             if crate::orchestrator::is_candidate_blacklisted(
@@ -2100,7 +2112,7 @@ impl SubscriptionEngine {
             };
             let share_code = extract_115_share_code(&c.download_url);
             if let Some(ref sc) = share_code
-                && is_share_cache_dead(&self.store, sc, &mut share_dead_cache).await?
+                && share_dead_cache.get(sc).copied().unwrap_or(false)
             {
                 continue;
             }
@@ -2156,13 +2168,11 @@ impl SubscriptionEngine {
                 &seasons,
                 &match_scope_units,
             );
-            if let Some(ref sc) = share_code {
-                let skipped_units =
-                    load_share_skip_set(&self.store, subscription_id, sc, &mut share_skip_cache)
-                        .await?;
-                if !skipped_units.is_empty() {
-                    matched.retain(|u| !unit_matches_share_skip(&media.kind, u, &skipped_units));
-                }
+            if let Some(ref sc) = share_code
+                && let Some(skipped_units) = share_skip_cache.get(sc)
+                && !skipped_units.is_empty()
+            {
+                matched.retain(|u| !unit_matches_share_skip(&media.kind, u, skipped_units));
             }
             if matched.is_empty() {
                 continue;
@@ -2566,47 +2576,49 @@ impl SubscriptionEngine {
     }
 }
 
-async fn is_share_cache_dead(
-    store: &Store,
-    share_code: &str,
-    cache: &mut HashMap<String, bool>,
-) -> Result<bool> {
-    if let Some(&dead) = cache.get(share_code) {
-        return Ok(dead);
-    }
-    let dead = store
-        .get_share_list_cache(share_code)
-        .await?
-        .is_some_and(|row| {
-            matches!(
-                row.status.trim().to_ascii_lowercase().as_str(),
-                "expired" | "banned"
-            )
-        });
-    cache.insert(share_code.to_owned(), dead);
-    Ok(dead)
-}
-
-async fn load_share_skip_set(
+async fn preload_share_caches(
     store: &Store,
     subscription_id: i64,
-    share_code: &str,
-    cache: &mut HashMap<String, HashSet<String>>,
-) -> Result<HashSet<String>> {
-    if let Some(existing) = cache.get(share_code) {
-        return Ok(existing.clone());
+    candidates: &[CandidateInput],
+) -> Result<(HashMap<String, bool>, HashMap<String, HashSet<String>>)> {
+    let mut codes = Vec::new();
+    let mut seen = HashSet::new();
+    for c in candidates {
+        if let Some(sc) = extract_115_share_code(&c.download_url)
+            && seen.insert(sc.clone())
+        {
+            codes.push(sc);
+        }
     }
-    let set: HashSet<String> = match store.get_share_skip(subscription_id, share_code).await? {
-        Some(row) => serde_json::from_str::<Vec<String>>(&row.checked_units_json)
+    if codes.is_empty() {
+        return Ok((HashMap::new(), HashMap::new()));
+    }
+    let statuses = store.load_share_list_cache_statuses_batch(&codes).await?;
+    let mut dead_map = HashMap::with_capacity(statuses.len());
+    for (code, row) in statuses {
+        let is_dead = matches!(
+            row.status.trim().to_ascii_lowercase().as_str(),
+            "expired" | "banned"
+        );
+        dead_map.insert(code, is_dead);
+    }
+
+    let skips = store
+        .load_share_skips_batch(subscription_id, &codes)
+        .await?;
+    let mut skip_map = HashMap::with_capacity(skips.len());
+    for (code, row) in skips {
+        let set: HashSet<String> = serde_json::from_str::<Vec<String>>(&row.checked_units_json)
             .unwrap_or_default()
             .into_iter()
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
-            .collect(),
-        None => HashSet::new(),
-    };
-    cache.insert(share_code.to_owned(), set.clone());
-    Ok(set)
+            .collect();
+        if !set.is_empty() {
+            skip_map.insert(code, set);
+        }
+    }
+    Ok((dead_map, skip_map))
 }
 
 fn unit_matches_share_skip(

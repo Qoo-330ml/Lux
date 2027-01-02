@@ -156,18 +156,57 @@ pub(super) async fn normalize_empty_api_service_unavailable(
     normalized
 }
 
+/// Typed connection peer IP attached to request extensions by [`attach_peer_address`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in super::super) struct PeerIp(pub(in super::super) std::net::IpAddr);
+
+tokio::task_local! {
+    /// Task-local peer IP for the currently executing HTTP request, set by [`attach_peer_address`]
+    /// alongside the [`PeerIp`] request extension so handlers that only extract `HeaderMap` avoid
+    /// an `IpAddr -> String -> HeaderValue -> &str -> IpAddr` round-trip.
+    static CURRENT_REQUEST_PEER_IP: std::net::IpAddr;
+}
+
 pub(super) async fn attach_peer_address(mut request: Request<Body>, next: Next) -> Response {
     request.headers_mut().remove("x-lux-peer-ip");
     if let Some(ConnectInfo(address)) = request
         .extensions()
         .get::<ConnectInfo<std::net::SocketAddr>>()
     {
-        let value = address.ip().to_string();
-        if let Ok(value) = HeaderValue::from_str(&value) {
-            request.headers_mut().insert("x-lux-peer-ip", value);
-        }
+        let peer_ip = crate::network::normalize_mapped_ipv4(address.ip());
+        request.extensions_mut().insert(PeerIp(peer_ip));
+        return CURRENT_REQUEST_PEER_IP
+            .scope(peer_ip, next.run(request))
+            .await;
     }
     next.run(request).await
+}
+
+/// Returns the peer IP for the current request: reads the typed task-local attached by
+/// [`attach_peer_address`] first, falling back to the `x-lux-peer-ip` header only when absent
+/// (for header-only unit tests).
+pub(in super::super) fn current_request_peer_ip(
+    headers: &HeaderMap,
+) -> Result<Option<std::net::IpAddr>, AccessIpResolutionError> {
+    if let Ok(ip) = CURRENT_REQUEST_PEER_IP.try_with(|ip| *ip) {
+        return Ok(Some(ip));
+    }
+    let Some(peer_value) = header_str(headers, "x-lux-peer-ip") else {
+        return Ok(None);
+    };
+    peer_value
+        .parse::<std::net::IpAddr>()
+        .map(crate::network::normalize_mapped_ipv4)
+        .map(Some)
+        .map_err(|_| AccessIpResolutionError::InvalidPeerAddress)
+}
+
+/// Lossy variant of [`current_request_peer_ip`] for non-ACL callers (rate-limit keys, setup/LAN
+/// peer checks).
+pub(in super::super) fn current_request_peer_ip_lossy(
+    headers: &HeaderMap,
+) -> Option<std::net::IpAddr> {
+    current_request_peer_ip(headers).ok().flatten()
 }
 
 pub(super) fn safe_trace_path(uri: &axum::http::Uri) -> &str {
@@ -228,8 +267,41 @@ pub(super) fn is_emby_media_stream_segment(segment: &str) -> bool {
             .is_some_and(|container| !container.is_empty())
 }
 
-pub(super) async fn trace_emby_playback_callback(request: Request<Body>, next: Next) -> Response {
-    let Some(path) = matched_emby_playback_callback_path(request.uri().path()) else {
+enum EmbyPlaybackTraceKind {
+    Callback(&'static str),
+    PlaybackInfo(String),
+    MediaStream(String),
+}
+
+fn classify_emby_playback_trace(path: &str) -> Option<EmbyPlaybackTraceKind> {
+    // Fast bypass for Lux API, SPA assets, and non-playback Emby paths.
+    if path.starts_with("/api/") {
+        return None;
+    }
+    if !(path.starts_with("/Sessions/")
+        || path.starts_with("/Items/")
+        || path.starts_with("/Videos/")
+        || path.starts_with("/videos/")
+        || path.starts_with("/emby/"))
+    {
+        return None;
+    }
+    if let Some(callback_path) = matched_emby_playback_callback_path(path) {
+        return Some(EmbyPlaybackTraceKind::Callback(callback_path));
+    }
+    if let Some(item_id) = emby_playback_info_item_id(path) {
+        return Some(EmbyPlaybackTraceKind::PlaybackInfo(item_id.to_owned()));
+    }
+    if let Some(item_id) = emby_media_stream_item_id(path) {
+        return Some(EmbyPlaybackTraceKind::MediaStream(item_id.to_owned()));
+    }
+    None
+}
+
+/// Consolidated tracing middleware for Emby playback callbacks, `PlaybackInfo`, and media stream
+/// failures, with an early bypass for Lux API and non-playback paths.
+pub(super) async fn trace_emby_playback_routes(request: Request<Body>, next: Next) -> Response {
+    let Some(kind) = classify_emby_playback_trace(request.uri().path()) else {
         return next.run(request).await;
     };
     let method = request.method().clone();
@@ -242,71 +314,42 @@ pub(super) async fn trace_emby_playback_callback(request: Request<Body>, next: N
     let started = Instant::now();
     let response = next.run(request).await;
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    tracing::info!(
-        event = "emby_playback_callback",
-        method = %method,
-        path = %path,
-        request_id = %request_id,
-        status_code = response.status().as_u16(),
-        duration_ms,
-        "processed emby playback callback"
-    );
-    response
-}
-
-pub(super) async fn trace_emby_playback_info(request: Request<Body>, next: Next) -> Response {
-    let Some(item_id) = emby_playback_info_item_id(request.uri().path()).map(str::to_owned) else {
-        return next.run(request).await;
-    };
-    let method = request.method().clone();
-    let request_id = request
-        .headers()
-        .get("x-request-id")
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("unknown")
-        .to_owned();
-    let started = Instant::now();
-    let response = next.run(request).await;
-    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    tracing::info!(
-        event = "emby_playback_info",
-        method = %method,
-        item_id_prefix = %playback_identifier_prefix(&item_id),
-        request_id = %request_id,
-        status_code = response.status().as_u16(),
-        duration_ms,
-        "processed emby PlaybackInfo request"
-    );
-    response
-}
-
-pub(super) async fn trace_emby_media_stream_failure(
-    request: Request<Body>,
-    next: Next,
-) -> Response {
-    let Some(item_id) = emby_media_stream_item_id(request.uri().path()).map(str::to_owned) else {
-        return next.run(request).await;
-    };
-    let method = request.method().clone();
-    let request_id = request
-        .headers()
-        .get("x-request-id")
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("unknown")
-        .to_owned();
-    let started = Instant::now();
-    let response = next.run(request).await;
-    if response.status().is_client_error() || response.status().is_server_error() {
-        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        tracing::warn!(
-            event = "emby_media_stream_failure",
-            method = %method,
-            item_id_prefix = %playback_identifier_prefix(&item_id),
-            request_id = %request_id,
-            status_code = response.status().as_u16(),
-            duration_ms,
-            "emby media stream request failed"
-        );
+    match kind {
+        EmbyPlaybackTraceKind::Callback(path) => {
+            tracing::info!(
+                event = "emby_playback_callback",
+                method = %method,
+                path = %path,
+                request_id = %request_id,
+                status_code = response.status().as_u16(),
+                duration_ms,
+                "processed emby playback callback"
+            );
+        }
+        EmbyPlaybackTraceKind::PlaybackInfo(item_id) => {
+            tracing::info!(
+                event = "emby_playback_info",
+                method = %method,
+                item_id_prefix = %playback_identifier_prefix(&item_id),
+                request_id = %request_id,
+                status_code = response.status().as_u16(),
+                duration_ms,
+                "processed emby PlaybackInfo request"
+            );
+        }
+        EmbyPlaybackTraceKind::MediaStream(item_id) => {
+            if response.status().is_client_error() || response.status().is_server_error() {
+                tracing::warn!(
+                    event = "emby_media_stream_failure",
+                    method = %method,
+                    item_id_prefix = %playback_identifier_prefix(&item_id),
+                    request_id = %request_id,
+                    status_code = response.status().as_u16(),
+                    duration_ms,
+                    "emby media stream request failed"
+                );
+            }
+        }
     }
     response
 }
@@ -503,14 +546,13 @@ fn emby_token_from_headers_str(headers: &HeaderMap) -> Option<&str> {
         })
 }
 
-/// Credential exactly as the client sent it, for layers that run before normalization.
+#[cfg(test)]
 pub(super) fn emby_credential_from_request(
     request: &Request<Body>,
 ) -> Option<std::borrow::Cow<'_, str>> {
     if let Some(token) = emby_token_from_headers_str(request.headers()) {
         return Some(std::borrow::Cow::Borrowed(token));
     }
-    // Nested routers may have rewritten the URI by the time a later layer sees it.
     let uri = request
         .extensions()
         .get::<axum::extract::OriginalUri>()
@@ -522,6 +564,35 @@ pub(super) fn emby_credential_from_request(
             || name.eq_ignore_ascii_case("x-emby-token")
             || name.eq_ignore_ascii_case("x-mediabrowser-token");
         (is_credential && !value.is_empty()).then_some(value)
+    })
+}
+
+/// Playback token extracted from headers or query string for the allow-list guard.
+///
+/// Fast-paths away from `form_urlencoded::parse` whenever the raw query string cannot contain a
+/// `luxpb_` playback token (the overwhelming majority of requests).
+fn emby_playback_token_from_request(request: &Request<Body>) -> Option<std::borrow::Cow<'_, str>> {
+    if let Some(token) = emby_token_from_headers_str(request.headers()) {
+        return crate::auth::emby::is_playback_token(token)
+            .then_some(std::borrow::Cow::Borrowed(token));
+    }
+    // Nested routers may have rewritten the URI by the time a later layer sees it.
+    let uri = request
+        .extensions()
+        .get::<axum::extract::OriginalUri>()
+        .map_or(request.uri(), |original| &original.0);
+    let query = uri.query()?;
+    // Fast-path: skip query parsing unless the raw query contains `luxpb_` (or percent-encoding
+    // that could spell it).
+    if !query.contains("luxpb_") && !query.contains('%') {
+        return None;
+    }
+    url::form_urlencoded::parse(query.as_bytes()).find_map(|(name, value)| {
+        let is_credential = name.eq_ignore_ascii_case("api_key")
+            || name.eq_ignore_ascii_case("apikey")
+            || name.eq_ignore_ascii_case("x-emby-token")
+            || name.eq_ignore_ascii_case("x-mediabrowser-token");
+        (is_credential && crate::auth::emby::is_playback_token(&value)).then_some(value)
     })
 }
 
@@ -538,15 +609,15 @@ pub(super) async fn reject_playback_token_outside_allow_list(
 ) -> Response {
     // This layer runs before `normalize_credentials`, so the credential is read from wherever
     // the client put it rather than from the normalized header.
-    let is_disallowed = match emby_credential_from_request(&request) {
-        Some(token) if crate::auth::emby::is_playback_token(&token) => {
+    let is_disallowed = match emby_playback_token_from_request(&request) {
+        Some(token) => {
             let path = request
                 .extensions()
                 .get::<axum::extract::OriginalUri>()
                 .map_or_else(|| request.uri().path(), |original| original.0.path());
             !emby::path_accepts_playback_token(&token, path)
         }
-        _ => false,
+        None => false,
     };
     if is_disallowed {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -652,16 +723,47 @@ pub(super) fn web_root() -> PathBuf {
     FsPath::new("web/dist").to_path_buf()
 }
 
-pub(super) async fn web_logo() -> Response {
-    static_response("image/svg+xml", include_str!("../../logo.svg"))
+const WEB_LOGO_SVG: &str = include_str!("../../logo.svg");
+
+const fn fnv1a_64_etag(bytes: &[u8]) -> [u8; 18] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut i = 0;
+    while i < bytes.len() {
+        hash ^= bytes[i] as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+        i += 1;
+    }
+    let mut out = [0_u8; 18];
+    out[0] = b'"';
+    let mut nibble = 0;
+    while nibble < 16 {
+        let shift = (15 - nibble) * 4;
+        out[1 + nibble] = HEX[((hash >> shift) & 0x0f) as usize];
+        nibble += 1;
+    }
+    out[17] = b'"';
+    out
 }
 
-pub(super) fn static_response(content_type: &'static str, body: &'static str) -> Response {
+const WEB_LOGO_ETAG_BYTES: [u8; 18] = fnv1a_64_etag(WEB_LOGO_SVG.as_bytes());
+
+pub(super) async fn web_logo(headers: HeaderMap) -> Response {
+    let etag = std::str::from_utf8(&WEB_LOGO_ETAG_BYTES).unwrap_or("\"logo\"");
+    if if_none_match_matches(&headers, etag) {
+        return Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(axum::http::header::ETAG, etag)
+            .header("Cache-Control", "no-cache")
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
     Response::builder()
         .status(StatusCode::OK)
-        .header("Content-Type", content_type)
+        .header("Content-Type", "image/svg+xml")
+        .header(axum::http::header::ETAG, etag)
         .header("Cache-Control", "no-cache")
-        .body(Body::from(body))
+        .body(Body::from(WEB_LOGO_SVG))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
@@ -706,13 +808,9 @@ pub(super) async fn request_access_ip(
     headers: &HeaderMap,
     state: &CoreState,
 ) -> Result<Option<std::net::IpAddr>, AccessIpResolutionError> {
-    let Some(peer_value) = header_str(headers, "x-lux-peer-ip") else {
+    let Some(peer) = current_request_peer_ip(headers)? else {
         return Ok(None);
     };
-    let peer = peer_value
-        .parse::<std::net::IpAddr>()
-        .map(crate::network::normalize_mapped_ipv4)
-        .map_err(|_| AccessIpResolutionError::InvalidPeerAddress)?;
     let forwarded_for_values = headers
         .get_all("x-forwarded-for")
         .iter()
@@ -860,11 +958,11 @@ pub(super) fn login_attempt_identity_for_unknown_id(user_id: &str) -> String {
 /// function that produces the stored/looked-up username, so spelling differences never split one
 /// account: `Ädmin` and `ädmin` are the same budget whether or not a user row was found.
 pub(super) fn login_attempt_key(headers: &HeaderMap, identity: &str) -> String {
-    format!(
-        "{}:{}",
-        header_str(headers, "x-lux-peer-ip").unwrap_or("local"),
-        crate::auth::users::normalize_login_identity(identity)
-    )
+    let normalized = crate::auth::users::normalize_login_identity(identity);
+    match current_request_peer_ip_lossy(headers) {
+        Some(peer) => format!("{peer}:{normalized}"),
+        None => format!("local:{normalized}"),
+    }
 }
 
 #[cfg(test)]
@@ -990,5 +1088,51 @@ mod tests {
             .body(Body::empty())
             .expect("request");
         assert!(emby_credential_from_request(&no_credential).is_none());
+    }
+
+    #[tokio::test]
+    async fn web_logo_returns_static_etag_and_304_on_if_none_match() {
+        let initial = web_logo(HeaderMap::new()).await;
+        assert_eq!(initial.status(), StatusCode::OK);
+        let etag = initial
+            .headers()
+            .get(axum::http::header::ETAG)
+            .and_then(|value| value.to_str().ok())
+            .expect("logo etag")
+            .to_owned();
+        assert!(etag.starts_with('"') && etag.ends_with('"'));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::IF_NONE_MATCH,
+            HeaderValue::from_str(&etag).expect("etag header"),
+        );
+        let cached = web_logo(headers).await;
+        assert_eq!(cached.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            cached
+                .headers()
+                .get(axum::http::header::ETAG)
+                .and_then(|value| value.to_str().ok()),
+            Some(etag.as_str())
+        );
+    }
+
+    #[test]
+    fn playback_token_extractor_fast_paths_non_playback_queries() {
+        let regular = Request::builder()
+            .uri("/emby/Items?Fields=Overview&api_key=regular-token")
+            .body(Body::empty())
+            .expect("request");
+        assert!(emby_playback_token_from_request(&regular).is_none());
+
+        let playback = Request::builder()
+            .uri("/emby/Items/123?api_key=luxpb_123_secret")
+            .body(Body::empty())
+            .expect("request");
+        assert_eq!(
+            emby_playback_token_from_request(&playback).as_deref(),
+            Some("luxpb_123_secret")
+        );
     }
 }

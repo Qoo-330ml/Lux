@@ -85,6 +85,26 @@ pub(crate) trait RecommendationCandidate {
     }
 }
 
+impl RecommendationCandidate for crate::storage::StoredRecommendationCandidate {
+    fn candidate_key(&self) -> &str {
+        &self.id
+    }
+
+    fn candidate_kind(&self) -> &str {
+        &self.item_type
+    }
+
+    fn has_recent_playback(&self) -> bool {
+        self.recent_playback_score > 0
+    }
+
+    fn recent_arrival_rank(&self) -> Option<usize> {
+        self.recent_arrival_rank
+            .and_then(|rank| usize::try_from(rank).ok())
+            .filter(|&rank| rank > 0)
+    }
+}
+
 pub(crate) fn current_recommendation_batch_key() -> i64 {
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -972,5 +992,28 @@ mod tests {
         assert!(rank_weight(usize::MAX).is_finite());
         assert!(rank_weight(usize::MAX) > 0.0);
         assert!(rank_weight(0) <= 1.0);
+    }
+
+    #[test]
+    fn stored_recommendation_candidate_implements_trait_equivalently() {
+        let candidate = crate::storage::StoredRecommendationCandidate {
+            id: "item-42".to_owned(),
+            item_type: "MOVIE".to_owned(),
+            recent_playback_score: 3,
+            recent_arrival_rank: Some(2),
+        };
+        assert_eq!(candidate.candidate_key(), "item-42");
+        assert_eq!(candidate.candidate_kind(), "MOVIE");
+        assert!(candidate.has_recent_playback());
+        assert_eq!(candidate.recent_arrival_rank(), Some(2));
+
+        let unplayed = crate::storage::StoredRecommendationCandidate {
+            id: "item-43".to_owned(),
+            item_type: "SERIES".to_owned(),
+            recent_playback_score: 0,
+            recent_arrival_rank: Some(0),
+        };
+        assert!(!unplayed.has_recent_playback());
+        assert_eq!(unplayed.recent_arrival_rank(), None);
     }
 }

@@ -6,6 +6,25 @@ import { csrfCookie, writeClientCookie, writeStoredCsrfToken } from "./transport
 export const SESSION_LOGOUT_STORAGE_KEY = "lux_session_logout_at";
 export const LEGACY_RECENT_SEARCHES_KEY = "lux.search.recent.v1";
 export const RECENT_SEARCHES_STORAGE_PREFIX = "lux.search.recent.v2:";
+export const HOME_LIBRARY_IDS_STORAGE_PREFIX = "lux.home-library-ids.v1:";
+
+export function clearHomeLibraryIdsCache(userId?: string | null) {
+  if (typeof window === "undefined") return;
+  try {
+    if (userId && userId.trim()) {
+      window.sessionStorage.removeItem(`${HOME_LIBRARY_IDS_STORAGE_PREFIX}${encodeURIComponent(userId.trim())}`);
+      return;
+    }
+    for (let index = window.sessionStorage.length - 1; index >= 0; index -= 1) {
+      const key = window.sessionStorage.key(index);
+      if (key && key.startsWith(HOME_LIBRARY_IDS_STORAGE_PREFIX)) {
+        window.sessionStorage.removeItem(key);
+      }
+    }
+  } catch {
+    // Restricted storage policies should not prevent logout.
+  }
+}
 
 export function recentSearchesStorageKey(userId: string): string {
   return `${RECENT_SEARCHES_STORAGE_PREFIX}${encodeURIComponent(userId)}`;
@@ -68,6 +87,7 @@ const SESSION_SURVIVING_ROOTS: readonly string[] = [
 export function clearUserCaches(queryClient: QueryClient) {
   const userId = queryClient.getQueryData<AuthSession>(queryKeys.me)?.user?.id;
   clearStoredRecentSearches(userId);
+  clearHomeLibraryIdsCache(userId);
   queryClient.removeQueries({
     predicate: (query) => !SESSION_SURVIVING_ROOTS.includes(String(query.queryKey[0])),
   });

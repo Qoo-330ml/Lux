@@ -99,6 +99,7 @@ mod direct_ticket_tests {
         .bind(&user_id)
         .execute(database.pool())
         .await?;
+        database.auth_cache().invalidate_rules();
         let blocked = emby_stream_principal(
             &HeaderMap::new(),
             &state,
@@ -171,6 +172,7 @@ mod direct_ticket_tests {
         .bind(&user_id)
         .execute(database.pool())
         .await?;
+        database.auth_cache().invalidate_rules();
         let query = emby_stream_query_from_raw(RawQuery(Some(format!(
             "luxPlaybackUserId={user_id}&luxPlaybackAdmin=1&PlaySessionId={play_session_id}&luxPlaybackTicketVersion=2&luxPlaybackExpires={expires_at}&luxPlaybackSignature={signature}"
         ))));
@@ -193,6 +195,7 @@ mod direct_ticket_tests {
             .bind("direct-ticket-missing-peer-rule")
             .execute(database.pool())
             .await?;
+        database.auth_cache().invalidate_rules();
 
         let invalid_rule_session_id = "direct-ticket-invalid-ip-rule-session";
         let invalid_rule_expires_at = crate::application::playback::session::unix_timestamp() + 60;
@@ -214,6 +217,7 @@ mod direct_ticket_tests {
         .bind(&user_id)
         .execute(database.pool())
         .await?;
+        database.auth_cache().invalidate_rules();
         let invalid_rule_result = service
             .authorize_emby_direct_playback_ticket_with_ip(
                 &user_id,

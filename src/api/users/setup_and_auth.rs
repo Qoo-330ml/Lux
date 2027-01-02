@@ -288,9 +288,7 @@ impl SetupDatabaseRequest {
 /// The pre-setup database probe must not be reachable from the public internet: it lets the
 /// caller make the server connect to an arbitrary PostgreSQL endpoint.
 pub(super) fn setup_endpoint_allows_peer(headers: &HeaderMap) -> bool {
-    header_str(headers, "x-lux-peer-ip")
-        .and_then(|value| value.parse::<std::net::IpAddr>().ok())
-        .is_some_and(crate::network::is_private_or_loopback)
+    current_request_peer_ip_lossy(headers).is_some_and(crate::network::is_private_or_loopback)
 }
 
 pub(super) fn setup_remote_peer_rejected(headers: &HeaderMap) -> Response {

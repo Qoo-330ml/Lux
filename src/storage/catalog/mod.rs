@@ -389,6 +389,8 @@ struct StrmMediaSourceRow {
     poster_fallback_required: i64,
     has_media_info: i64,
     external_url: Option<String>,
+    content_sha1: Option<String>,
+    source_size: Option<i64>,
     root_path: String,
     relative_path: String,
     thumbnail_path: Option<String>,
@@ -403,6 +405,8 @@ impl From<StrmMediaSourceRow> for StoredStrmMediaSource {
             poster_fallback_required: row.poster_fallback_required != 0,
             has_media_info: row.has_media_info != 0,
             external_url: row.external_url,
+            content_sha1: row.content_sha1,
+            source_size: row.source_size,
             root_path: row.root_path,
             relative_path: row.relative_path,
             thumbnail_path: row.thumbnail_path,
@@ -1435,4 +1439,6 @@ fn nfo_reconciliation_lock_clause(postgres: bool) -> &'static str {
 mod catalog_tests;
 mod media_sources;
 mod queries;
+pub(crate) use queries::StoredRecommendationCandidate;
 mod resume_and_facets;
+pub(crate) use resume_and_facets::StoredCatalogItemKindAndParent;

@@ -23,9 +23,9 @@ pub use cookiesync::{
     is_cookie_expired, match_domain_cookies, match_pt_preset_by_host, sync_cookies_to_pt_instances,
 };
 pub use emby_client::{
-    EmbyAuthUser, EmbyEpisodeItem, EmbyHttpClient, EmbyItemDetail, EmbyItemDetailMeta,
-    EmbyMediaFolder, EmbyRawSession, EmbyRemoteUser, EmbySeriesItem, EmbyUser, StopSessionAttempt,
-    StopSessionResult, extract_primary_image_tag, join_emby_endpoint,
+    EmbyAuthUser, EmbyClientCache, EmbyEpisodeItem, EmbyHttpClient, EmbyItemDetail,
+    EmbyItemDetailMeta, EmbyMediaFolder, EmbyRawSession, EmbyRemoteUser, EmbySeriesItem, EmbyUser,
+    StopSessionAttempt, StopSessionResult, extract_primary_image_tag, join_emby_endpoint,
 };
 pub use embymonitor::{
     ActivePlaybackSession, ActiveSessionSnapshot, DEFAULT_RESERVED_USERNAMES, EmbyInviteRow,

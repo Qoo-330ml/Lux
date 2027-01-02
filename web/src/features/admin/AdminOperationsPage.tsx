@@ -1,3 +1,4 @@
+import "./styles/05-operations-and-logs.css";
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, CheckCircle2, ClipboardList, RefreshCw } from "lucide-react";
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -92,34 +93,43 @@ export function AdminOperationsPage() {
   const [taskPage, setTaskPage] = useState(1);
   const [taskPlanPage, setTaskPlanPage] = useState(1);
   const [taskPlanSearch, setTaskPlanSearch] = useState("");
+  const isRegisteredTab = tab === "registered";
+  const isRunsTab = tab === "runs";
+  const isLogsTab = tab === "logs";
   const tasks = useQuery({
     queryKey: queryKeys.adminScheduledTasks(taskPage),
     queryFn: () => api.adminScheduledTasks(taskPage),
+    enabled: isRegisteredTab,
   });
   const taskPlans = useQuery({
     queryKey: queryKeys.adminScheduledTaskPlans(taskPlanPage, "", taskPlanSearch),
     queryFn: () => api.adminScheduledTaskPlans(taskPlanPage, undefined, taskPlanSearch),
     placeholderData: keepPreviousData,
+    enabled: isRegisteredTab,
     retry: false,
   });
   const baseTaskPlans = useQuery({
     queryKey: queryKeys.adminScheduledTaskPlans(1, "", ""),
     queryFn: () => api.adminScheduledTaskPlans(1, undefined, ""),
-    enabled: Boolean(taskPlans.data),
+    enabled: isRegisteredTab && Boolean(taskPlans.data),
     retry: false,
   });
   const libraries = useQuery({
     queryKey: queryKeys.adminLibraries,
     queryFn: () => api.adminLibraries(),
+    staleTime: 60_000,
   });
   const hasStatusFilter = status !== "";
   // The pending aggregation only feeds the "低匹配 N 项" link on the runtime records rows, so it is
-  // requested only while that tab is on screen; the badge counts need no pending number.
-  const includePendingMetadataJobs = tab === "runs";
+  // requested only while that tab is on screen.
+  const includePendingMetadataJobs = isRunsTab;
+  const activeRealtimeJobsInterval = isRunsTab ? realtimeJobsFallbackInterval : false;
+  const activeJobsInterval = isRunsTab ? jobsFallbackInterval : false;
   const allJobs = useQuery({
     queryKey: queryKeys.adminJobs(""),
     queryFn: () => api.adminJobs(undefined),
-    refetchInterval: realtimeJobsFallbackInterval,
+    enabled: isRunsTab,
+    refetchInterval: activeRealtimeJobsInterval,
   });
   const allMetadataJobs = useQuery({
     queryKey: queryKeys.adminMetadataJobs("", includePendingMetadataJobs && !hasStatusFilter),
@@ -130,35 +140,40 @@ export function AdminOperationsPage() {
     // Switching to the runtime records keeps the rows already on screen while the pending
     // counts arrive, instead of replacing them with a full loading state.
     placeholderData: includePendingMetadataJobs && !hasStatusFilter ? keepPreviousData : undefined,
-    refetchInterval: realtimeJobsFallbackInterval,
+    enabled: isRunsTab,
+    refetchInterval: activeRealtimeJobsInterval,
   });
   const allStrmJobs = useQuery({
     queryKey: queryKeys.adminStrmProbeJobs(""),
     queryFn: () => api.adminStrmProbeJobs(undefined),
-    refetchInterval: jobsFallbackInterval,
+    enabled: isRunsTab,
+    refetchInterval: activeJobsInterval,
   });
   const allChapterJobs = useQuery({
     queryKey: queryKeys.adminChapterDetectionJobs(""),
     queryFn: () => api.adminChapterDetectionJobs(undefined),
-    refetchInterval: jobsFallbackInterval,
+    enabled: isRunsTab,
+    refetchInterval: activeJobsInterval,
   });
   const allDanmakuJobs = useQuery({
     queryKey: queryKeys.adminDanmakuMatchJobs(""),
     queryFn: () => api.adminDanmakuMatchJobs(undefined),
-    refetchInterval: jobsFallbackInterval,
+    enabled: isRunsTab,
+    refetchInterval: activeJobsInterval,
   });
   const allLibraryCoverJobs = useQuery({
     queryKey: queryKeys.adminLibraryCoverJobs(""),
     queryFn: () => api.adminLibraryCoverJobs(undefined),
-    refetchInterval: jobsFallbackInterval,
+    enabled: isRunsTab,
+    refetchInterval: activeJobsInterval,
   });
   const filteredJobs = useQuery({
     queryKey: hasStatusFilter ? queryKeys.adminJobs(status) : ["admin", "jobs", "filtered-idle"],
     queryFn: () => status === "COMPLETED_WITH_ISSUES"
       ? api.adminJobs(undefined, { hasPostprocessingIssues: true })
       : api.adminJobs(status || undefined),
-    enabled: hasStatusFilter && status !== "DEFERRED",
-    refetchInterval: hasStatusFilter ? realtimeJobsFallbackInterval : false,
+    enabled: isRunsTab && hasStatusFilter && status !== "DEFERRED",
+    refetchInterval: isRunsTab && hasStatusFilter ? realtimeJobsFallbackInterval : false,
   });
   const filteredMetadataJobs = useQuery({
     queryKey: hasStatusFilter
@@ -169,34 +184,38 @@ export function AdminOperationsPage() {
         includePending: includePendingMetadataJobs,
       }),
     placeholderData: hasStatusFilter && includePendingMetadataJobs ? keepPreviousData : undefined,
-    enabled: hasStatusFilter,
-    refetchInterval: hasStatusFilter ? realtimeJobsFallbackInterval : false,
+    enabled: isRunsTab && hasStatusFilter,
+    refetchInterval: isRunsTab && hasStatusFilter ? realtimeJobsFallbackInterval : false,
   });
   const filteredStrmJobs = useQuery({
     queryKey: hasStatusFilter ? queryKeys.adminStrmProbeJobs(status) : ["admin", "strm-probe-jobs", "filtered-idle"],
     queryFn: () => api.adminStrmProbeJobs(status || undefined),
-    enabled: hasStatusFilter && !isMetadataOnlyJobStatus(status),
-    refetchInterval: hasStatusFilter ? jobsFallbackInterval : false,
+    enabled: isRunsTab && hasStatusFilter && !isMetadataOnlyJobStatus(status),
+    refetchInterval: isRunsTab && hasStatusFilter ? jobsFallbackInterval : false,
   });
   const filteredChapterJobs = useQuery({
     queryKey: hasStatusFilter ? queryKeys.adminChapterDetectionJobs(status) : ["admin", "chapter-detection-jobs", "filtered-idle"],
     queryFn: () => api.adminChapterDetectionJobs(status || undefined),
-    enabled: hasStatusFilter && !isMetadataOnlyJobStatus(status),
-    refetchInterval: hasStatusFilter ? jobsFallbackInterval : false,
+    enabled: isRunsTab && hasStatusFilter && !isMetadataOnlyJobStatus(status),
+    refetchInterval: isRunsTab && hasStatusFilter ? jobsFallbackInterval : false,
   });
   const filteredDanmakuJobs = useQuery({
     queryKey: hasStatusFilter ? queryKeys.adminDanmakuMatchJobs(status) : ["admin", "danmaku-match-jobs", "filtered-idle"],
     queryFn: () => api.adminDanmakuMatchJobs(status || undefined),
-    enabled: hasStatusFilter && !isMetadataOnlyJobStatus(status),
-    refetchInterval: hasStatusFilter ? jobsFallbackInterval : false,
+    enabled: isRunsTab && hasStatusFilter && !isMetadataOnlyJobStatus(status),
+    refetchInterval: isRunsTab && hasStatusFilter ? jobsFallbackInterval : false,
   });
   const filteredLibraryCoverJobs = useQuery({
     queryKey: hasStatusFilter ? queryKeys.adminLibraryCoverJobs(status) : ["admin", "library-cover-jobs", "filtered-idle"],
     queryFn: () => api.adminLibraryCoverJobs(status || undefined),
-    enabled: hasStatusFilter && !isMetadataOnlyJobStatus(status),
-    refetchInterval: hasStatusFilter ? jobsFallbackInterval : false,
+    enabled: isRunsTab && hasStatusFilter && !isMetadataOnlyJobStatus(status),
+    refetchInterval: isRunsTab && hasStatusFilter ? jobsFallbackInterval : false,
   });
-  const logs = useQuery({ queryKey: queryKeys.adminLogs, queryFn: () => api.adminLogs() });
+  const logs = useQuery({
+    queryKey: queryKeys.adminLogs,
+    queryFn: () => api.adminLogs(),
+    enabled: isLogsTab,
+  });
   const cancel = useMutation({
     mutationFn: (jobId: string) => api.cancelAdminJob(jobId),
     onSuccess: () => void queryClient.invalidateQueries({ queryKey: queryKeys.adminJobsRoot }),

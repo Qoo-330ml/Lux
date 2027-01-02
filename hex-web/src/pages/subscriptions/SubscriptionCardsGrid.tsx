@@ -1,4 +1,4 @@
-import { memo } from "react"
+import { memo, useEffect, useMemo, useState } from "react"
 import {
   ArrowUpCircle,
   Calendar,
@@ -16,6 +16,7 @@ import { cn, isEmbeddedInLux } from "@/lib/utils"
 import { TMDB_THUMB_BASE } from "@/lib/tmdbImage"
 import { Button } from "@/components/ui/button"
 import { EmptyState } from "@/components/ui/empty-state"
+import { Pagination } from "@/components/ui/pagination"
 import {
   TMDB_IMAGE_BASE,
   formatCountdown,
@@ -24,6 +25,9 @@ import {
 } from "./constants"
 import { formatEpisodeLabel, formatShortAirDate, getLocalTodayString } from "./scheduleUtils"
 import type { StorageOption, SubscriptionSummary } from "./types"
+
+const DEFAULT_PAGE_SIZE = 48
+const PAGE_SIZE_OPTIONS = [24, 48, 96]
 
 type Props = {
   subscriptions: SubscriptionSummary[]
@@ -154,11 +158,11 @@ const SubscriptionPosterItem = memo(function SubscriptionPosterItem({
         {!batchMode && liveBadge && (
           <span
             className={cn(
-              "pointer-events-none absolute left-1.5 top-1.5 sm:left-2 sm:top-2 inline-flex items-center rounded-full px-1.5 py-[2px] text-[10px] font-semibold leading-tight backdrop-blur-md shadow-sm",
-              liveBadge.tone === "emerald" && "bg-emerald-500/85 text-white",
-              liveBadge.tone === "amber" && "bg-amber-500/88 text-black",
-              liveBadge.tone === "violet" && "bg-violet-500/85 text-white",
-              liveBadge.tone === "primary" && "bg-black/68 text-white",
+              "pointer-events-none absolute left-1.5 top-1.5 sm:left-2 sm:top-2 inline-flex items-center rounded-full px-1.5 py-[2px] text-[10px] font-semibold leading-tight shadow-sm",
+              liveBadge.tone === "emerald" && "bg-emerald-600/92 text-white",
+              liveBadge.tone === "amber" && "bg-amber-500/95 text-black",
+              liveBadge.tone === "violet" && "bg-violet-600/92 text-white",
+              liveBadge.tone === "primary" && "bg-black/80 text-white",
             )}
           >
             {liveBadge.text}
@@ -174,15 +178,15 @@ const SubscriptionPosterItem = memo(function SubscriptionPosterItem({
             className="pointer-events-none absolute right-2 top-2 h-4.5 w-4.5 accent-primary"
           />
         ) : sub.status === "paused" ? (
-          <span className="pointer-events-none absolute right-1.5 top-1.5 sm:right-2 sm:top-2 rounded-full bg-black/60 px-1.5 py-[2px] text-[10px] font-semibold leading-tight text-white/85 backdrop-blur-md">
+          <span className="pointer-events-none absolute right-1.5 top-1.5 sm:right-2 sm:top-2 rounded-full bg-black/78 px-1.5 py-[2px] text-[10px] font-semibold leading-tight text-white/90">
             暂停
           </span>
         ) : isFulfilled ? (
-          <span className="pointer-events-none absolute right-1.5 top-1.5 sm:right-2 sm:top-2 rounded-full bg-emerald-500/82 px-1.5 py-[2px] text-[10px] font-semibold leading-tight text-white backdrop-blur-md">
+          <span className="pointer-events-none absolute right-1.5 top-1.5 sm:right-2 sm:top-2 rounded-full bg-emerald-600/92 px-1.5 py-[2px] text-[10px] font-semibold leading-tight text-white">
             已收齐
           </span>
         ) : total > 0 ? (
-          <span className="pointer-events-none absolute right-1.5 top-1.5 sm:right-2 sm:top-2 rounded-full bg-black/58 px-1.5 py-[2px] text-[10px] font-semibold leading-tight text-white/95 backdrop-blur-md tabular-nums">
+          <span className="pointer-events-none absolute right-1.5 top-1.5 sm:right-2 sm:top-2 rounded-full bg-black/76 px-1.5 py-[2px] text-[10px] font-semibold leading-tight text-white/95 tabular-nums">
             {sub.fulfilled_units}/{sub.total_units}
           </span>
         ) : null}
@@ -213,7 +217,7 @@ const SubscriptionPosterItem = memo(function SubscriptionPosterItem({
             className="absolute inset-0 hidden sm:flex items-center justify-center bg-black/26 opacity-0 transition-opacity duration-150 group-hover:opacity-100"
             onClick={e => e.stopPropagation()}
           >
-            <div className="flex items-center gap-1 rounded-full border border-white/18 bg-black/62 p-1 backdrop-blur-md shadow-lg">
+            <div className="flex items-center gap-1 rounded-full border border-white/18 bg-black/82 p-1 shadow-lg">
               <button
                 type="button"
                 title={isSearching ? "后台搜源中..." : "立即搜源"}
@@ -520,6 +524,23 @@ const SubscriptionCardsGrid = memo(function SubscriptionCardsGrid({
   onTogglePause,
   onRequestDelete,
 }: Props) {
+  const [page, setPage] = useState(1)
+  const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE)
+  const totalPages = Math.max(1, Math.ceil(subscriptions.length / pageSize))
+  const safePage = Math.min(page, totalPages)
+
+  useEffect(() => {
+    if (page > totalPages) {
+      setPage(totalPages)
+    }
+  }, [page, totalPages])
+
+  const visibleSubscriptions = useMemo(() => {
+    if (subscriptions.length <= pageSize) return subscriptions
+    const start = (safePage - 1) * pageSize
+    return subscriptions.slice(start, start + pageSize)
+  }, [pageSize, safePage, subscriptions])
+
   if (subscriptions.length === 0 && !loading) {
     return (
       <EmptyState
@@ -542,12 +563,54 @@ const SubscriptionCardsGrid = memo(function SubscriptionCardsGrid({
   }
 
   const todayStr = getLocalTodayString()
+  const showPagination = subscriptions.length > PAGE_SIZE_OPTIONS[0] && (subscriptions.length > pageSize || pageSize !== DEFAULT_PAGE_SIZE)
 
   if (viewMode === "poster") {
     return (
-      <div className="grid grid-cols-3 gap-x-3 gap-y-4 sm:grid-cols-4 sm:gap-x-4 sm:gap-y-6 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-7 2xl:grid-cols-8">
-        {subscriptions.map((sub, index) => (
-          <SubscriptionPosterItem
+      <div>
+        <div className="grid grid-cols-3 gap-x-3 gap-y-4 sm:grid-cols-4 sm:gap-x-4 sm:gap-y-6 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-7 2xl:grid-cols-8">
+          {visibleSubscriptions.map((sub, index) => (
+            <SubscriptionPosterItem
+              key={sub.id}
+              sub={sub}
+              todayStr={todayStr}
+              batchMode={batchMode}
+              isSelected={selectedIds.has(sub.id)}
+              isSearching={searchingIds.has(sub.id)}
+              deferred={index >= 16}
+              storages={storages}
+              defaultStorageId={defaultStorageId}
+              onOpenDetail={onOpenDetail}
+              onToggleSelect={onToggleSelect}
+              onSearchNow={onSearchNow}
+              onTogglePause={onTogglePause}
+              onRequestDelete={onRequestDelete}
+            />
+          ))}
+        </div>
+        {showPagination && (
+          <Pagination
+            page={safePage}
+            totalPages={totalPages}
+            totalItems={subscriptions.length}
+            pageSize={pageSize}
+            pageSizeOptions={PAGE_SIZE_OPTIONS}
+            onPageChange={setPage}
+            onPageSizeChange={nextSize => {
+              setPageSize(nextSize)
+              setPage(1)
+            }}
+          />
+        )}
+      </div>
+    )
+  }
+
+  return (
+    <div>
+      <div className="grid gap-x-6 divide-y divide-border md:grid-cols-2 md:divide-y-0 md:gap-y-4">
+        {visibleSubscriptions.map((sub, index) => (
+          <SubscriptionCardItem
             key={sub.id}
             sub={sub}
             todayStr={todayStr}
@@ -565,29 +628,20 @@ const SubscriptionCardsGrid = memo(function SubscriptionCardsGrid({
           />
         ))}
       </div>
-    )
-  }
-
-  return (
-    <div className="grid gap-x-6 divide-y divide-border md:grid-cols-2 md:divide-y-0 md:gap-y-4">
-      {subscriptions.map((sub, index) => (
-        <SubscriptionCardItem
-          key={sub.id}
-          sub={sub}
-          todayStr={todayStr}
-          batchMode={batchMode}
-          isSelected={selectedIds.has(sub.id)}
-          isSearching={searchingIds.has(sub.id)}
-          deferred={index >= 16}
-          storages={storages}
-          defaultStorageId={defaultStorageId}
-          onOpenDetail={onOpenDetail}
-          onToggleSelect={onToggleSelect}
-          onSearchNow={onSearchNow}
-          onTogglePause={onTogglePause}
-          onRequestDelete={onRequestDelete}
+      {showPagination && (
+        <Pagination
+          page={safePage}
+          totalPages={totalPages}
+          totalItems={subscriptions.length}
+          pageSize={pageSize}
+          pageSizeOptions={PAGE_SIZE_OPTIONS}
+          onPageChange={setPage}
+          onPageSizeChange={nextSize => {
+            setPageSize(nextSize)
+            setPage(1)
+          }}
         />
-      ))}
+      )}
     </div>
   )
 })

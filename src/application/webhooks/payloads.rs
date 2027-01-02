@@ -35,26 +35,23 @@ pub(super) fn external_event_payload(
     occurred_at: i64,
     data: Value,
 ) -> Result<Value, WebhookError> {
-    let mut payload = build_event_payload_for_format(
+    let raw = match &data {
+        Value::Object(map) => map.clone(),
+        _ => Map::new(),
+    };
+    let mut lux_payload = build_event_payload(server_id, event_id, event_type, occurred_at, data)?;
+    let emby = build_emby_payload_from_lux(
         server_id,
         event_id,
         event_type,
         occurred_at,
-        WebhookPayloadFormat::Lux,
-        data.clone(),
-    )?;
-    let emby = build_event_payload_for_format(
-        server_id,
-        event_id,
-        event_type,
-        occurred_at,
-        WebhookPayloadFormat::Emby,
-        data,
-    )?;
-    if let Value::Object(object) = &mut payload {
+        &lux_payload,
+        raw,
+    );
+    if let Value::Object(object) = &mut lux_payload {
         object.insert("emby".to_owned(), emby);
     }
-    Ok(payload)
+    Ok(lux_payload)
 }
 
 pub(super) fn build_event_payload_for_format(
@@ -68,13 +65,31 @@ pub(super) fn build_event_payload_for_format(
     // Keep the publisher's raw fields so the Emby adapter can read Emby-only fields. The Lux-native
     // payload above still applies its allow-list, so native output does not change.
     let raw = match &data {
-        Value::Object(map) => map.clone(),
+        Value::Object(map) if payload_format != WebhookPayloadFormat::Lux => map.clone(),
         _ => Map::new(),
     };
     let lux_payload = build_event_payload(server_id, event_id, event_type, occurred_at, data)?;
     if payload_format == WebhookPayloadFormat::Lux {
         return Ok(lux_payload);
     }
+    Ok(build_emby_payload_from_lux(
+        server_id,
+        event_id,
+        event_type,
+        occurred_at,
+        &lux_payload,
+        raw,
+    ))
+}
+
+fn build_emby_payload_from_lux(
+    server_id: &str,
+    event_id: &str,
+    event_type: WebhookEventType,
+    occurred_at: i64,
+    lux_payload: &Value,
+    raw: Map<String, Value>,
+) -> Value {
     let mut source = lux_payload.as_object().cloned().unwrap_or_default();
     for (key, value) in raw {
         source.entry(key).or_insert(value);
@@ -362,7 +377,7 @@ pub(super) fn build_event_payload_for_format(
             payload[target] = value.clone();
         }
     }
-    Ok(payload)
+    payload
 }
 
 pub(super) fn emby_date(occurred_at: i64) -> String {

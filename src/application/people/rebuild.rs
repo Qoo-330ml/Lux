@@ -131,67 +131,66 @@ impl PeopleService {
     async fn scan_person_manifest_dir_index(
         &self,
     ) -> Result<HashMap<String, PathBuf>, PeopleError> {
-        let mut discovered = HashMap::new();
         let root = self.metadata_dir.join(LEGACY_PEOPLE_DIR).join("person");
-        let mut initials = match fs::read_dir(&root).await {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(discovered),
-            Err(source) => return Err(PeopleError::Io { path: root, source }),
-        };
-        while let Some(initial) = initials
-            .next_entry()
-            .await
-            .map_err(|source| PeopleError::Io {
-                path: root.clone(),
-                source,
-            })?
-        {
-            let initial_path = initial.path();
-            let is_dir = match initial.file_type().await {
-                Ok(file_type) if file_type.is_dir() => true,
-                Ok(file_type) if file_type.is_file() => false,
-                _ => safe_metadata(&initial_path)
-                    .await?
-                    .is_some_and(|metadata| metadata.is_dir()),
+        let root_for_error = root.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut discovered = HashMap::new();
+            let initials = match std::fs::read_dir(&root) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(discovered);
+                }
+                Err(source) => return Err(PeopleError::Io { path: root, source }),
             };
-            if !is_dir {
-                continue;
-            }
-            let mut persons =
-                fs::read_dir(&initial_path)
-                    .await
-                    .map_err(|source| PeopleError::Io {
+            for initial in initials {
+                let initial = initial.map_err(|source| PeopleError::Io {
+                    path: root.clone(),
+                    source,
+                })?;
+                let initial_path = initial.path();
+                let is_dir = match initial.file_type() {
+                    Ok(file_type) if file_type.is_dir() => true,
+                    Ok(file_type) if file_type.is_file() => false,
+                    _ => safe_metadata_sync(&initial_path)?.is_some_and(|m| m.is_dir()),
+                };
+                if !is_dir {
+                    continue;
+                }
+                let persons =
+                    std::fs::read_dir(&initial_path).map_err(|source| PeopleError::Io {
                         path: initial_path.clone(),
                         source,
                     })?;
-            while let Some(person) =
-                persons
-                    .next_entry()
-                    .await
-                    .map_err(|source| PeopleError::Io {
+                for person in persons {
+                    let person = person.map_err(|source| PeopleError::Io {
                         path: initial_path.clone(),
                         source,
-                    })?
-            {
-                let candidate_path = person.path().join(PERSON_MANIFEST);
-                if let Some(dir_name) = person.file_name().to_str()
-                    && let Some(lux_id) = extract_unique_lux_person_dir_id(dir_name)
-                {
-                    discovered.insert(lux_id.to_owned(), candidate_path);
-                    continue;
-                }
-                let Some(bytes) = read_people_file(&candidate_path).await? else {
-                    continue;
-                };
-                let Ok(manifest) = serde_json::from_slice::<PersonManifest>(&bytes) else {
-                    continue;
-                };
-                if !manifest.lux_person_id.is_empty() {
-                    discovered.insert(manifest.lux_person_id, candidate_path);
+                    })?;
+                    let candidate_path = person.path().join(PERSON_MANIFEST);
+                    if let Some(dir_name) = person.file_name().to_str()
+                        && let Some(lux_id) = extract_unique_lux_person_dir_id(dir_name)
+                    {
+                        discovered.insert(lux_id.to_owned(), candidate_path);
+                        continue;
+                    }
+                    let Some(bytes) = read_people_file_sync(&candidate_path)? else {
+                        continue;
+                    };
+                    let Ok(manifest) = serde_json::from_slice::<PersonManifest>(&bytes) else {
+                        continue;
+                    };
+                    if !manifest.lux_person_id.is_empty() {
+                        discovered.insert(manifest.lux_person_id, candidate_path);
+                    }
                 }
             }
-        }
-        Ok(discovered)
+            Ok(discovered)
+        })
+        .await
+        .map_err(|source| PeopleError::Io {
+            path: root_for_error,
+            source: std::io::Error::other(source.to_string()),
+        })?
     }
 
     fn safe_manifest_path_from_index(&self, index: &StoredPersonIndex) -> Option<PathBuf> {
@@ -345,36 +344,100 @@ impl PeopleService {
             }
         }
 
-        let index_root = people_index_directory_at_root(&self.metadata_dir);
-        let mut entries = match fs::read_dir(&index_root).await {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(source) => {
-                return Err(PeopleError::Io {
-                    path: index_root,
-                    source,
-                });
+        // Consult DB canonical person identities before falling back to scanning the flat index dir.
+        if let Some(database) = &self.database {
+            let lookup_identities = ["tmdb", "imdb", "douban", "tvdb", "bgmtv"]
+                .into_iter()
+                .map(|provider| (provider.to_owned(), person_id.to_owned()))
+                .collect::<Vec<_>>();
+            if let Ok(matches) = database
+                .find_canonical_people_by_identities(&lookup_identities)
+                .await
+            {
+                for (_, _, lux_id) in matches {
+                    if let Ok((_, Some(cached_path))) =
+                        self.cached_person_manifest_path(&lux_id).await
+                        && manifest_matches_person_id(&cached_path, person_id).await?
+                    {
+                        return Ok(Some(cached_path));
+                    }
+                    let resolved_name = if !display_name.trim().is_empty() {
+                        Some(display_name.to_owned())
+                    } else {
+                        database
+                            .find_canonical_person_display_name(&lux_id)
+                            .await
+                            .ok()
+                            .flatten()
+                    };
+                    if let Some(name) = resolved_name.as_deref()
+                        && let Ok(direct_dir) =
+                            lux_person_directory_at_root(&self.metadata_dir, name, &lux_id)
+                    {
+                        let direct_path = direct_dir.join(PERSON_MANIFEST);
+                        if manifest_matches_person_id(&direct_path, person_id).await? {
+                            self.record_person_manifest_path(&lux_id, &direct_path)
+                                .await;
+                            return Ok(Some(direct_path));
+                        }
+                    }
+                    if let Ok(lux_index_path) =
+                        people_index_path_at_root(&self.metadata_dir, &lux_id)
+                        && let Some((candidate_path, _)) = self
+                            .read_person_index_manifest_candidate(
+                                &lux_index_path,
+                                person_id,
+                                display_name,
+                            )
+                            .await?
+                    {
+                        return Ok(Some(candidate_path));
+                    }
+                }
             }
-        };
+        }
+
+        let index_root = people_index_directory_at_root(&self.metadata_dir);
         let direct_name = format!("{person_id}.json");
         let provider_name_suffix = format!("-{person_id}.json");
-        while let Some(entry) = entries
-            .next_entry()
-            .await
-            .map_err(|source| PeopleError::Io {
-                path: index_root.clone(),
-                source,
-            })?
-        {
-            let file_name = entry.file_name();
-            let Some(file_name) = file_name.to_str() else {
-                continue;
+        let index_root_for_error = index_root.clone();
+        let matching_paths = tokio::task::spawn_blocking(move || {
+            let entries = match std::fs::read_dir(&index_root) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(Vec::new());
+                }
+                Err(source) => {
+                    return Err(PeopleError::Io {
+                        path: index_root,
+                        source,
+                    });
+                }
             };
-            if file_name != direct_name && !file_name.ends_with(&provider_name_suffix) {
-                continue;
+            let mut matches = Vec::new();
+            for entry in entries {
+                let entry = entry.map_err(|source| PeopleError::Io {
+                    path: index_root.clone(),
+                    source,
+                })?;
+                let file_name = entry.file_name();
+                let Some(file_name) = file_name.to_str() else {
+                    continue;
+                };
+                if file_name == direct_name || file_name.ends_with(&provider_name_suffix) {
+                    matches.push(entry.path());
+                }
             }
+            Ok(matches)
+        })
+        .await
+        .map_err(|source| PeopleError::Io {
+            path: index_root_for_error,
+            source: std::io::Error::other(source.to_string()),
+        })??;
+        for entry_path in matching_paths {
             if let Some((candidate_path, _)) = self
-                .read_person_index_manifest_candidate(&entry.path(), person_id, display_name)
+                .read_person_index_manifest_candidate(&entry_path, person_id, display_name)
                 .await?
             {
                 return Ok(Some(candidate_path));
@@ -687,60 +750,80 @@ impl PeopleService {
                 .await
                 .map_err(|error| PeopleError::Storage(error.to_string()))?;
 
-            // Validate media source presence concurrently across the batch to avoid N+1 serial RTT.
+            // Validate media source presence in one batched DB query instead of N+1 per-item RTT.
             let mut source_check_indices = Vec::new();
+            let mut locators = Vec::new();
             for (index, loaded) in loaded_relations.iter().enumerate() {
                 if let Ok(Some((_, relation, _))) = loaded
-                    && relation.source_root.is_some()
-                    && relation.source_relative_path.is_some()
+                    && let (Some(source_root), Some(source_relative_path)) = (
+                        relation.source_root.as_deref(),
+                        relation.source_relative_path.as_deref(),
+                    )
                 {
                     source_check_indices.push(index);
+                    locators.push((source_root.to_owned(), source_relative_path.to_owned()));
                 }
             }
             let mut matching_media_source = vec![true; loaded_relations.len()];
-            if !source_check_indices.is_empty() {
-                let mut check_tasks = tokio::task::JoinSet::new();
-                let mut check_iter = source_check_indices.into_iter();
-                for _ in 0..PREFETCHED_SOURCE_LOCATOR_CONCURRENCY {
-                    let Some(index) = check_iter.next() else {
-                        break;
-                    };
-                    if let Ok(Some((_, relation, _))) = &loaded_relations[index] {
-                        let service = self.clone();
-                        let db = database.clone();
-                        let relation = relation.clone();
-                        check_tasks.spawn(async move {
-                            let matched = service
-                                .relation_has_matching_media_source(&db, &relation)
-                                .await;
-                            (index, matched)
-                        });
+            if !locators.is_empty() {
+                let locators_by_key = database
+                    .list_items_by_source_locators_batch(&locators)
+                    .await
+                    .map_err(|error| PeopleError::Storage(error.to_string()))?;
+                let mut fallback_indices = Vec::new();
+                for index in source_check_indices {
+                    if let Ok(Some((_, relation, _))) = &loaded_relations[index]
+                        && let (Some(source_root), Some(source_relative_path)) = (
+                            relation.source_root.as_deref(),
+                            relation.source_relative_path.as_deref(),
+                        )
+                    {
+                        let matched_by_locator = locators_by_key
+                            .get(&(source_root.to_owned(), source_relative_path.to_owned()))
+                            .is_some_and(|locator| {
+                                relation_source_snapshot_matches(relation, locator)
+                            });
+                        if matched_by_locator {
+                            matching_media_source[index] = true;
+                        } else if relation
+                            .media_fingerprint
+                            .as_deref()
+                            .and_then(decode_fingerprint)
+                            .is_some()
+                        {
+                            fallback_indices.push(index);
+                        } else {
+                            matching_media_source[index] = false;
+                        }
                     }
                 }
-                while let Some(joined) = check_tasks.join_next().await {
-                    let (index, matched) = joined.map_err(|source| {
-                        PeopleError::Storage(format!(
-                            "person index rebuild source check task failed: {source}"
-                        ))
-                    })?;
-                    matching_media_source[index] = matched?;
-                    if let Some(next_index) = check_iter.next()
-                        && let Ok(Some((_, relation, _))) = &loaded_relations[next_index]
+                for index in fallback_indices {
+                    if let Ok(Some((_, relation, _))) = &loaded_relations[index]
+                        && let Some(fingerprint) = relation
+                            .media_fingerprint
+                            .as_deref()
+                            .and_then(decode_fingerprint)
                     {
-                        let service = self.clone();
-                        let db = database.clone();
-                        let relation = relation.clone();
-                        check_tasks.spawn(async move {
-                            let matched = service
-                                .relation_has_matching_media_source(&db, &relation)
-                                .await;
-                            (next_index, matched)
+                        let mut candidates = database
+                            .find_items_by_source_fingerprint(
+                                &fingerprint,
+                                relation.media_size,
+                                relation.media_modified_at,
+                            )
+                            .await
+                            .map_err(|error| PeopleError::Storage(error.to_string()))?;
+                        candidates.retain(|candidate| {
+                            relation_media_snapshot_matches(relation, candidate)
                         });
+                        matching_media_source[index] = candidates.len() == 1;
+                    } else {
+                        matching_media_source[index] = false;
                     }
                 }
             }
 
             let mut pending = Vec::new();
+            let mut items_to_clear = Vec::new();
             let mut identities = BTreeSet::new();
             for ((item_id, relation_result), media_source_matches) in item_ids
                 .iter()
@@ -759,17 +842,7 @@ impl PeopleService {
                 };
                 let Some((relation_path, relation, relation_checksum)) = relation else {
                     if force_rebuild || existing_states.contains_key(item_id) {
-                        let cleared = database
-                            .clear_person_credits(item_id)
-                            .await
-                            .map_err(|error| PeopleError::Storage(error.to_string()))?;
-                        if cleared > 0 {
-                            tracing::debug!(
-                                item_id,
-                                cleared,
-                                "cleared person credits because relation snapshot is missing"
-                            );
-                        }
+                        items_to_clear.push(item_id.clone());
                     }
                     processed_count += 1;
                     cursor_id = Some(item_id.clone());
@@ -788,17 +861,7 @@ impl PeopleService {
                             "quarantined stale people relation during index rebuild"
                         );
                     }
-                    let cleared = database
-                        .clear_person_credits(item_id)
-                        .await
-                        .map_err(|error| PeopleError::Storage(error.to_string()))?;
-                    if cleared > 0 {
-                        tracing::debug!(
-                            item_id,
-                            cleared,
-                            "cleared person credits because relation snapshot is stale"
-                        );
-                    }
+                    items_to_clear.push(item_id.clone());
                     processed_count += 1;
                     cursor_id = Some(item_id.clone());
                     continue;
@@ -849,6 +912,20 @@ impl PeopleService {
                 pending.push((item_id.clone(), relation, relation_checksum));
                 processed_count += 1;
                 cursor_id = Some(item_id.clone());
+            }
+
+            if !items_to_clear.is_empty() {
+                let cleared = database
+                    .clear_person_credits_batch(&items_to_clear)
+                    .await
+                    .map_err(|error| PeopleError::Storage(error.to_string()))?;
+                if cleared > 0 {
+                    tracing::debug!(
+                        item_count = items_to_clear.len(),
+                        cleared,
+                        "cleared person credits for missing or stale relation snapshots"
+                    );
+                }
             }
 
             if !pending.is_empty() {
@@ -1039,188 +1116,191 @@ impl PeopleService {
         root: &Path,
         database: &Database,
     ) -> Result<usize, PeopleError> {
-        let mut buckets = match fs::read_dir(root).await {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-            Err(source) => {
-                return Err(PeopleError::Io {
-                    path: root.to_owned(),
+        let root_owned = root.to_owned();
+        let root_for_error = root_owned.clone();
+        let discovered = tokio::task::spawn_blocking(move || {
+            let buckets = match std::fs::read_dir(&root_owned) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(Vec::new());
+                }
+                Err(source) => {
+                    return Err(PeopleError::Io {
+                        path: root_owned,
+                        source,
+                    });
+                }
+            };
+            let reserved = ["person", "index", "assets", "items", "profiles", "matches"];
+            let mut entries = Vec::new();
+            for bucket in buckets {
+                let bucket = bucket.map_err(|source| PeopleError::Io {
+                    path: root_owned.clone(),
                     source,
-                });
-            }
-        };
-        let reserved = ["person", "index", "assets", "items", "profiles", "matches"];
-        let mut restored = 0;
-        while let Some(bucket) = buckets
-            .next_entry()
-            .await
-            .map_err(|source| PeopleError::Io {
-                path: root.to_owned(),
-                source,
-            })?
-        {
-            let bucket_path = bucket.path();
-            let bucket_name = bucket.file_name();
-            if reserved
-                .iter()
-                .any(|name| bucket_name.to_string_lossy().eq_ignore_ascii_case(name))
-                || safe_metadata(&bucket_path)
-                    .await?
-                    .is_none_or(|metadata| !metadata.is_dir())
-            {
-                continue;
-            }
-            let mut persons =
-                fs::read_dir(&bucket_path)
-                    .await
-                    .map_err(|source| PeopleError::Io {
-                        path: bucket_path.clone(),
-                        source,
-                    })?;
-            while let Some(person_entry) =
-                persons
-                    .next_entry()
-                    .await
-                    .map_err(|source| PeopleError::Io {
-                        path: bucket_path.clone(),
-                        source,
-                    })?
-            {
-                let source_dir = person_entry.path();
-                if safe_metadata(&source_dir)
-                    .await?
-                    .is_none_or(|metadata| !metadata.is_dir())
+                })?;
+                let bucket_path = bucket.path();
+                let bucket_name = bucket.file_name();
+                if reserved
+                    .iter()
+                    .any(|name| bucket_name.to_string_lossy().eq_ignore_ascii_case(name))
+                    || safe_metadata_sync(&bucket_path)?.is_none_or(|metadata| !metadata.is_dir())
                 {
                     continue;
                 }
-                let manifest_path = source_dir.join(PERSON_MANIFEST);
-                if safe_metadata(&manifest_path).await?.is_some() {
+                let persons =
+                    std::fs::read_dir(&bucket_path).map_err(|source| PeopleError::Io {
+                        path: bucket_path.clone(),
+                        source,
+                    })?;
+                for person_entry in persons {
+                    let person_entry = person_entry.map_err(|source| PeopleError::Io {
+                        path: bucket_path.clone(),
+                        source,
+                    })?;
+                    let source_dir = person_entry.path();
+                    if safe_metadata_sync(&source_dir)?.is_none_or(|metadata| !metadata.is_dir()) {
+                        continue;
+                    }
+                    let manifest_path = source_dir.join(PERSON_MANIFEST);
+                    if safe_metadata_sync(&manifest_path)?.is_some() {
+                        continue;
+                    }
+                    let nfo_path = source_dir.join(PERSON_NFO);
+                    let Some(nfo_bytes) = read_people_file_sync(&nfo_path)? else {
+                        continue;
+                    };
+                    entries.push((source_dir, nfo_path, nfo_bytes));
+                }
+            }
+            Ok(entries)
+        })
+        .await
+        .map_err(|source| PeopleError::Io {
+            path: root_for_error,
+            source: std::io::Error::other(source.to_string()),
+        })??;
+
+        let mut restored = 0;
+        for (source_dir, nfo_path, nfo_bytes) in discovered {
+            let Some(parsed) = parse_person_nfo(&nfo_bytes) else {
+                tracing::warn!(path = %nfo_path.display(), "skipping malformed legacy person NFO");
+                continue;
+            };
+            let identities = parsed
+                .uniqueids
+                .iter()
+                .filter(|(provider, provider_id)| {
+                    is_valid_person_id(provider) && is_valid_person_id(provider_id)
+                })
+                .map(|(provider, provider_id)| PersonIdentity {
+                    provider: provider.clone(),
+                    id: provider_id.clone(),
+                })
+                .collect::<Vec<_>>();
+            let Some(primary) = identities.first() else {
+                continue;
+            };
+            let Some(display_name) = parsed
+                .fields
+                .get("name")
+                .map(String::as_str)
+                .filter(|name| !name.trim().is_empty())
+            else {
+                tracing::warn!(path = %nfo_path.display(), "skipping legacy person NFO without a name");
+                continue;
+            };
+            let person = match database
+                .resolve_or_create_canonical_person(
+                    display_name,
+                    &primary.provider,
+                    &primary.id,
+                    "RECOVERED_LEGACY_NFO",
+                    Some(1.0),
+                    r#"{"method":"legacy-person-nfo"}"#,
+                )
+                .await
+            {
+                Ok(person) => person,
+                Err(error) => {
+                    tracing::warn!(path = %nfo_path.display(), %error, "skipping legacy person with conflicting identity");
                     continue;
                 }
-                let nfo_path = source_dir.join(PERSON_NFO);
-                let Some(nfo_bytes) = read_people_file(&nfo_path).await? else {
-                    continue;
-                };
-                let Some(parsed) = parse_person_nfo(&nfo_bytes) else {
-                    tracing::warn!(path = %nfo_path.display(), "skipping malformed legacy person NFO");
-                    continue;
-                };
-                let identities = parsed
-                    .uniqueids
-                    .iter()
-                    .filter(|(provider, provider_id)| {
-                        is_valid_person_id(provider) && is_valid_person_id(provider_id)
-                    })
-                    .map(|(provider, provider_id)| PersonIdentity {
-                        provider: provider.clone(),
-                        id: provider_id.clone(),
-                    })
-                    .collect::<Vec<_>>();
-                let Some(primary) = identities.first() else {
-                    continue;
-                };
-                let Some(display_name) = parsed
-                    .fields
-                    .get("name")
-                    .map(String::as_str)
-                    .filter(|name| !name.trim().is_empty())
-                else {
-                    tracing::warn!(path = %nfo_path.display(), "skipping legacy person NFO without a name");
-                    continue;
-                };
-                let person = match database
-                    .resolve_or_create_canonical_person(
-                        display_name,
-                        &primary.provider,
-                        &primary.id,
+            };
+            let mut identities_attached = true;
+            for identity in identities.iter().skip(1) {
+                if let Err(error) = database
+                    .attach_canonical_person_identity(
+                        &person.id,
+                        &identity.provider,
+                        &identity.id,
                         "RECOVERED_LEGACY_NFO",
                         Some(1.0),
                         r#"{"method":"legacy-person-nfo"}"#,
                     )
                     .await
                 {
-                    Ok(person) => person,
-                    Err(error) => {
-                        tracing::warn!(path = %nfo_path.display(), %error, "skipping legacy person with conflicting identity");
-                        continue;
-                    }
-                };
-                let mut identities_attached = true;
-                for identity in identities.iter().skip(1) {
-                    if let Err(error) = database
-                        .attach_canonical_person_identity(
-                            &person.id,
-                            &identity.provider,
-                            &identity.id,
-                            "RECOVERED_LEGACY_NFO",
-                            Some(1.0),
-                            r#"{"method":"legacy-person-nfo"}"#,
-                        )
-                        .await
-                    {
-                        tracing::warn!(path = %nfo_path.display(), %error, "skipping conflicting legacy person identity");
-                        identities_attached = false;
-                        break;
-                    }
+                    tracing::warn!(path = %nfo_path.display(), %error, "skipping conflicting legacy person identity");
+                    identities_attached = false;
+                    break;
                 }
-                if !identities_attached {
-                    continue;
-                }
-                let target_dir = match lux_person_directory_at_root(
-                    &self.metadata_dir,
-                    display_name,
-                    &person.id,
-                ) {
-                    Ok(path) => path,
-                    Err(error) => {
-                        tracing::warn!(path = %nfo_path.display(), %error, "skipping legacy person with unsafe name");
-                        continue;
-                    }
-                };
-                if let Some(bytes) = read_people_file(&target_dir.join(PERSON_MANIFEST)).await?
-                    && let Ok(manifest) = serde_json::from_slice::<PersonManifest>(&bytes)
-                    && manifest.lux_person_id == person.id
-                    && identities.iter().all(|identity| {
-                        manifest
-                            .identities
-                            .iter()
-                            .any(|existing| existing == identity)
-                    })
-                {
-                    continue;
-                }
-                if let Err(error) = create_private_dir(&target_dir).await {
-                    tracing::warn!(path = %nfo_path.display(), %error, "could not create migrated person directory");
-                    continue;
-                }
-                if let Err(error) = self
-                    .migrate_person_assets_from_directory(&source_dir, &target_dir)
-                    .await
-                {
-                    tracing::warn!(path = %nfo_path.display(), %error, "could not migrate legacy person assets");
-                    continue;
-                }
-                let actor = ActorCredit {
-                    id: primary.id.clone(),
-                    provider: Some(primary.provider.clone()),
-                    identities: identities.clone(),
-                    name: display_name.to_owned(),
-                    character: None,
-                    order: None,
-                    profile_url: None,
-                    person: None,
-                };
-                let _ = self
-                    .persist_person_assets(
-                        &actor,
-                        &primary.provider,
-                        &primary.id,
-                        Some(&person.id),
-                        &identities,
-                    )
-                    .await;
-                restored += 1;
             }
+            if !identities_attached {
+                continue;
+            }
+            let target_dir = match lux_person_directory_at_root(
+                &self.metadata_dir,
+                display_name,
+                &person.id,
+            ) {
+                Ok(path) => path,
+                Err(error) => {
+                    tracing::warn!(path = %nfo_path.display(), %error, "skipping legacy person with unsafe name");
+                    continue;
+                }
+            };
+            if let Some(bytes) = read_people_file(&target_dir.join(PERSON_MANIFEST)).await?
+                && let Ok(manifest) = serde_json::from_slice::<PersonManifest>(&bytes)
+                && manifest.lux_person_id == person.id
+                && identities.iter().all(|identity| {
+                    manifest
+                        .identities
+                        .iter()
+                        .any(|existing| existing == identity)
+                })
+            {
+                continue;
+            }
+            if let Err(error) = create_private_dir(&target_dir).await {
+                tracing::warn!(path = %nfo_path.display(), %error, "could not create migrated person directory");
+                continue;
+            }
+            if let Err(error) = self
+                .migrate_person_assets_from_directory(&source_dir, &target_dir)
+                .await
+            {
+                tracing::warn!(path = %nfo_path.display(), %error, "could not migrate legacy person assets");
+                continue;
+            }
+            let actor = ActorCredit {
+                id: primary.id.clone(),
+                provider: Some(primary.provider.clone()),
+                identities: identities.clone(),
+                name: display_name.to_owned(),
+                character: None,
+                order: None,
+                profile_url: None,
+                person: None,
+            };
+            let _ = self
+                .persist_person_assets(
+                    &actor,
+                    &primary.provider,
+                    &primary.id,
+                    Some(&person.id),
+                    &identities,
+                )
+                .await;
+            restored += 1;
         }
         Ok(restored)
     }
@@ -1230,126 +1310,86 @@ impl PeopleService {
         database: &Database,
     ) -> Result<PersonManifestRestoreReport, PeopleError> {
         let root = self.metadata_dir.join(LEGACY_PEOPLE_DIR).join("person");
-        let mut initials = match fs::read_dir(&root).await {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(PersonManifestRestoreReport {
-                    failed: true,
-                    ..PersonManifestRestoreReport::default()
-                });
-            }
-            Err(source) => {
-                return Err(PeopleError::Io { path: root, source });
-            }
-        };
-        let mut report = PersonManifestRestoreReport::default();
-        let mut pending_manifests = Vec::with_capacity(PERSON_MANIFEST_RESTORE_BATCH_SIZE);
-        while let Some(initial) = initials
-            .next_entry()
-            .await
-            .map_err(|source| PeopleError::Io {
-                path: root.clone(),
-                source,
-            })?
-        {
-            let initial_path = initial.path();
-            if safe_metadata(&initial_path)
-                .await?
-                .is_none_or(|metadata| !metadata.is_dir())
-            {
-                continue;
-            }
-            let mut persons =
-                fs::read_dir(&initial_path)
-                    .await
-                    .map_err(|source| PeopleError::Io {
-                        path: initial_path.clone(),
-                        source,
-                    })?;
-            while let Some(person) =
-                persons
-                    .next_entry()
-                    .await
-                    .map_err(|source| PeopleError::Io {
-                        path: initial_path.clone(),
-                        source,
-                    })?
-            {
-                let person_dir = person.path();
-                if safe_metadata(&person_dir)
-                    .await?
+        let root_for_error = root.clone();
+        let scanned = tokio::task::spawn_blocking(move || {
+            let initials = match std::fs::read_dir(&root) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(None);
+                }
+                Err(source) => {
+                    return Err(PeopleError::Io { path: root, source });
+                }
+            };
+            let mut candidates = Vec::new();
+            for initial in initials {
+                let initial = initial.map_err(|source| PeopleError::Io {
+                    path: root.clone(),
+                    source,
+                })?;
+                let initial_path = initial.path();
+                if safe_metadata_sync(&initial_path)?
                     .is_none_or(|metadata| !metadata.is_dir())
                 {
                     continue;
                 }
-                let manifest_path = person_dir.join(PERSON_MANIFEST);
-                let Some(bytes) = (match read_people_file(&manifest_path).await {
-                    Ok(bytes) => bytes,
-                    Err(error) => {
-                        tracing::warn!(path = %manifest_path.display(), %error, "skipping unreadable person manifest");
+                let persons =
+                    std::fs::read_dir(&initial_path).map_err(|source| PeopleError::Io {
+                        path: initial_path.clone(),
+                        source,
+                    })?;
+                for person in persons {
+                    let person = person.map_err(|source| PeopleError::Io {
+                        path: initial_path.clone(),
+                        source,
+                    })?;
+                    let person_dir = person.path();
+                    if safe_metadata_sync(&person_dir)?
+                        .is_none_or(|metadata| !metadata.is_dir())
+                    {
                         continue;
                     }
-                }) else {
-                    continue;
-                };
-                let manifest = match serde_json::from_slice::<PersonManifest>(&bytes) {
-                    Ok(manifest) if valid_person_manifest(&manifest) => manifest,
-                    Ok(_) | Err(_) => {
-                        tracing::warn!(path = %manifest_path.display(), "skipping invalid person manifest");
+                    let manifest_path = person_dir.join(PERSON_MANIFEST);
+                    let Some(bytes) = (match read_people_file_sync(&manifest_path) {
+                        Ok(bytes) => bytes,
+                        Err(error) => {
+                            tracing::warn!(path = %manifest_path.display(), %error, "skipping unreadable person manifest");
+                            continue;
+                        }
+                    }) else {
                         continue;
-                    }
-                };
-                pending_manifests.push(PersonManifestRestoreCandidate {
-                    manifest_path,
-                    manifest,
-                });
-                if pending_manifests.len() == PERSON_MANIFEST_RESTORE_BATCH_SIZE {
-                    restore_person_manifest_batch(database, &pending_manifests, &mut report).await;
-                    pending_manifests.clear();
+                    };
+                    let manifest = match serde_json::from_slice::<PersonManifest>(&bytes) {
+                        Ok(manifest) if valid_person_manifest(&manifest) => manifest,
+                        Ok(_) | Err(_) => {
+                            tracing::warn!(path = %manifest_path.display(), "skipping invalid person manifest");
+                            continue;
+                        }
+                    };
+                    candidates.push(PersonManifestRestoreCandidate {
+                        manifest_path,
+                        manifest,
+                    });
                 }
             }
-        }
-        restore_person_manifest_batch(database, &pending_manifests, &mut report).await;
-        Ok(report)
-    }
-
-    pub(super) async fn relation_has_matching_media_source(
-        &self,
-        database: &Database,
-        relation: &StoredPeopleRelation,
-    ) -> Result<bool, PeopleError> {
-        let (Some(source_root), Some(source_relative_path)) = (
-            relation.source_root.as_deref(),
-            relation.source_relative_path.as_deref(),
-        ) else {
-            return Ok(false);
+            Ok(Some(candidates))
+        })
+        .await
+        .map_err(|source| PeopleError::Io {
+            path: root_for_error,
+            source: std::io::Error::other(source.to_string()),
+        })??;
+        let Some(candidates) = scanned else {
+            return Ok(PersonManifestRestoreReport {
+                failed: true,
+                ..PersonManifestRestoreReport::default()
+            });
         };
-        let source_locator = database
-            .find_item_by_source_locator(source_root, source_relative_path)
-            .await
-            .map_err(|error| PeopleError::Storage(error.to_string()))?;
-        match source_locator {
-            Some(locator) if relation_source_snapshot_matches(relation, &locator) => Ok(true),
-            Some(_) | None => {
-                let Some(fingerprint) = relation
-                    .media_fingerprint
-                    .as_deref()
-                    .and_then(decode_fingerprint)
-                else {
-                    return Ok(false);
-                };
-                let mut candidates = database
-                    .find_items_by_source_fingerprint(
-                        &fingerprint,
-                        relation.media_size,
-                        relation.media_modified_at,
-                    )
-                    .await
-                    .map_err(|error| PeopleError::Storage(error.to_string()))?;
-                candidates.retain(|candidate| relation_media_snapshot_matches(relation, candidate));
-                Ok(candidates.len() == 1)
-            }
+        let mut report = PersonManifestRestoreReport::default();
+        for chunk in candidates.chunks(PERSON_MANIFEST_RESTORE_BATCH_SIZE) {
+            restore_person_manifest_batch(database, chunk, &mut report).await;
         }
+        Ok(report)
     }
 
     pub(super) async fn quarantine_person_relation_snapshot(

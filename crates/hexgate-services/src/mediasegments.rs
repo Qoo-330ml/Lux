@@ -24,14 +24,16 @@ use hexgate_core::{
     HexError, HostCatalogLookup, HostMediaSegmentMarker, HostSegmentsSyncCallback, Result,
 };
 use hexgate_db::{
-    MediaSegmentRow, SegmentBackfillQueueRow, SegmentSourceCircuitStateRow, Store,
-    parse_compat_timestamp,
+    MediaSeasonIntroMarkRow, MediaSegmentRow, SegmentBackfillQueueRow,
+    SegmentSourceCircuitStateRow, Store, parse_compat_timestamp,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sqlx::FromRow;
 
-use crate::emby_client::{EmbyHttpClient, EmbyItemDetail, parse_i64_safe, provider_id_ignore_case};
+use crate::emby_client::{
+    EmbyClientCache, EmbyHttpClient, EmbyItemDetail, parse_i64_safe, provider_id_ignore_case,
+};
 
 pub const TICKS_PER_MILLISECOND: i64 = 10_000;
 pub const SYNTHETIC_CREDITS_DURATION_MS: i64 = 60_000;
@@ -293,10 +295,12 @@ pub struct MediaSegmentsService {
     http: Arc<RwLock<reqwest::Client>>,
     config: Arc<RwLock<MediaSegmentsConfig>>,
     emby_cfg: Arc<RwLock<Option<EmbyConfig>>>,
+    emby_client_cache: EmbyClientCache,
     host_catalog: Arc<RwLock<Option<Arc<dyn HostCatalogLookup>>>>,
     host_segments_callback: Arc<RwLock<Option<Arc<dyn HostSegmentsSyncCallback>>>>,
     circuits: Arc<DashMap<String, CircuitState>>,
     segment_cache: Arc<DashMap<String, (Vec<MediaSegmentRow>, Instant)>>,
+    season_intro_marks_cache: Arc<RwLock<Option<Arc<Vec<MediaSeasonIntroMarkRow>>>>>,
 }
 
 impl MediaSegmentsService {
@@ -307,10 +311,12 @@ impl MediaSegmentsService {
             http: Arc::new(RwLock::new(http)),
             config: Arc::new(RwLock::new(MediaSegmentsConfig::default())),
             emby_cfg: Arc::new(RwLock::new(None)),
+            emby_client_cache: EmbyClientCache::new(),
             host_catalog: Arc::new(RwLock::new(None)),
             host_segments_callback: Arc::new(RwLock::new(None)),
             circuits: Arc::new(DashMap::new()),
             segment_cache: Arc::new(DashMap::new()),
+            season_intro_marks_cache: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -437,12 +443,14 @@ impl MediaSegmentsService {
         if let Ok(mut g) = self.emby_cfg.write() {
             *g = Some(cfg);
         }
+        self.emby_client_cache.clear();
     }
 
     pub fn clear_emby_config(&self) {
         if let Ok(mut g) = self.emby_cfg.write() {
             *g = None;
         }
+        self.emby_client_cache.clear();
     }
 
     pub fn emby_config(&self) -> Option<EmbyConfig> {
@@ -473,9 +481,74 @@ impl MediaSegmentsService {
             .unwrap_or_else(|_| build_segment_http_client(None))
     }
 
-    fn emby_client(&self) -> Option<EmbyHttpClient> {
+    fn emby_client(&self) -> Option<Arc<EmbyHttpClient>> {
         let cfg = self.emby_cfg.read().ok()?.clone()?;
-        EmbyHttpClient::from_config(&cfg)
+        self.emby_client_cache.get_or_build(&cfg)
+    }
+
+    /// Invalidate the in-memory `media_season_intro_marks` snapshot cache.
+    pub fn invalidate_season_intro_marks_cache(&self) {
+        if let Ok(mut g) = self.season_intro_marks_cache.write() {
+            *g = None;
+        }
+    }
+
+    async fn cached_season_intro_marks(&self) -> Result<Arc<Vec<MediaSeasonIntroMarkRow>>> {
+        if let Ok(g) = self.season_intro_marks_cache.read()
+            && let Some(cached) = g.as_ref()
+        {
+            return Ok(Arc::clone(cached));
+        }
+        let marks = Arc::new(self.store.list_season_intro_marks().await?);
+        if let Ok(mut g) = self.season_intro_marks_cache.write() {
+            *g = Some(Arc::clone(&marks));
+        }
+        Ok(marks)
+    }
+
+    /// Match the best manual season intro mark using the in-memory cached mark list
+    /// (zero SQL queries on cache hit; invalidated on every upsert/delete).
+    pub async fn match_season_intro_mark_cached(
+        &self,
+        series_keys: &[String],
+        tmdb_id: i64,
+        season_number: i64,
+        episode_number: i64,
+    ) -> Result<Option<MediaSeasonIntroMarkRow>> {
+        if season_number <= 0 || episode_number <= 0 {
+            return Ok(None);
+        }
+        let clean_keys: Vec<&str> = series_keys
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if clean_keys.is_empty() && tmdb_id <= 0 {
+            return Ok(None);
+        }
+        let marks = self.cached_season_intro_marks().await?;
+        let mut best: Option<&MediaSeasonIntroMarkRow> = None;
+        for m in marks.iter() {
+            if m.season_number != season_number || m.from_episode > episode_number {
+                continue;
+            }
+            let matched = (tmdb_id > 0 && m.tmdb_id == tmdb_id)
+                || clean_keys.iter().any(|k| *k == m.series_key);
+            if !matched {
+                continue;
+            }
+            let replace = match best {
+                None => true,
+                Some(b) => {
+                    m.from_episode > b.from_episode
+                        || (m.from_episode == b.from_episode && m.updated_at > b.updated_at)
+                }
+            };
+            if replace {
+                best = Some(m);
+            }
+        }
+        Ok(best.cloned())
     }
 
     fn l1_get(&self, item_id: &str) -> Option<Vec<MediaSegmentRow>> {
@@ -526,6 +599,7 @@ impl MediaSegmentsService {
 
     pub fn clear_segment_cache(&self) {
         self.segment_cache.clear();
+        self.invalidate_season_intro_marks_cache();
     }
 
     /// Batch-fetch media segments for multiple Emby `item_ids`:
@@ -751,12 +825,11 @@ impl MediaSegmentsService {
         let mut has_fresh_missing = false;
         let mut has_expired_missing = false;
 
-        // 1. Manual season intro mark (highest priority)
+        // 1. Manual season intro mark (highest priority, served from in-memory cache)
         if meta.season_number > 0
             && meta.episode_number > 0
             && let Some(mark) = self
-                .store
-                .match_season_intro_mark(
+                .match_season_intro_mark_cached(
                     &meta.candidate_series_keys(),
                     meta.tmdb_id,
                     meta.season_number,
@@ -1703,6 +1776,7 @@ impl MediaSegmentsService {
         .fetch_one(self.store.pool())
         .await
         .map_err(|e| HexError::Other(e.to_string()))?;
+        self.invalidate_season_intro_marks_cache();
         self.clear_segment_cache();
         Ok(id)
     }
@@ -1713,6 +1787,7 @@ impl MediaSegmentsService {
             .execute(self.store.pool())
             .await
             .map_err(|e| HexError::Other(e.to_string()))?;
+        self.invalidate_season_intro_marks_cache();
         self.clear_segment_cache();
         Ok(res.rows_affected())
     }
@@ -1725,8 +1800,7 @@ impl MediaSegmentsService {
         episode_number: i64,
     ) -> Result<Option<(i64, i64)>> {
         let mark = self
-            .store
-            .match_season_intro_mark(series_keys, tmdb_id, season_number, episode_number)
+            .match_season_intro_mark_cached(series_keys, tmdb_id, season_number, episode_number)
             .await?;
         Ok(mark.map(|m| (m.intro_start_ms, m.intro_end_ms)))
     }

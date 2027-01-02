@@ -124,17 +124,21 @@ impl Database {
                      SELECT person_group
                      FROM (
                          SELECT {normalized_person_group} AS person_group
-                         FROM person_credit_links pcl
-                         JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
-                         JOIN person_credit_actors pca ON pca.actor_seq = pcl.actor_seq
-                         JOIN media_items mi ON mi.id = pci.item_id
+                         FROM (
+                             SELECT pcl.actor_seq
+                             FROM person_credit_links pcl
+                             JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+                             JOIN media_items mi ON mi.id = pci.item_id
+                             WHERE mi.library_id IN ({placeholders})
+                               AND mi.removed_at IS NULL
+                               {recursive_clause}
+                             GROUP BY pcl.actor_seq
+                         ) active_actors
+                         JOIN person_credit_actors pca ON pca.actor_seq = active_actors.actor_seq
                          LEFT JOIN person_identities pi
                            ON pi.provider = pca.provider
                           AND pi.provider_id = pca.person_id
-                         WHERE mi.library_id IN ({placeholders})
-                           AND mi.removed_at IS NULL
-                           {recursive_clause}
-                           AND pca.person_type = ?
+                         WHERE pca.person_type = ?
                          UNION ALL
                          SELECT {legacy_person_group} AS person_group
                          FROM person_credits pc
@@ -142,7 +146,8 @@ impl Database {
                          LEFT JOIN person_identities pi
                            ON pi.provider = pc.provider
                           AND pi.provider_id = pc.person_id
-                         WHERE mi.library_id IN ({placeholders})
+                         WHERE EXISTS (SELECT 1 FROM person_credits)
+                           AND mi.library_id IN ({placeholders})
                            AND mi.removed_at IS NULL
                            {recursive_clause}
                            AND pc.person_type = ?
@@ -175,35 +180,39 @@ impl Database {
         }
 
         let list_query = format!(
-            "WITH eligible_person_credits AS (
-                 SELECT pci.item_id,
+            "WITH per_actor_credits AS (
+                 SELECT active.item_id,
                         pca.person_type,
                         pca.provider,
                         pca.person_id,
                         pca.person_name,
-                        pcl.role,
-                        mi.added_at,
+                        active.min_added_at,
                         pca.actor_seq,
                         {normalized_person_group} AS person_group
-                 FROM person_credit_links pcl
-                 JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
-                 JOIN person_credit_actors pca ON pca.actor_seq = pcl.actor_seq
-                 JOIN media_items mi ON mi.id = pci.item_id
+                 FROM (
+                     SELECT pcl.actor_seq,
+                            MIN(pci.item_id) AS item_id,
+                            MIN(mi.added_at) AS min_added_at
+                     FROM person_credit_links pcl
+                     JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+                     JOIN media_items mi ON mi.id = pci.item_id
+                     WHERE mi.library_id IN ({placeholders})
+                       AND mi.removed_at IS NULL
+                       {recursive_clause}
+                     GROUP BY pcl.actor_seq
+                 ) active
+                 JOIN person_credit_actors pca ON pca.actor_seq = active.actor_seq
                  LEFT JOIN person_identities pi
                    ON pi.provider = pca.provider
                   AND pi.provider_id = pca.person_id
-                 WHERE mi.library_id IN ({placeholders})
-                   AND mi.removed_at IS NULL
-                   {recursive_clause}
-                   AND pca.person_type = ?
+                 WHERE pca.person_type = ?
                  UNION ALL
-                 SELECT pc.item_id,
+                 SELECT MIN(pc.item_id) AS item_id,
                         pc.person_type,
                         pc.provider,
                         pc.person_id,
-                        pc.person_name,
-                        pc.role,
-                        mi.added_at,
+                        MIN(pc.person_name) AS person_name,
+                        MIN(mi.added_at) AS min_added_at,
                         NULL AS actor_seq,
                         {legacy_person_group} AS person_group
                  FROM person_credits pc
@@ -211,28 +220,31 @@ impl Database {
                  LEFT JOIN person_identities pi
                    ON pi.provider = pc.provider
                   AND pi.provider_id = pc.person_id
-                 WHERE mi.library_id IN ({placeholders})
+                 WHERE EXISTS (SELECT 1 FROM person_credits)
+                   AND mi.library_id IN ({placeholders})
                    AND mi.removed_at IS NULL
                    {recursive_clause}
                    AND pc.person_type = ?
+                 GROUP BY {legacy_person_group}, pc.person_type, pc.provider, pc.person_id
              ), ranked_person_credits AS (
-                 SELECT eligible_person_credits.*,
-                        ROW_NUMBER() OVER (
+                 SELECT per_actor_credits.*,
+                        ROW_NUMBER() OVER w AS representative_rank,
+                        MIN(min_added_at) OVER (
                             PARTITION BY person_group
-                            ORDER BY item_id ASC,
-                                     provider ASC,
-                                     person_id ASC,
-                                     role ASC
-                        ) AS representative_rank,
-                        MIN(added_at) OVER (PARTITION BY person_group) AS date_created
-                 FROM eligible_person_credits
+                            ORDER BY item_id ASC, provider ASC, person_id ASC
+                            ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+                        ) AS date_created
+                 FROM per_actor_credits
+                 WINDOW w AS (
+                     PARTITION BY person_group
+                     ORDER BY item_id ASC, provider ASC, person_id ASC
+                 )
              ), paged_people AS MATERIALIZED (
                  SELECT representative.item_id,
                         representative.person_type,
                         representative.provider,
                         representative.person_id,
                         representative.person_name,
-                        representative.role,
                         representative.date_created,
                         representative.actor_seq,
                         COUNT(*) OVER () AS total_count
@@ -246,7 +258,17 @@ impl Database {
                     COALESCE(pca.lux_person_id, pc.lux_person_id) AS lux_person_id,
                     representative.provider,
                     representative.person_name,
-                    representative.role,
+                    COALESCE(
+                        (SELECT MIN(pcl_r.role)
+                         FROM person_credit_items pci_r
+                         JOIN person_credit_links pcl_r
+                           ON pcl_r.item_seq = pci_r.item_seq
+                          AND pcl_r.actor_seq = representative.actor_seq
+                         WHERE representative.actor_seq IS NOT NULL
+                           AND pci_r.item_id = representative.item_id),
+                        pc.role,
+                        ''
+                    ) AS role,
                     representative.date_created,
                     COALESCE(pca.biography, pc.biography) AS biography,
                     COALESCE(pca.birthday, pc.birthday) AS birthday,
@@ -270,7 +292,14 @@ impl Database {
               AND pc.person_type = representative.person_type
               AND pc.provider = representative.provider
               AND pc.person_id = representative.person_id
-              AND pc.role = representative.role
+              AND pc.role = (
+                  SELECT MIN(pc_r.role)
+                  FROM person_credits pc_r
+                  WHERE pc_r.item_id = representative.item_id
+                    AND pc_r.person_type = representative.person_type
+                    AND pc_r.provider = representative.provider
+                    AND pc_r.person_id = representative.person_id
+              )
              ORDER BY {person_sort_order}"
         );
         let mut list_statement = self.query_dynamic(sqlx::AssertSqlSafe(list_query));
@@ -334,38 +363,61 @@ impl Database {
             pc.provider || ':' || pc.person_id
         )";
         let effective_offset = offset.max(0);
+        // Use `ILIKE` on PostgreSQL so `idx_person_credit_actors_name_trgm` (`gin_trgm_ops`)
+        // drives actor lookup before joining `person_credit_links` -> `media_items`.
+        let actor_name_match_sql = self.select_sql(
+            "LOWER(pca.person_name) LIKE LOWER(?) ESCAPE '\\'",
+            "pca.person_name ILIKE ? ESCAPE '\\'",
+        );
+        let legacy_name_match_sql = self.select_sql(
+            "LOWER(pc.person_name) LIKE LOWER(?) ESCAPE '\\'",
+            "pc.person_name ILIKE ? ESCAPE '\\'",
+        );
         let list_query = format!(
-            "WITH eligible_person_credits AS (
-                 SELECT pci.item_id,
+            "WITH matched_actors AS MATERIALIZED (
+                 SELECT pca.actor_seq,
                         pca.person_type,
                         pca.provider,
                         pca.person_id,
                         pca.person_name,
-                        pcl.role,
-                        mi.added_at,
+                        pca.lux_person_id
+                 FROM person_credit_actors pca
+                 WHERE pca.person_type = ?
+                   AND {actor_name_match_sql}
+             ), per_actor_credits AS (
+                 SELECT active.item_id,
+                        pca.person_type,
+                        pca.provider,
+                        pca.person_id,
+                        pca.person_name,
+                        active.min_added_at,
                         pca.actor_seq,
                         {normalized_person_group} AS person_group
-                 FROM person_credit_actors pca
-                 JOIN person_credit_links pcl ON pcl.actor_seq = pca.actor_seq
-                 JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
-                 JOIN media_items mi ON mi.id = pci.item_id
-                 JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
+                 FROM (
+                     SELECT pcl.actor_seq,
+                            MIN(pci.item_id) AS item_id,
+                            MIN(mi.added_at) AS min_added_at
+                     FROM matched_actors ma
+                     JOIN person_credit_links pcl ON pcl.actor_seq = ma.actor_seq
+                     JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+                     JOIN media_items mi ON mi.id = pci.item_id
+                     JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
+                     WHERE mi.library_id IN ({placeholders})
+                       AND mi.removed_at IS NULL
+                       {CATALOG_VISIBLE_PREDICATE}
+                     GROUP BY pcl.actor_seq
+                 ) active
+                 JOIN matched_actors pca ON pca.actor_seq = active.actor_seq
                  LEFT JOIN person_identities pi
                    ON pi.provider = pca.provider
                   AND pi.provider_id = pca.person_id
-                 WHERE mi.library_id IN ({placeholders})
-                   AND mi.removed_at IS NULL
-                   {CATALOG_VISIBLE_PREDICATE}
-                   AND pca.person_type = ?
-                   AND LOWER(pca.person_name) LIKE LOWER(?) ESCAPE '\\'
                  UNION ALL
-                 SELECT pc.item_id,
+                 SELECT MIN(pc.item_id) AS item_id,
                         pc.person_type,
                         pc.provider,
                         pc.person_id,
-                        pc.person_name,
-                        pc.role,
-                        mi.added_at,
+                        MIN(pc.person_name) AS person_name,
+                        MIN(mi.added_at) AS min_added_at,
                         NULL AS actor_seq,
                         {legacy_person_group} AS person_group
                  FROM person_credits pc
@@ -374,29 +426,32 @@ impl Database {
                  LEFT JOIN person_identities pi
                    ON pi.provider = pc.provider
                   AND pi.provider_id = pc.person_id
-                 WHERE mi.library_id IN ({placeholders})
+                 WHERE EXISTS (SELECT 1 FROM person_credits)
+                   AND mi.library_id IN ({placeholders})
                    AND mi.removed_at IS NULL
                    {CATALOG_VISIBLE_PREDICATE}
                    AND pc.person_type = ?
-                   AND LOWER(pc.person_name) LIKE LOWER(?) ESCAPE '\\'
+                   AND {legacy_name_match_sql}
+                 GROUP BY {legacy_person_group}, pc.person_type, pc.provider, pc.person_id
              ), ranked_person_credits AS (
-                 SELECT eligible_person_credits.*,
-                        ROW_NUMBER() OVER (
+                 SELECT per_actor_credits.*,
+                        ROW_NUMBER() OVER w AS representative_rank,
+                        MIN(min_added_at) OVER (
                             PARTITION BY person_group
-                            ORDER BY item_id ASC,
-                                     provider ASC,
-                                     person_id ASC,
-                                     role ASC
-                        ) AS representative_rank,
-                        MIN(added_at) OVER (PARTITION BY person_group) AS date_created
-                 FROM eligible_person_credits
+                            ORDER BY item_id ASC, provider ASC, person_id ASC
+                            ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+                        ) AS date_created
+                 FROM per_actor_credits
+                 WINDOW w AS (
+                     PARTITION BY person_group
+                     ORDER BY item_id ASC, provider ASC, person_id ASC
+                 )
              ), paged_people AS MATERIALIZED (
                  SELECT representative.item_id,
                         representative.person_type,
                         representative.provider,
                         representative.person_id,
                         representative.person_name,
-                        representative.role,
                         representative.date_created,
                         representative.actor_seq,
                         CASE WHEN LOWER(representative.person_name) = LOWER(?) THEN 0 ELSE 1 END
@@ -415,7 +470,17 @@ impl Database {
                     COALESCE(pca.lux_person_id, pc.lux_person_id) AS lux_person_id,
                     representative.provider,
                     representative.person_name,
-                    representative.role,
+                    COALESCE(
+                        (SELECT MIN(pcl_r.role)
+                         FROM person_credit_items pci_r
+                         JOIN person_credit_links pcl_r
+                           ON pcl_r.item_seq = pci_r.item_seq
+                          AND pcl_r.actor_seq = representative.actor_seq
+                         WHERE representative.actor_seq IS NOT NULL
+                           AND pci_r.item_id = representative.item_id),
+                        pc.role,
+                        ''
+                    ) AS role,
                     representative.date_created,
                     COALESCE(pca.biography, pc.biography) AS biography,
                     COALESCE(pca.birthday, pc.birthday) AS birthday,
@@ -439,19 +504,30 @@ impl Database {
               AND pc.person_type = representative.person_type
               AND pc.provider = representative.provider
               AND pc.person_id = representative.person_id
-              AND pc.role = representative.role
+              AND pc.role = (
+                  SELECT MIN(pc_r.role)
+                  FROM person_credits pc_r
+                  WHERE pc_r.item_id = representative.item_id
+                    AND pc_r.person_type = representative.person_type
+                    AND pc_r.provider = representative.provider
+                    AND pc_r.person_id = representative.person_id
+              )
              ORDER BY representative.exact_match_rank ASC,
                       LOWER(representative.person_name) ASC,
                       representative.provider ASC,
                       representative.person_id ASC"
         );
-        let mut statement = self.query_dynamic(sqlx::AssertSqlSafe(list_query));
-        for _ in 0..2 {
-            for library_id in library_ids {
-                statement = statement.bind(library_id);
-            }
-            statement = statement.bind(person_type).bind(&like_query);
+        let mut statement = self
+            .query_dynamic(sqlx::AssertSqlSafe(list_query))
+            .bind(person_type)
+            .bind(&like_query);
+        for library_id in library_ids {
+            statement = statement.bind(library_id);
         }
+        for library_id in library_ids {
+            statement = statement.bind(library_id);
+        }
+        statement = statement.bind(person_type).bind(&like_query);
         let raw_rows = statement
             .bind(query.trim())
             .bind(limit.clamp(1, MAX_BACKGROUND_PAGE_SIZE))
@@ -463,23 +539,35 @@ impl Database {
             first_row.try_get("total_count").map_err(self.sqlx_err())?
         } else if effective_offset > 0 {
             let count_query = format!(
-                "SELECT COUNT(*) FROM (
+                "WITH matched_actors AS MATERIALIZED (
+                     SELECT pca.actor_seq,
+                            pca.provider,
+                            pca.person_id,
+                            pca.lux_person_id
+                     FROM person_credit_actors pca
+                     WHERE pca.person_type = ?
+                       AND {actor_name_match_sql}
+                 )
+                 SELECT COUNT(*) FROM (
                      SELECT person_group
                      FROM (
                          SELECT {normalized_person_group} AS person_group
-                         FROM person_credit_actors pca
-                         JOIN person_credit_links pcl ON pcl.actor_seq = pca.actor_seq
-                         JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
-                         JOIN media_items mi ON mi.id = pci.item_id
-                         JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
+                         FROM (
+                             SELECT pcl.actor_seq
+                             FROM matched_actors ma
+                             JOIN person_credit_links pcl ON pcl.actor_seq = ma.actor_seq
+                             JOIN person_credit_items pci ON pci.item_seq = pcl.item_seq
+                             JOIN media_items mi ON mi.id = pci.item_id
+                             JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
+                             WHERE mi.library_id IN ({placeholders})
+                               AND mi.removed_at IS NULL
+                               {CATALOG_VISIBLE_PREDICATE}
+                             GROUP BY pcl.actor_seq
+                         ) active
+                         JOIN matched_actors pca ON pca.actor_seq = active.actor_seq
                          LEFT JOIN person_identities pi
                            ON pi.provider = pca.provider
                           AND pi.provider_id = pca.person_id
-                         WHERE mi.library_id IN ({placeholders})
-                           AND mi.removed_at IS NULL
-                           {CATALOG_VISIBLE_PREDICATE}
-                           AND pca.person_type = ?
-                           AND LOWER(pca.person_name) LIKE LOWER(?) ESCAPE '\\'
                          UNION ALL
                          SELECT {legacy_person_group} AS person_group
                          FROM person_credits pc
@@ -488,23 +576,27 @@ impl Database {
                          LEFT JOIN person_identities pi
                            ON pi.provider = pc.provider
                           AND pi.provider_id = pc.person_id
-                         WHERE mi.library_id IN ({placeholders})
+                         WHERE EXISTS (SELECT 1 FROM person_credits)
+                           AND mi.library_id IN ({placeholders})
                            AND mi.removed_at IS NULL
                            {CATALOG_VISIBLE_PREDICATE}
                            AND pc.person_type = ?
-                           AND LOWER(pc.person_name) LIKE LOWER(?) ESCAPE '\\'
+                           AND {legacy_name_match_sql}
                      ) grouped_people
                      GROUP BY person_group
                  ) distinct_people"
             );
-            let mut count_statement =
-                self.query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(count_query));
-            for _ in 0..2 {
-                for library_id in library_ids {
-                    count_statement = count_statement.bind(library_id);
-                }
-                count_statement = count_statement.bind(person_type).bind(&like_query);
+            let mut count_statement = self
+                .query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(count_query))
+                .bind(person_type)
+                .bind(&like_query);
+            for library_id in library_ids {
+                count_statement = count_statement.bind(library_id);
             }
+            for library_id in library_ids {
+                count_statement = count_statement.bind(library_id);
+            }
+            count_statement = count_statement.bind(person_type).bind(&like_query);
             count_statement
                 .fetch_one(self.read_pool())
                 .await
@@ -876,7 +968,7 @@ impl Database {
         }
         query
             .bind(limit)
-            .fetch_all(&self.pool)
+            .fetch_all(self.read_pool())
             .await
             .map_err(self.sqlx_err())
     }
@@ -891,7 +983,7 @@ impl Database {
                AND item_type IN ('MOVIE', 'SERIES', 'SEASON', 'EPISODE')",
         )
         .bind(library_id)
-        .fetch_one(&self.pool)
+        .fetch_one(self.read_pool())
         .await
         .map_err(self.sqlx_err())
     }

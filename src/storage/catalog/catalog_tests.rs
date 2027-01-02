@@ -2105,12 +2105,13 @@ mod tests {
         sqlx::query(
             "INSERT INTO media_sources (
                  id, item_id, source_kind, filesystem_entry_id, external_url, is_default,
-                 probe_status
+                 probe_status, content_sha1, size
              ) VALUES
                  ('flag-strm-source', 'flag-movie', 'STRM_URL', 'flag-strm-entry',
-                  'https://example.invalid/movie', 1, 'NOT_CONFIGURED'),
+                  'https://example.invalid/movie', 1, 'NOT_CONFIGURED',
+                  'a94a8fe5ccb19ba61c4c0873d391e987982fbbd3', 1073741824),
                  ('flag-local-source', 'flag-movie', 'LOCAL_FILE', 'flag-local-entry',
-                  NULL, 0, 'READY')",
+                  NULL, 0, 'READY', NULL, NULL)",
         )
         .execute(database.pool())
         .await?;
@@ -2128,6 +2129,11 @@ mod tests {
             strm[0].external_url.as_deref(),
             Some("https://example.invalid/movie")
         );
+        assert_eq!(
+            strm[0].content_sha1.as_deref(),
+            Some("a94a8fe5ccb19ba61c4c0873d391e987982fbbd3")
+        );
+        assert_eq!(strm[0].source_size, Some(1_073_741_824));
         assert_eq!(strm[0].root_path, "/media");
         assert_eq!(strm[0].relative_path, "Movie.strm");
         assert_eq!(strm[0].thumbnail_path, None);
@@ -2138,6 +2144,11 @@ mod tests {
             .expect("STRM source");
         assert_eq!(one.source_id, "flag-strm-source");
         assert!(one.poster_fallback_required);
+        assert_eq!(
+            one.content_sha1.as_deref(),
+            Some("a94a8fe5ccb19ba61c4c0873d391e987982fbbd3")
+        );
+        assert_eq!(one.source_size, Some(1_073_741_824));
 
         let thumbnails = database
             .list_local_thumbnail_sources_for_library_page("flag-lib", 10, 0)

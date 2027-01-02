@@ -1159,6 +1159,7 @@ impl MetadataReidentifyService {
                     .await
             }
         };
+        let mut before_metadata_snapshot: Option<StoredMediaMetadata> = None;
         let result = match item_lookup {
             Ok(Some((item, false))) => {
                 item_title = Some(bounded_display_text(&item.title));
@@ -1166,6 +1167,7 @@ impl MetadataReidentifyService {
             }
             Ok(Some((item, true))) => {
                 item_title = Some(bounded_display_text(&item.title));
+                before_metadata_snapshot = Some(item.clone());
                 if !matches!(
                     item.item_type.as_str(),
                     "MOVIE" | "SERIES" | "SEASON" | "EPISODE"
@@ -1289,11 +1291,13 @@ impl MetadataReidentifyService {
         match result {
             Ok(outcome) => {
                 let (candidate_count, issue, emit_webhook) = match outcome {
-                    RefreshItemOutcome::Confirmed(candidate_count) => (candidate_count, None, true),
+                    RefreshItemOutcome::Confirmed(candidate_count) => {
+                        (candidate_count, None, candidate_count > 0)
+                    }
                     RefreshItemOutcome::NeedsReview(candidate_count) => (
                         candidate_count,
                         Some(MetadataReidentifyError::LowConfidence),
-                        true,
+                        candidate_count > 0,
                     ),
                     RefreshItemOutcome::SkippedInactive(candidate_count) => {
                         (candidate_count, None, false)
@@ -1335,90 +1339,99 @@ impl MetadataReidentifyService {
                         .has_subscribers(WebhookEventType::MetadataUpdated.as_str())
                         .await
                 {
-                    let library_name = match job_library_name {
-                        Some(library_name) => library_name,
-                        None => self.notification_library_name_for_item(item_id).await,
-                    };
                     let metadata = self
                         .database
                         .find_media_item_metadata(item_id)
                         .await
                         .ok()
                         .flatten();
-                    let item_title = metadata
-                        .as_ref()
-                        .map(|item| bounded_display_text(&item.title))
-                        .filter(|value| !value.is_empty())
-                        .or(item_title);
-                    let item_type = metadata.as_ref().map(|item| item.item_type.as_str());
-                    let production_year = metadata
-                        .as_ref()
-                        .and_then(|item| item.production_year)
-                        .filter(|year| *year > 0);
-                    let series_title = metadata
-                        .as_ref()
-                        .and_then(|item| item.series_title.as_deref())
-                        .map(bounded_display_text)
-                        .filter(|value| !value.is_empty());
-                    let season_number = metadata
-                        .as_ref()
-                        .and_then(|item| item.season_number)
-                        .filter(|number| *number >= 0);
-                    let episode_number = metadata
-                        .as_ref()
-                        .and_then(|item| item.episode_number)
-                        .filter(|number| *number > 0);
-                    let rating = metadata
-                        .as_ref()
-                        .and_then(|item| item.rating)
-                        .filter(|value| value.is_finite() && *value > 0.0);
-                    let identification_status = metadata
-                        .as_ref()
-                        .map(|item| item.identification_status.as_str());
-                    let overview = metadata
-                        .as_ref()
-                        .and_then(|item| item.overview.as_deref())
-                        .map(bounded_display_text)
-                        .filter(|value| !value.is_empty());
-                    let provider_ids = metadata
-                        .as_ref()
-                        .and_then(|item| item.provider_ids_json.as_deref())
-                        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-                        .filter(|value| value.is_object());
-                    let provider_summary =
-                        provider_ids.as_ref().and_then(format_provider_ids_summary);
-                    let series_id = metadata
-                        .as_ref()
-                        .and_then(|item| item.series_item_id.as_deref());
-                    let (image_url, detail_url) =
-                        webhooks.resolve_item_media_urls(item_id, series_id).await;
-                    self.publish_webhook(
-                        WebhookEventType::MetadataUpdated,
-                        &format!("metadata-updated:{job_id}:{item_id}"),
-                        json!({
-                            "jobId": job_id,
-                            "itemId": item_id,
-                            "seriesId": series_id,
-                            "itemTitle": item_title,
-                            "itemType": item_type,
-                            "productionYear": production_year,
-                            "seriesTitle": series_title,
-                            "seasonNumber": season_number,
-                            "episodeNumber": episode_number,
-                            "rating": rating,
-                            "identificationStatus": identification_status,
-                            "providerSummary": provider_summary,
-                            "providerIds": provider_ids,
-                            "overview": overview,
-                            "imageUrl": image_url,
-                            "detailUrl": detail_url,
-                            "libraryName": library_name,
-                            "mode": mode.as_str(),
-                            "status": "COMPLETED",
-                            "candidateCount": candidate_count,
-                        }),
-                    )
-                    .await;
+                    let metadata_changed =
+                        match (before_metadata_snapshot.as_ref(), metadata.as_ref()) {
+                            (Some(before), Some(after)) => {
+                                metadata_fields_changed_for_webhook(before, after)
+                            }
+                            _ => true,
+                        };
+                    if metadata_changed {
+                        let library_name = match job_library_name {
+                            Some(library_name) => library_name,
+                            None => self.notification_library_name_for_item(item_id).await,
+                        };
+                        let item_title = metadata
+                            .as_ref()
+                            .map(|item| bounded_display_text(&item.title))
+                            .filter(|value| !value.is_empty())
+                            .or(item_title);
+                        let item_type = metadata.as_ref().map(|item| item.item_type.as_str());
+                        let production_year = metadata
+                            .as_ref()
+                            .and_then(|item| item.production_year)
+                            .filter(|year| *year > 0);
+                        let series_title = metadata
+                            .as_ref()
+                            .and_then(|item| item.series_title.as_deref())
+                            .map(bounded_display_text)
+                            .filter(|value| !value.is_empty());
+                        let season_number = metadata
+                            .as_ref()
+                            .and_then(|item| item.season_number)
+                            .filter(|number| *number >= 0);
+                        let episode_number = metadata
+                            .as_ref()
+                            .and_then(|item| item.episode_number)
+                            .filter(|number| *number > 0);
+                        let rating = metadata
+                            .as_ref()
+                            .and_then(|item| item.rating)
+                            .filter(|value| value.is_finite() && *value > 0.0);
+                        let identification_status = metadata
+                            .as_ref()
+                            .map(|item| item.identification_status.as_str());
+                        let overview = metadata
+                            .as_ref()
+                            .and_then(|item| item.overview.as_deref())
+                            .map(bounded_display_text)
+                            .filter(|value| !value.is_empty());
+                        let provider_ids = metadata
+                            .as_ref()
+                            .and_then(|item| item.provider_ids_json.as_deref())
+                            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                            .filter(|value| value.is_object());
+                        let provider_summary =
+                            provider_ids.as_ref().and_then(format_provider_ids_summary);
+                        let series_id = metadata
+                            .as_ref()
+                            .and_then(|item| item.series_item_id.as_deref());
+                        let (image_url, detail_url) =
+                            webhooks.resolve_item_media_urls(item_id, series_id).await;
+                        self.publish_webhook(
+                            WebhookEventType::MetadataUpdated,
+                            &format!("metadata-updated:{job_id}:{item_id}"),
+                            json!({
+                                "jobId": job_id,
+                                "itemId": item_id,
+                                "seriesId": series_id,
+                                "itemTitle": item_title,
+                                "itemType": item_type,
+                                "productionYear": production_year,
+                                "seriesTitle": series_title,
+                                "seasonNumber": season_number,
+                                "episodeNumber": episode_number,
+                                "rating": rating,
+                                "identificationStatus": identification_status,
+                                "providerSummary": provider_summary,
+                                "providerIds": provider_ids,
+                                "overview": overview,
+                                "imageUrl": image_url,
+                                "detailUrl": detail_url,
+                                "libraryName": library_name,
+                                "mode": mode.as_str(),
+                                "status": "COMPLETED",
+                                "candidateCount": candidate_count,
+                            }),
+                        )
+                        .await;
+                    }
                 }
             }
             Err(
@@ -1661,12 +1674,14 @@ impl MetadataReidentifyService {
                 .await
             {
                 Ok(strategies) => {
+                    let mut policy_cache = HashMap::new();
                     let policies = strategies
-                        .into_iter()
+                        .iter()
                         .map(|(item_id, (library_strategy, global_strategy))| {
                             (
-                                item_id,
-                                ImageSelectionPolicy::from_json(
+                                item_id.clone(),
+                                ImageSelectionPolicy::from_json_cached(
+                                    &mut policy_cache,
                                     library_strategy.as_deref(),
                                     global_strategy.as_deref(),
                                 ),
@@ -2622,6 +2637,24 @@ fn format_provider_ids_summary(provider_ids: &serde_json::Value) -> Option<Strin
         }
     }
     (!ordered.is_empty()).then(|| ordered.into_iter().take(3).collect::<Vec<_>>().join(" · "))
+}
+
+fn metadata_fields_changed_for_webhook(
+    before: &StoredMediaMetadata,
+    after: &StoredMediaMetadata,
+) -> bool {
+    before.title != after.title
+        || before.original_title != after.original_title
+        || before.overview != after.overview
+        || before.production_year != after.production_year
+        || before.premiere_date != after.premiere_date
+        || before.last_air_date != after.last_air_date
+        || before.status != after.status
+        || before.original_language != after.original_language
+        || before.rating.map(f64::to_bits) != after.rating.map(f64::to_bits)
+        || before.provider_ids_json != after.provider_ids_json
+        || before.identification_status != after.identification_status
+        || before.metadata_fingerprint != after.metadata_fingerprint
 }
 
 #[cfg(test)]

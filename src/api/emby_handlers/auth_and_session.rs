@@ -768,20 +768,30 @@ pub(in super::super) async fn require_emby_user(
     state: &ReadyAppState,
     api_key: Option<&str>,
 ) -> Result<UserRecord, StatusCode> {
+    require_emby_user_with_ip(headers, state, api_key)
+        .await
+        .map(|(user, _)| user)
+}
+
+pub(in super::super) async fn require_emby_user_with_ip(
+    headers: &HeaderMap,
+    state: &ReadyAppState,
+    api_key: Option<&str>,
+) -> Result<(UserRecord, Option<std::net::IpAddr>), StatusCode> {
     let query = EmbyTokenQuery {
         api_key: api_key.map(str::to_owned),
         tag: None,
         fields: None,
         active_within_seconds: None,
     };
-    require_emby_user_with_query(headers, state, &query).await
+    require_emby_user_with_query_and_ip(headers, state, &query).await
 }
 
-pub(in super::super) async fn require_emby_user_with_query(
+pub(in super::super) async fn require_emby_user_with_query_and_ip(
     headers: &HeaderMap,
     state: &ReadyAppState,
     query: &EmbyTokenQuery,
-) -> Result<UserRecord, StatusCode> {
+) -> Result<(UserRecord, Option<std::net::IpAddr>), StatusCode> {
     let auth = state.emby_auth();
     let client_ip = super::request_access_ip(headers, state)
         .await
@@ -801,7 +811,7 @@ pub(in super::super) async fn require_emby_user_with_query(
         )
         .await;
     }
-    Ok(user)
+    Ok((user, client_ip))
 }
 
 pub(in super::super) async fn require_emby_principal(
@@ -855,7 +865,8 @@ pub(super) async fn require_emby_principal_scoped(
     let token = emby_token_from_headers(headers)
         .or_else(|| query.api_key.clone())
         .ok_or(StatusCode::UNAUTHORIZED)?;
-    if crate::auth::emby::is_playback_token(&token) && !allow_playback_token {
+    let is_playback_token = crate::auth::emby::is_playback_token(&token);
+    if is_playback_token && !allow_playback_token {
         return Err(StatusCode::UNAUTHORIZED);
     }
     // Resolve the trusted client address once, before the credential is resolved: the same
@@ -864,7 +875,10 @@ pub(super) async fn require_emby_principal_scoped(
     let client_ip = super::request_access_ip(headers, state)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let principal = {
+    // Playback-only tokens (`luxpb_`) can never be a shared admin API key (`lux_`).
+    let principal = if is_playback_token {
+        None
+    } else {
         let service = state.admin_api_key();
         match service.resolve_principal(&token).await {
             Ok(Some(principal)) => Some(principal),

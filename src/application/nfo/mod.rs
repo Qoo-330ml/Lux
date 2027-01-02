@@ -17,8 +17,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use tokio::{
-    fs::{self, OpenOptions},
-    io::{AsyncReadExt, AsyncWriteExt},
+    fs,
     sync::{Mutex, OnceCell, OwnedMutexGuard},
 };
 use uuid::Uuid;
@@ -1572,12 +1571,14 @@ type NfoValidity = (Vec<u8>, i64, i64);
 #[derive(Default)]
 struct LocalNfoDecodeCache {
     entries: HashMap<String, CachedNfoDetails>,
-    order: VecDeque<String>,
+    order: VecDeque<(String, u64)>,
+    next_generation: u64,
 }
 
 struct CachedNfoDetails {
     validity: NfoValidity,
-    details: LocalNfoDetails,
+    details: Arc<LocalNfoDetails>,
+    generation: u64,
 }
 
 impl LocalNfoDecodeCache {
@@ -1588,36 +1589,65 @@ impl LocalNfoDecodeCache {
     }
 
     fn get(&mut self, item_id: &str, validity: &NfoValidity) -> Option<LocalNfoDetails> {
-        let entry = self.entries.get(item_id)?;
-        if &entry.validity != validity {
-            return None;
-        }
-        let details = entry.details.clone();
-        self.touch(item_id);
-        Some(details)
+        let (details, generation) = {
+            let entry = self.entries.get_mut(item_id)?;
+            if &entry.validity != validity {
+                return None;
+            }
+            self.next_generation = self.next_generation.wrapping_add(1);
+            entry.generation = self.next_generation;
+            (Arc::clone(&entry.details), entry.generation)
+        };
+        self.order.push_back((item_id.to_owned(), generation));
+        self.compact_order_if_bloated();
+        Some((*details).clone())
     }
 
     fn insert(&mut self, item_id: &str, validity: NfoValidity, details: LocalNfoDetails) {
-        self.entries
-            .insert(item_id.to_owned(), CachedNfoDetails { validity, details });
-        self.touch(item_id);
+        self.insert_arc(item_id, validity, Arc::new(details));
+    }
+
+    fn insert_arc(&mut self, item_id: &str, validity: NfoValidity, details: Arc<LocalNfoDetails>) {
+        self.next_generation = self.next_generation.wrapping_add(1);
+        let generation = self.next_generation;
+        self.entries.insert(
+            item_id.to_owned(),
+            CachedNfoDetails {
+                validity,
+                details,
+                generation,
+            },
+        );
+        self.order.push_back((item_id.to_owned(), generation));
         while self.entries.len() > NFO_DECODE_CACHE_CAPACITY {
-            let Some(oldest) = self.order.pop_front() else {
+            let Some((oldest_key, oldest_gen)) = self.order.pop_front() else {
                 break;
             };
-            self.entries.remove(&oldest);
+            if self
+                .entries
+                .get(&oldest_key)
+                .is_some_and(|entry| entry.generation == oldest_gen)
+            {
+                self.entries.remove(&oldest_key);
+            }
         }
+        self.compact_order_if_bloated();
     }
 
     fn forget(&mut self, item_id: &str) {
-        if self.entries.remove(item_id).is_some() {
-            self.order.retain(|cached| cached != item_id);
-        }
+        self.entries.remove(item_id);
     }
 
-    fn touch(&mut self, item_id: &str) {
-        self.order.retain(|cached| cached != item_id);
-        self.order.push_back(item_id.to_owned());
+    fn compact_order_if_bloated(&mut self) {
+        if self.order.len() <= NFO_DECODE_CACHE_CAPACITY * 4 {
+            return;
+        }
+        let entries = &self.entries;
+        self.order.retain(|(key, generation)| {
+            entries
+                .get(key)
+                .is_some_and(|entry| entry.generation == *generation)
+        });
     }
 }
 

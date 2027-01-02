@@ -2878,4 +2878,23 @@ mod tests {
         );
         assert_eq!(payload.image_crops.len(), 1);
     }
+
+    #[test]
+    fn image_selection_policy_from_json_cached_reuses_deserialized_policies() {
+        let mut cache = std::collections::HashMap::new();
+        let lib_a = r#"{"images":{"poster":true,"backdrop":false}}"#;
+        let lib_b = r#"{"images":{"poster":false,"backdrop":true}}"#;
+        let global = r#"{"images":{"logo":false}}"#;
+
+        let first = ImageSelectionPolicy::from_json_cached(&mut cache, Some(lib_a), Some(global));
+        let second = ImageSelectionPolicy::from_json_cached(&mut cache, Some(lib_a), Some(global));
+        let third = ImageSelectionPolicy::from_json_cached(&mut cache, Some(lib_b), Some(global));
+
+        assert_eq!(first, second);
+        assert!(first.poster);
+        assert!(!first.backdrop);
+        assert!(!third.poster);
+        assert!(third.backdrop);
+        assert_eq!(cache.len(), 2);
+    }
 }

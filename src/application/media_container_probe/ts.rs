@@ -132,14 +132,10 @@ pub(crate) async fn parse_ts(
     }
 
     // Compute duration from head + tail PCR/PTS via 1 Range request when total size is known.
+    // Only fall back to scanning the 256 KiB head window for a tail timestamp when the tail fetch
+    // is skipped or yields no valid timestamp.
     let total_size = head.total_size.or_else(|| source.total_size());
-    let mut tail_ts = extract_boundary_timestamp(
-        &head.data[start_offset..],
-        packet_size,
-        sync_in_packet,
-        pcr_pid,
-        false,
-    );
+    let mut tail_ts = None;
     if let Some(total) = total_size
         && total > head.data.len() as u64
     {
@@ -158,6 +154,15 @@ pub(crate) async fn parse_ts(
         {
             tail_ts = Some(found);
         }
+    }
+    if tail_ts.is_none() {
+        tail_ts = extract_boundary_timestamp(
+            &head.data[start_offset..],
+            packet_size,
+            sync_in_packet,
+            pcr_pid,
+            false,
+        );
     }
 
     let duration_ticks = match (head_ts, tail_ts) {

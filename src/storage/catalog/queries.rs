@@ -1,5 +1,15 @@
 use super::*;
 
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Debug, Eq, PartialEq, sqlx::FromRow)]
+pub(crate) struct StoredRecommendationCandidate {
+    pub(crate) id: String,
+    pub(crate) item_type: String,
+    pub(crate) recent_playback_score: i64,
+    pub(crate) recent_arrival_rank: Option<i64>,
+}
+
+#[cfg(test)]
 const RECOMMENDATION_SELECTED_PROJECTION_SQL: &str = ",
              selected_items AS MATERIALIZED (
                  SELECT mi.id AS item_id, mi.library_id, mi.item_type,
@@ -31,7 +41,7 @@ const RECOMMENDATION_SELECTED_PROJECTION_SQL: &str = ",
                     si.recent_arrival_rank,
                     si.poster_image_tag, si.fanart_image_tag,
                     si.thumb_image_tag, si.logo_image_tag,
-                    fe.relative_path AS source_relative_path,
+                    ms.source_relative_path,
                     ms.id AS source_id, ms.source_kind, ms.container, ms.size, ms.external_url,
                     ms.edition_name, ms.quality_label,
                     ms.bitrate, ms.duration_ticks, ms.is_default, ms.probe_status,
@@ -42,13 +52,17 @@ const RECOMMENDATION_SELECTED_PROJECTION_SQL: &str = ",
                     mt.is_default AS stream_is_default,
                     mt.is_forced AS stream_is_forced
              FROM selected_items si
-             LEFT JOIN media_sources ms
-               ON ms.item_id = si.item_id
-              AND EXISTS (
-                  SELECT 1 FROM filesystem_entries fe_check
-                  WHERE fe_check.id = ms.filesystem_entry_id AND fe_check.is_missing = 0
-              )
-             LEFT JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
+             LEFT JOIN (
+                 SELECT src.item_id,
+                        fe.relative_path AS source_relative_path,
+                        src.id, src.source_kind, src.container, src.size, src.external_url,
+                        src.edition_name, src.quality_label,
+                        src.bitrate, src.duration_ticks, src.is_default, src.probe_status
+                 FROM media_sources src
+                 JOIN filesystem_entries fe
+                   ON fe.id = src.filesystem_entry_id AND fe.is_missing = 0
+                 WHERE src.item_id IN (SELECT item_id FROM selected_items)
+             ) ms ON ms.item_id = si.item_id
              LEFT JOIN media_streams mt ON mt.media_source_id = ms.id
              ORDER BY si.recommendation_score DESC, si.effective_added_at DESC,
                       si.sort_title, si.item_id, ms.id, mt.stream_index";
@@ -997,7 +1011,7 @@ impl Database {
                     si.added_at, si.updated_at,
                     si.poster_image_tag, si.fanart_image_tag,
                     si.thumb_image_tag, si.logo_image_tag,
-                    fe.relative_path AS source_relative_path,
+                    ms.source_relative_path,
                     ms.id AS source_id, ms.source_kind, ms.container, ms.size, ms.external_url,
                     ms.edition_name, ms.quality_label,
                     ms.bitrate, ms.duration_ticks, ms.is_default, ms.probe_status,
@@ -1008,13 +1022,17 @@ impl Database {
                     mt.is_default AS stream_is_default,
                     mt.is_forced AS stream_is_forced
              FROM selected_items si
-             LEFT JOIN media_sources ms
-               ON ms.item_id = si.item_id
-              AND EXISTS (
-                  SELECT 1 FROM filesystem_entries fe_check
-                  WHERE fe_check.id = ms.filesystem_entry_id AND fe_check.is_missing = 0
-              )
-             LEFT JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
+             LEFT JOIN (
+                 SELECT src.item_id,
+                        fe.relative_path AS source_relative_path,
+                        src.id, src.source_kind, src.container, src.size, src.external_url,
+                        src.edition_name, src.quality_label,
+                        src.bitrate, src.duration_ticks, src.is_default, src.probe_status
+                 FROM media_sources src
+                 JOIN filesystem_entries fe
+                   ON fe.id = src.filesystem_entry_id AND fe.is_missing = 0
+                 WHERE src.item_id IN (SELECT item_id FROM selected_items)
+             ) ms ON ms.item_id = si.item_id
              LEFT JOIN media_streams mt ON mt.media_source_id = ms.id
              ORDER BY si.selected_library_id, si.latest_added_at DESC, si.sort_title ASC,
                       si.item_id ASC, ms.id, mt.stream_index"
@@ -1104,6 +1122,7 @@ impl Database {
     /// rows per `item_type` (`MOVIE` and `SERIES` independently, preventing one type's rating
     /// distribution from starving the other) plus up to `recent_arrival_limit` unplayed items newly
     /// added or updated with a new episode within `recent_arrival_window_seconds`.
+    #[cfg(test)]
     pub(crate) async fn list_recommendation_candidate_pool_with_restrictions(
         &self,
         user_id: &str,
@@ -1199,6 +1218,119 @@ impl Database {
         binds.push(CatalogBind::Integer(per_type_limit));
         binds.push(CatalogBind::Integer(recent_arrival_limit));
         self.fetch_catalog_rows(&query, &binds).await
+    }
+
+    /// Lean variant of [`Self::list_recommendation_candidate_pool_with_restrictions`] that returns
+    /// only the four ranking/selection columns directly from `ranked`, avoiding `item_images`,
+    /// `media_sources`, `filesystem_entries`, `media_streams`, and `details_json` joins for
+    /// candidates that will be trimmed to a small daily selection.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn list_recommendation_candidate_pool_lean_with_restrictions(
+        &self,
+        user_id: &str,
+        library_ids: &[String],
+        per_type_limit: i64,
+        recent_arrival_limit: i64,
+        recent_arrival_window_seconds: i64,
+        content_restrictions: Option<&UserContentRestrictions>,
+    ) -> Result<Vec<StoredRecommendationCandidate>, StorageError> {
+        if library_ids.is_empty() || (per_type_limit <= 0 && recent_arrival_limit <= 0) {
+            return Ok(Vec::new());
+        }
+        let median_rating = self.recommendation_rating_median(library_ids).await?;
+        let current_year = i64::from(time::OffsetDateTime::now_utc().year());
+        let previous_year = current_year - 1;
+        let current_year_prefix = current_year.to_string();
+        let previous_year_prefix = previous_year.to_string();
+        let mut content_restriction_predicate = String::new();
+        let mut content_restriction_binds = Vec::new();
+        append_content_restriction_predicate(
+            &mut content_restriction_predicate,
+            &mut content_restriction_binds,
+            content_restrictions,
+        );
+        let scored_cte =
+            self.recommendation_scored_cte_sql(library_ids.len(), &content_restriction_predicate);
+        let query = format!(
+            "WITH {scored_cte},
+             windowed AS (
+                 SELECT scored.*,
+                        CASE
+                            WHEN scored.is_played = 0
+                             AND scored.effective_added_at >= unixepoch() - ?
+                            THEN 1
+                            ELSE 0
+                        END AS is_recent_candidate,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY scored.item_type
+                            ORDER BY scored.recommendation_score DESC,
+                                     scored.effective_added_at DESC,
+                                     scored.sort_title,
+                                     scored.id
+                        ) AS type_rank,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY CASE
+                                WHEN scored.is_played = 0
+                                 AND scored.effective_added_at >= unixepoch() - ?
+                                THEN 1
+                                ELSE 0
+                            END
+                            ORDER BY scored.effective_added_at DESC,
+                                     scored.recommendation_score DESC,
+                                     scored.sort_title,
+                                     scored.id
+                        ) AS recent_rank
+                 FROM scored
+             ),
+             ranked AS (
+                 SELECT id,
+                        item_type,
+                        recent_playback_score,
+                        recommendation_score,
+                        effective_added_at,
+                        sort_title,
+                        CASE
+                            WHEN is_recent_candidate = 1 AND recent_rank <= ?
+                            THEN recent_rank
+                            ELSE CAST(NULL AS BIGINT)
+                        END AS recent_arrival_rank
+                 FROM windowed
+                 WHERE type_rank <= ?
+                    OR (is_recent_candidate = 1 AND recent_rank <= ?)
+             )
+             SELECT id, item_type, recent_playback_score, recent_arrival_rank
+             FROM ranked
+             ORDER BY recommendation_score DESC, effective_added_at DESC, sort_title, id"
+        );
+        let mut binds =
+            Vec::with_capacity(library_ids.len() + content_restriction_binds.len() + 12);
+        Self::push_recommendation_scored_binds(
+            &mut binds,
+            median_rating,
+            current_year,
+            previous_year,
+            &current_year_prefix,
+            &previous_year_prefix,
+            user_id,
+            library_ids,
+            content_restriction_binds,
+        );
+        let window_seconds = recent_arrival_window_seconds.max(0);
+        let per_type_limit = per_type_limit.max(0);
+        let recent_arrival_limit = recent_arrival_limit.max(0);
+        binds.push(CatalogBind::Integer(window_seconds));
+        binds.push(CatalogBind::Integer(window_seconds));
+        binds.push(CatalogBind::Integer(recent_arrival_limit));
+        binds.push(CatalogBind::Integer(per_type_limit));
+        binds.push(CatalogBind::Integer(recent_arrival_limit));
+        let statement = bind_catalog_values(
+            self.query_as_dynamic::<StoredRecommendationCandidate>(sqlx::AssertSqlSafe(query)),
+            binds.iter().copied(),
+        );
+        statement
+            .fetch_all(self.read_pool())
+            .await
+            .map_err(self.sqlx_err())
     }
 
     fn recommendation_scored_cte_sql(
@@ -1494,7 +1626,7 @@ impl Database {
                     selected.added_at, selected.updated_at,
                     selected.poster_image_tag, selected.fanart_image_tag,
                     selected.thumb_image_tag, selected.logo_image_tag,
-                    fe.relative_path AS source_relative_path,
+                    ms.source_relative_path,
                     ms.id AS source_id, ms.source_kind, ms.container, ms.size, ms.external_url,
                     ms.edition_name, ms.quality_label,
                     ms.bitrate, ms.duration_ticks, ms.is_default, ms.probe_status,
@@ -1505,13 +1637,17 @@ impl Database {
                     mt.is_default AS stream_is_default,
                     mt.is_forced AS stream_is_forced
              FROM selected
-             LEFT JOIN media_sources ms
-               ON ms.item_id = selected.id
-              AND EXISTS (
-                  SELECT 1 FROM filesystem_entries fe_check
-                  WHERE fe_check.id = ms.filesystem_entry_id AND fe_check.is_missing = 0
-              )
-             LEFT JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
+             LEFT JOIN (
+                 SELECT src.item_id,
+                        fe.relative_path AS source_relative_path,
+                        src.id, src.source_kind, src.container, src.size, src.external_url,
+                        src.edition_name, src.quality_label,
+                        src.bitrate, src.duration_ticks, src.is_default, src.probe_status
+                 FROM media_sources src
+                 JOIN filesystem_entries fe
+                   ON fe.id = src.filesystem_entry_id AND fe.is_missing = 0
+                 WHERE src.item_id IN (SELECT id FROM selected)
+             ) ms ON ms.item_id = selected.id
              LEFT JOIN media_streams mt ON mt.media_source_id = ms.id
              ORDER BY {outer_order}, ms.id, mt.stream_index"
         );

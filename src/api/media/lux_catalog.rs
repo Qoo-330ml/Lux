@@ -280,25 +280,15 @@ pub(in super::super) async fn lux_search(
         Vec::new()
     };
     let user_id = user.id.to_string();
-    if extra_virtual_items.is_empty() {
-        let response = lux_catalog_page_response_for_user(catalog, &user_id, &page)
-            .await
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        return Ok(response);
-    }
-    let mut body = lux_catalog_page_json_for_user(catalog, &user_id, &page)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let extra_len = extra_virtual_items.len() as i64;
-    if let Some(items) = body.get_mut("items").and_then(Value::as_array_mut) {
-        items.extend(extra_virtual_items);
-    }
-    if let Some(total) = body.get("total").and_then(Value::as_i64)
-        && let Some(obj) = body.as_object_mut()
-    {
-        obj.insert("total".to_owned(), json!(total + extra_len));
-    }
-    Ok(Json(body).into_response())
+    let response = lux_catalog_page_with_virtual_items_response_for_user(
+        catalog,
+        &user_id,
+        &page,
+        &extra_virtual_items,
+    )
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(response)
 }
 
 #[derive(Serialize)]
@@ -1025,20 +1015,7 @@ pub(in super::super) async fn emby_search_hints(
         Ok(page) => page,
         Err(status) => return status.into_response(),
     };
-    let mut hints = page
-        .items
-        .iter()
-        .map(|item| {
-            json!({
-                "Id": emby_public_id(&item.id),
-                "Name": item.title,
-                "Type": emby_item_type(&item.item_type),
-                "MediaType": "Video",
-                "ProductionYear": item.production_year,
-                "RunTimeTicks": item.runtime_ticks,
-            })
-        })
-        .collect::<Vec<_>>();
+    let mut virtual_hints = Vec::new();
     let mut total_record_count = page.total;
     if offset == 0 {
         let user_root_id = principal.user_id_string();
@@ -1070,7 +1047,7 @@ pub(in super::super) async fn emby_search_hints(
             query.include_item_types.as_deref(),
         ) {
             let empty_keys = std::collections::HashSet::new();
-            let virtual_hints = state
+            virtual_hints = state
                 .virtual_catalog()
                 .search_emby_hints(
                     principal,
@@ -1081,13 +1058,62 @@ pub(in super::super) async fn emby_search_hints(
                 )
                 .await;
             total_record_count += virtual_hints.len() as i64;
-            hints.extend(virtual_hints);
         }
     }
-    Json(json!({
-        "SearchHints": hints,
-        "TotalRecordCount": total_record_count,
-    }))
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct EmbySearchHintView<'a> {
+        id: String,
+        name: &'a str,
+        #[serde(rename = "Type")]
+        item_type: &'static str,
+        media_type: &'static str,
+        production_year: Option<i64>,
+        run_time_ticks: Option<i64>,
+    }
+
+    struct EmbySearchHintsListView<'a> {
+        items: &'a [CatalogItem],
+        virtual_hints: &'a [Value],
+    }
+
+    impl Serialize for EmbySearchHintsListView<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut seq =
+                serializer.serialize_seq(Some(self.items.len() + self.virtual_hints.len()))?;
+            for item in self.items {
+                let view = EmbySearchHintView {
+                    id: emby_public_id(&item.id),
+                    name: &item.title,
+                    item_type: emby_item_type(&item.item_type),
+                    media_type: "Video",
+                    production_year: item.production_year,
+                    run_time_ticks: item.runtime_ticks,
+                };
+                seq.serialize_element(&view)?;
+            }
+            for virtual_hint in self.virtual_hints {
+                seq.serialize_element(virtual_hint)?;
+            }
+            seq.end()
+        }
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct EmbySearchHintsResponseView<'a> {
+        search_hints: EmbySearchHintsListView<'a>,
+        total_record_count: i64,
+    }
+
+    Json(EmbySearchHintsResponseView {
+        search_hints: EmbySearchHintsListView {
+            items: &page.items,
+            virtual_hints: &virtual_hints,
+        },
+        total_record_count,
+    })
     .into_response()
 }
 
@@ -1249,25 +1275,15 @@ pub(in super::super) async fn lux_list_favorites(
         Vec::new()
     };
     let user_id = user.id.to_string();
-    if extra_virtual_items.is_empty() {
-        let response = lux_catalog_page_response_for_user(catalog, &user_id, &page)
-            .await
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        return Ok(response);
-    }
-    let mut body = lux_catalog_page_json_for_user(catalog, &user_id, &page)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let extra_len = extra_virtual_items.len() as i64;
-    if let Some(items) = body.get_mut("items").and_then(Value::as_array_mut) {
-        items.extend(extra_virtual_items);
-    }
-    if let Some(total) = body.get("total").and_then(Value::as_i64)
-        && let Some(obj) = body.as_object_mut()
-    {
-        obj.insert("total".to_owned(), json!(total + extra_len));
-    }
-    Ok(Json(body).into_response())
+    let response = lux_catalog_page_with_virtual_items_response_for_user(
+        catalog,
+        &user_id,
+        &page,
+        &extra_virtual_items,
+    )
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(response)
 }
 
 pub(in super::super) async fn lux_list_library_items(

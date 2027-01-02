@@ -151,12 +151,22 @@ impl CatalogService {
             .iter()
             .map(|card| card.item_id.clone())
             .collect::<Vec<_>>();
-        let mut items_by_id =
-            assemble_items(self.database.list_catalog_rows_by_ids(&item_ids).await?)
-                .into_iter()
-                .map(|item| (item.id.clone(), item))
-                .collect::<HashMap<_, _>>();
-        let details = self.database.list_catalog_details_by_ids(&item_ids).await?;
+        if item_ids.is_empty() {
+            return Ok(GlobalCollectionPage {
+                cards: Vec::new(),
+                total,
+                offset,
+                limit,
+            });
+        }
+        let (rows, details) = tokio::try_join!(
+            self.database.list_catalog_rows_by_ids(&item_ids),
+            self.database.list_catalog_details_by_ids(&item_ids),
+        )?;
+        let mut items_by_id = assemble_items(rows)
+            .into_iter()
+            .map(|item| (item.id.clone(), item))
+            .collect::<HashMap<_, _>>();
         let mut cards = Vec::with_capacity(stored_cards.len());
         for stored in stored_cards {
             let Some(mut item) = items_by_id.remove(&stored.item_id) else {
@@ -257,16 +267,15 @@ impl CatalogService {
         if total == 0 {
             return Err(CatalogError::AccessDenied);
         }
-        let mut page = self
-            .catalog_page_from_ids(member_ids.clone(), total, offset, limit)
-            .await?;
-        let mut sources_by_work = self
-            .global_collection_sources_for_works(
+        let (mut page, work_sources) = tokio::try_join!(
+            self.catalog_page_from_ids(member_ids.clone(), total, offset, limit),
+            self.global_collection_sources_for_works(
                 principal,
                 &member_ids,
                 content_restrictions.as_ref(),
-            )
-            .await?
+            ),
+        )?;
+        let mut sources_by_work = work_sources
             .into_iter()
             .map(|work| (work.work_item_id.clone(), work))
             .collect::<HashMap<_, _>>();
@@ -310,9 +319,15 @@ impl CatalogService {
         let Some(work_sources) = work_sources.into_iter().next() else {
             return Ok(None);
         };
+        let copy_item_ids = work_sources
+            .copies
+            .iter()
+            .map(|copy| copy.item_id.clone())
+            .collect::<Vec<_>>();
+        let mut items_by_id = self.find_items(principal, &copy_item_ids).await?;
         let mut copies = Vec::with_capacity(work_sources.copies.len());
         for source_copy in work_sources.copies {
-            let Some(mut item) = self.find_item(principal, &source_copy.item_id).await? else {
+            let Some(mut item) = items_by_id.remove(&source_copy.item_id) else {
                 continue;
             };
             let available_source_ids = source_copy
@@ -453,24 +468,22 @@ impl CatalogService {
     ) -> Result<CatalogItemCounts, CatalogError> {
         let library_ids = self.access.accessible_library_ids(principal).await?;
         let content_restrictions = self.content_restrictions_for_principal(principal).await?;
-        let counts = self
-            .database
-            .count_catalog_item_types(
+        let principal_user_id = principal.user_id_string();
+        let (counts, global_collection_count) = tokio::try_join!(
+            self.database.count_catalog_item_types(
                 &library_ids,
                 user_id,
                 is_favorite,
                 content_restrictions.as_ref(),
-            )
-            .await?;
-        let global_collection_count = self
-            .database
-            .count_visible_global_collections_with_restrictions(
-                &principal.user_id_string(),
-                principal.is_admin,
-                is_favorite,
-                content_restrictions.as_ref(),
-            )
-            .await?;
+            ),
+            self.database
+                .count_visible_global_collections_with_restrictions(
+                    &principal_user_id,
+                    principal.is_admin,
+                    is_favorite,
+                    content_restrictions.as_ref(),
+                ),
+        )?;
         Ok(CatalogItemCounts {
             movie_count: counts.movie_count,
             series_count: counts.series_count,

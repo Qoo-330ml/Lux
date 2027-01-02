@@ -2315,6 +2315,33 @@ mod tests {
                 ))
                 .is_some()
         );
+
+        // Touching the oldest remaining entry moves it to the MRU head so the next insert evicts
+        // the untouched entry after it instead of the hot entry.
+        let hot_key = resolution_key("image-3", "tag");
+        let cold_key = resolution_key("image-4", "tag");
+        assert!(cache.get_touch(&hot_key).is_some());
+        cache.insert(
+            resolution_key("image-extra", "tag"),
+            super::ResolvedItemImage {
+                local_path: "/media/poster-extra.jpg".to_owned(),
+                root_path: "/media".to_owned(),
+                canonical_path: std::path::PathBuf::from("/media/poster-extra.jpg"),
+                content_type: "image/jpeg",
+                device: 1,
+                inode: 99_999,
+                size: 8,
+                modified: Some((1, 0)),
+            },
+        );
+        assert!(
+            cache.get(&hot_key).is_some(),
+            "touched LRU entry must survive eviction"
+        );
+        assert!(
+            cache.get(&cold_key).is_none(),
+            "untouched LRU tail entry must be evicted"
+        );
     }
 
     #[tokio::test]

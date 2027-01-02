@@ -100,7 +100,8 @@ const PERSON_LOCKABLE_FIELDS: [&str; 14] = [
 ];
 const MAX_LOCAL_LEGACY_RELATION_DIRECTORY_ENTRIES: usize = 4096;
 const LOCAL_NFO_PERSON_ASSET_BATCH_CONCURRENCY: usize = 4;
-const PERSISTED_PERSON_ASSET_CACHE_MAX_ENTRIES: usize = 8192;
+const PERSISTED_PERSON_ASSET_CACHE_MAX_ENTRIES: usize = 16_384;
+const ENSURED_PRIVATE_DIR_CACHE_MAX_ENTRIES: usize = 4096;
 const PREFETCHED_SOURCE_LOCATOR_CACHE_MAX_ENTRIES: usize = 512;
 const PREFETCHED_SOURCE_LOCATOR_TTL: Duration = Duration::from_secs(60);
 const PREFETCHED_SOURCE_LOCATOR_CONCURRENCY: usize = 8;
@@ -391,6 +392,7 @@ pub struct PeopleService {
     profile_image_cache: Arc<ProfileImageCache>,
     persisted_asset_cache: Arc<PersistedPersonAssetCache>,
     prefetched_source_locators: Arc<PrefetchedSourceLocatorCache>,
+    ensured_private_dirs: Arc<std::sync::Mutex<HashSet<PathBuf>>>,
     #[cfg(test)]
     profile_image_blocking_batches: Arc<AtomicUsize>,
     #[cfg(test)]
@@ -455,7 +457,26 @@ impl PeopleService {
 
     pub fn with_metadata_dir(mut self, metadata_dir: PathBuf) -> Self {
         self.metadata_dir = metadata_dir;
+        if let Ok(mut dirs) = self.ensured_private_dirs.lock() {
+            dirs.clear();
+        }
         self
+    }
+
+    pub(super) async fn ensure_private_dir_once(&self, path: &Path) -> Result<(), PeopleError> {
+        if let Ok(dirs) = self.ensured_private_dirs.lock()
+            && dirs.contains(path)
+        {
+            return Ok(());
+        }
+        create_private_dir(path).await?;
+        if let Ok(mut dirs) = self.ensured_private_dirs.lock() {
+            if dirs.len() >= ENSURED_PRIVATE_DIR_CACHE_MAX_ENTRIES {
+                dirs.clear();
+            }
+            dirs.insert(path.to_owned());
+        }
+        Ok(())
     }
 
     pub(crate) async fn find_user_person_favorite(
@@ -672,6 +693,7 @@ impl PeopleService {
             profile_image_cache: Arc::new(ProfileImageCache::default()),
             persisted_asset_cache: Arc::new(PersistedPersonAssetCache::default()),
             prefetched_source_locators: Arc::new(PrefetchedSourceLocatorCache::default()),
+            ensured_private_dirs: Arc::new(std::sync::Mutex::new(HashSet::new())),
             #[cfg(test)]
             profile_image_blocking_batches: Arc::new(AtomicUsize::new(0)),
             #[cfg(test)]

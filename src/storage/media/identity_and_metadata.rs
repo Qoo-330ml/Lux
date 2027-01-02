@@ -124,6 +124,43 @@ impl Database {
             .map_err(self.sqlx_err())
     }
 
+    /// Batched existence lookup for legacy episode/season/series `identity_key`s, mirroring
+    /// `find_media_item_by_identity(...).is_some()` on `self.read_pool()`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn find_legacy_episode_identities_batch(
+        &self,
+        identity_keys: &[String],
+    ) -> Result<HashSet<String>, StorageError> {
+        let mut found = HashSet::new();
+        if identity_keys.is_empty() {
+            return Ok(found);
+        }
+        let mut unique_keys = identity_keys.to_vec();
+        unique_keys.sort_unstable();
+        unique_keys.dedup();
+
+        for chunk in unique_keys.chunks(DEFAULT_SQL_IN_CHUNK_SIZE) {
+            let placeholders = sql_placeholders(chunk.len());
+            let sql = format!(
+                "SELECT DISTINCT source_item.identity_key
+                 FROM media_items source_item
+                 JOIN media_items target_item
+                   ON target_item.id = COALESCE(source_item.merged_into_item_id, source_item.id)
+                 WHERE source_item.identity_key IN ({placeholders})"
+            );
+            let mut statement = self.query_scalar_dynamic::<String>(sqlx::AssertSqlSafe(sql));
+            for key in chunk {
+                statement = statement.bind(key);
+            }
+            let rows = statement
+                .fetch_all(self.read_pool())
+                .await
+                .map_err(self.sqlx_err())?;
+            found.extend(rows);
+        }
+        Ok(found)
+    }
+
     pub(crate) async fn find_media_item_by_identity(
         &self,
         identity_key: &str,

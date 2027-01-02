@@ -1088,8 +1088,8 @@ mod tests {
         );
         assert_eq!(
             database.query_count(),
-            6,
-            "a complete item skips capability and image attempt-history reads"
+            4,
+            "a complete item skips capability, image attempt-history, and redundant writeback-path reads"
         );
         let service = super::MetadataReidentifyService::with_selection(
             database.clone(),

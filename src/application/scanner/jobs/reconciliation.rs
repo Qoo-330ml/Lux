@@ -38,6 +38,12 @@ struct ReconciliationFileBatchState {
     root_has_existing_index: HashMap<String, bool>,
     quick_seen_entry_ids: HashMap<String, Vec<String>>,
     missing_paths_by_root: HashMap<String, Vec<String>>,
+    pending_compatibility_candidates: Vec<(
+        StoredLibraryRoot,
+        StoredReconciliationScanEntry,
+        PathBuf,
+        MixedClassification,
+    )>,
     regular_works: Vec<ReconciliationRegularWork>,
     movie_files_by_root: HashMap<String, Vec<NewMovieFile>>,
     episode_files_by_root: HashMap<String, Vec<NewEpisodeFile>>,
@@ -71,6 +77,8 @@ impl ReconciliationFileBatchState {
         self.root_has_existing_index.remove(root_id);
         self.quick_seen_entry_ids.remove(root_id);
         self.missing_paths_by_root.remove(root_id);
+        self.pending_compatibility_candidates
+            .retain(|(root, _, _, _)| root.id != root_id);
         self.regular_works.retain(|work| work.root.id != root_id);
         self.movie_files_by_root.remove(root_id);
         self.episode_files_by_root.remove(root_id);
@@ -141,6 +149,54 @@ impl MovieReconciliationFileBatchState {
     }
 }
 
+const RECONCILIATION_STAT_CHUNK_SIZE: usize = 256;
+
+async fn batch_stat_reconciliation_entries(
+    roots: &[StoredLibraryRoot],
+    batch: &[StoredReconciliationScanEntry],
+    quick_results: &[Option<(String, ScanReport)>],
+) -> Result<Vec<Option<bool>>, ScanJobError> {
+    let mut exists = vec![None; batch.len()];
+    let roots_by_id: HashMap<&str, &StoredLibraryRoot> =
+        roots.iter().map(|root| (root.id.as_str(), root)).collect();
+    let mut to_stat: Vec<(usize, PathBuf)> = Vec::new();
+    for (index, entry) in batch.iter().enumerate() {
+        let Some(root) = roots_by_id.get(entry.library_root_id.as_str()) else {
+            continue;
+        };
+        if !root.is_available {
+            continue;
+        }
+        let path = Path::new(&root.canonical_path).join(&entry.relative_path);
+        if is_supported_movie_file(&path) && quick_results.get(index).is_some_and(Option::is_some) {
+            continue;
+        }
+        to_stat.push((index, path));
+    }
+    for chunk in to_stat.chunks(RECONCILIATION_STAT_CHUNK_SIZE) {
+        let chunk_owned = chunk.to_vec();
+        let outcomes = tokio::task::spawn_blocking(move || {
+            chunk_owned
+                .into_iter()
+                .map(|(index, path)| (index, std::fs::metadata(&path).is_ok()))
+                .collect::<Vec<_>>()
+        })
+        .await
+        .map_err(|source| {
+            ScanJobError::Scanner(ScannerError::Io {
+                path: PathBuf::from("<reconciliation-stat-batch>"),
+                source: std::io::Error::other(source.to_string()),
+            })
+        })?;
+        for (index, is_present) in outcomes {
+            if let Some(slot) = exists.get_mut(index) {
+                *slot = Some(is_present);
+            }
+        }
+    }
+    Ok(exists)
+}
+
 impl ScanJobService {
     async fn discover_reconciliation_directory_batches(
         &self,
@@ -163,89 +219,98 @@ impl ScanJobService {
                 relative_directory.to_owned(),
             ));
         }
-        let root_path = Path::new(&root.canonical_path);
+        let root_path = PathBuf::from(&root.canonical_path);
         let directory_path = root_path.join(relative);
-        let mut entries =
-            fs::read_dir(&directory_path)
-                .await
-                .map_err(|source| ScannerError::Io {
-                    path: directory_path.clone(),
-                    source,
-                })?;
-        let mut directories = Vec::with_capacity(DISCOVERY_ENTRY_BATCH_SIZE);
-        let mut media_files = Vec::with_capacity(DISCOVERY_ENTRY_BATCH_SIZE);
+        let library_kind_owned = library_kind.to_owned();
+        let read_dir_path = directory_path.clone();
+        let (mut all_directories, mut all_media_files) = tokio::task::spawn_blocking(
+            move || -> Result<(Vec<String>, Vec<String>), ScannerError> {
+                let entries =
+                    std::fs::read_dir(&read_dir_path).map_err(|source| ScannerError::Io {
+                        path: read_dir_path.clone(),
+                        source,
+                    })?;
+                let mut directories = Vec::new();
+                let mut media_files = Vec::new();
+                for entry in entries {
+                    let entry = entry.map_err(|source| ScannerError::Io {
+                        path: read_dir_path.clone(),
+                        source,
+                    })?;
+                    let path = entry.path();
+                    let file_type = entry.file_type().map_err(|source| ScannerError::Io {
+                        path: path.clone(),
+                        source,
+                    })?;
+                    if !(file_type.is_dir()
+                        || file_type.is_file()
+                            && (is_supported_movie_file(&path)
+                                || super::super::library::is_supported_incremental_sidecar_file(
+                                    &path,
+                                )))
+                    {
+                        continue;
+                    }
+                    let relative_path = path
+                        .strip_prefix(&root_path)
+                        .map_err(|error| ScannerError::InvalidRelativePath(error.to_string()))?
+                        .to_str()
+                        .ok_or(ScannerError::NonUtf8Path)?
+                        .to_owned();
+                    if file_type.is_dir() {
+                        if !is_ignored_extra_relative_directory(&library_kind_owned, &relative_path)
+                        {
+                            directories.push(relative_path);
+                        }
+                    } else {
+                        media_files.push(relative_path);
+                    }
+                }
+                directories.sort_unstable();
+                media_files.sort_unstable();
+                Ok((directories, media_files))
+            },
+        )
+        .await
+        .map_err(|source| ScannerError::Io {
+            path: directory_path,
+            source: std::io::Error::other(source.to_string()),
+        })??;
+        if cancellation.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         let mut inserted_media_files = 0_usize;
-        while let Some(entry) = entries
-            .next_entry()
-            .await
-            .map_err(|source| ScannerError::Io {
-                path: directory_path.clone(),
-                source,
-            })?
-        {
+        let mut dir_offset = 0_usize;
+        let mut file_offset = 0_usize;
+        loop {
             if cancellation.load(Ordering::Acquire) {
                 return Ok(None);
             }
-            let path = entry.path();
-            let file_type = entry.file_type().await.map_err(|source| ScannerError::Io {
-                path: path.clone(),
-                source,
-            })?;
-            if !(file_type.is_dir()
-                || file_type.is_file()
-                    && (is_supported_movie_file(&path)
-                        || super::super::library::is_supported_incremental_sidecar_file(&path)))
-            {
-                continue;
-            }
-            let relative_path = path
-                .strip_prefix(root_path)
-                .map_err(|error| ScannerError::InvalidRelativePath(error.to_string()))?
-                .to_str()
-                .ok_or(ScannerError::NonUtf8Path)?
-                .to_owned();
-            if file_type.is_dir() {
-                if !is_ignored_extra_relative_directory(library_kind, &relative_path) {
-                    directories.push(relative_path);
-                }
-            } else {
-                media_files.push(relative_path);
-            }
-            if directories.len() >= DISCOVERY_ENTRY_BATCH_SIZE
-                || media_files.len() >= DISCOVERY_ENTRY_BATCH_SIZE
-            {
-                directories.sort_unstable();
-                media_files.sort_unstable();
-                let inserted_count = self
-                    .database
-                    .commit_reconciliation_discovery_chunk(
-                        job_id,
-                        &root.id,
-                        &directories,
-                        &media_files,
-                        None,
-                    )
-                    .await?;
-                inserted_media_files = inserted_media_files
-                    .saturating_add(usize::try_from(inserted_count).unwrap_or(usize::MAX));
-                directories.clear();
-                media_files.clear();
+            let dir_end = (dir_offset + DISCOVERY_ENTRY_BATCH_SIZE).min(all_directories.len());
+            let file_end = (file_offset + DISCOVERY_ENTRY_BATCH_SIZE).min(all_media_files.len());
+            let is_final = dir_end == all_directories.len() && file_end == all_media_files.len();
+            let dir_slice = &all_directories[dir_offset..dir_end];
+            let file_slice = &all_media_files[file_offset..file_end];
+            let inserted_count = self
+                .database
+                .commit_reconciliation_discovery_chunk(
+                    job_id,
+                    &root.id,
+                    dir_slice,
+                    file_slice,
+                    is_final.then_some(relative_directory),
+                )
+                .await?;
+            inserted_media_files = inserted_media_files
+                .saturating_add(usize::try_from(inserted_count).unwrap_or(usize::MAX));
+            dir_offset = dir_end;
+            file_offset = file_end;
+            if is_final {
+                all_directories.clear();
+                all_media_files.clear();
+                break;
             }
         }
-        directories.sort_unstable();
-        media_files.sort_unstable();
-        let inserted_count = self
-            .database
-            .commit_reconciliation_discovery_chunk(
-                job_id,
-                &root.id,
-                &directories,
-                &media_files,
-                Some(relative_directory),
-            )
-            .await?;
-        inserted_media_files = inserted_media_files
-            .saturating_add(usize::try_from(inserted_count).unwrap_or(usize::MAX));
         Ok(Some(inserted_media_files))
     }
 
@@ -482,6 +547,7 @@ impl ScanJobService {
                 concurrency,
             )
             .await?;
+        let path_exists = batch_stat_reconciliation_entries(roots, batch, &quick_results).await?;
         let context = ReconciliationFileBatchContext {
             job,
             library_kind,
@@ -490,11 +556,12 @@ impl ScanJobService {
             cancellation,
         };
         let mut classification_cache = MixedClassificationCache::default();
-        for index in 0..batch.len() {
+        for (index, &exists) in path_exists.iter().enumerate().take(batch.len()) {
             if let Some(report) = self
                 .process_reconciliation_file_entry(
                     &context,
                     &mut quick_results,
+                    exists,
                     &mut state,
                     &mut classification_cache,
                     index,
@@ -504,6 +571,8 @@ impl ScanJobService {
                 return Ok(report);
             }
         }
+        self.flush_reconciliation_compatibility_candidates(job, &mut state)
+            .await?;
         let regular_works = std::mem::take(&mut state.regular_works);
         if let Some(report) = self
             .scan_reconciliation_regular_works(
@@ -566,6 +635,7 @@ impl ScanJobService {
         &self,
         context: &ReconciliationFileBatchContext<'_>,
         quick_results: &mut [Option<(String, ScanReport)>],
+        prechecked_exists: Option<bool>,
         state: &mut ReconciliationFileBatchState,
         classification_cache: &mut MixedClassificationCache,
         entry_index: usize,
@@ -597,7 +667,23 @@ impl ScanJobService {
             return Ok(None);
         }
         let path = Path::new(&root.canonical_path).join(&entry.relative_path);
-        if fs::metadata(&path).await.is_err() {
+        let is_media = is_supported_movie_file(&path);
+        if is_media
+            && self.process_reconciliation_quick_result(
+                job,
+                root,
+                entry,
+                quick_results[entry_index].take(),
+                state,
+            )
+        {
+            return Ok(None);
+        }
+        let exists = match prechecked_exists {
+            Some(exists) => exists,
+            None => fs::metadata(&path).await.is_ok(),
+        };
+        if !exists {
             let root_is_available = fs::metadata(&root.canonical_path)
                 .await
                 .is_ok_and(|metadata| metadata.is_dir());
@@ -622,18 +708,9 @@ impl ScanJobService {
             }
             return Ok(None);
         }
-        if !is_supported_movie_file(&path) {
+        if !is_media {
             self.process_reconciliation_sidecar(job, root, entry, &path, state)
                 .await?;
-            return Ok(None);
-        }
-        if self.process_reconciliation_quick_result(
-            job,
-            root,
-            entry,
-            quick_results[entry_index].take(),
-            state,
-        ) {
             return Ok(None);
         }
         self.queue_reconciliation_media_work(
@@ -818,7 +895,6 @@ impl ScanJobService {
         state: &mut ReconciliationFileBatchState,
         classification_cache: &mut MixedClassificationCache,
     ) -> Result<(), ScanJobError> {
-        let job = context.job;
         let library_kind = context.library_kind;
         let existing_entries = state
             .existing_entries_by_root
@@ -855,22 +931,16 @@ impl ScanJobService {
         } else {
             false
         };
-        let requires_compatibility_scan = batchable
-            && root_has_index
-            && (self
-                .scanner
-                .file_has_moved_entry(&job.library_id, root, Path::new(&root.canonical_path), path)
-                .await?
-                || (matches!(classification, MixedClassification::Episode)
-                    && self
-                        .scanner
-                        .episode_path_has_legacy_identity(
-                            root,
-                            Path::new(&root.canonical_path),
-                            path,
-                        )
-                        .await?));
-        if batchable && !requires_compatibility_scan {
+        if batchable && root_has_index {
+            state.pending_compatibility_candidates.push((
+                root.clone(),
+                entry.clone(),
+                path.to_owned(),
+                classification,
+            ));
+            return Ok(());
+        }
+        if batchable {
             state
                 .new_paths_by_root
                 .entry(root.id.clone())
@@ -903,6 +973,74 @@ impl ScanJobService {
             path: path.to_owned(),
             classification,
         });
+        Ok(())
+    }
+
+    async fn flush_reconciliation_compatibility_candidates(
+        &self,
+        job: &StoredScanJob,
+        state: &mut ReconciliationFileBatchState,
+    ) -> Result<(), ScanJobError> {
+        let candidates = std::mem::take(&mut state.pending_compatibility_candidates);
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let active_candidates: Vec<_> = candidates
+            .into_iter()
+            .filter(|(root, _, _, _)| !state.unavailable_root_ids.contains(&root.id))
+            .collect();
+        if active_candidates.is_empty() {
+            return Ok(());
+        }
+        let moved_items = active_candidates
+            .iter()
+            .map(|(root, _, path, _)| (root, Path::new(&root.canonical_path), path.as_path()))
+            .collect::<Vec<_>>();
+        let moved_entries = self
+            .scanner
+            .files_with_moved_entries_batch(&job.library_id, &moved_items)
+            .await?;
+        let episode_items = active_candidates
+            .iter()
+            .filter(|(_, _, _, classification)| {
+                matches!(classification, MixedClassification::Episode)
+            })
+            .map(|(root, _, path, _)| (root, Path::new(&root.canonical_path), path.as_path()))
+            .collect::<Vec<_>>();
+        let legacy_identities = self
+            .scanner
+            .episode_paths_with_legacy_identities_batch(&episode_items)
+            .await?;
+        for (root, entry, path, classification) in active_candidates {
+            let key = (root.id.clone(), entry.relative_path.clone());
+            let requires_compatibility_scan = moved_entries.contains(&key)
+                || (matches!(classification, MixedClassification::Episode)
+                    && legacy_identities.contains(&key));
+            state
+                .new_paths_by_root
+                .entry(root.id.clone())
+                .or_default()
+                .push(entry.relative_path.clone());
+            if requires_compatibility_scan {
+                state.regular_works.push(ReconciliationRegularWork {
+                    index: state.regular_works.len(),
+                    entry,
+                    root,
+                    path,
+                    classification,
+                });
+            } else {
+                state
+                    .new_works_by_root
+                    .entry(root.id.clone())
+                    .or_default()
+                    .push(ReconciliationScanWork {
+                        entry,
+                        path,
+                        classification,
+                    });
+            }
+        }
         Ok(())
     }
 
@@ -1256,23 +1394,43 @@ impl ScanJobService {
                     break;
                 };
                 let mut confirmed_missing_paths = Vec::with_capacity(missing_paths.len());
+                let mut paths_to_stat = Vec::with_capacity(missing_paths.len());
                 for relative_path in &missing_paths {
                     if is_ignored_extra_relative_file(library_kind, relative_path) {
                         confirmed_missing_paths.push(relative_path.clone());
-                        continue;
+                    } else {
+                        paths_to_stat.push((
+                            relative_path.clone(),
+                            Path::new(&root.canonical_path).join(relative_path),
+                        ));
                     }
-                    let path = Path::new(&root.canonical_path).join(relative_path);
-                    match fs::metadata(&path).await {
-                        Ok(metadata) if metadata.is_file() => {}
-                        Ok(_) => confirmed_missing_paths.push(relative_path.clone()),
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                            confirmed_missing_paths.push(relative_path.clone());
+                }
+                if !paths_to_stat.is_empty() {
+                    let stat_missing = tokio::task::spawn_blocking(move || {
+                        let mut missing = Vec::new();
+                        for (relative_path, path) in paths_to_stat {
+                            match std::fs::metadata(&path) {
+                                Ok(metadata) if metadata.is_file() => {}
+                                Ok(_) => missing.push(relative_path),
+                                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                                    missing.push(relative_path);
+                                }
+                                Err(_) => {
+                                    // An inaccessible path is unknown, not proof that the media
+                                    // was deleted. Leave it for a later reconciliation attempt.
+                                }
+                            }
                         }
-                        Err(_) => {
-                            // An inaccessible path is unknown, not proof that the media
-                            // was deleted. Leave it for a later reconciliation attempt.
-                        }
-                    }
+                        missing
+                    })
+                    .await
+                    .map_err(|source| {
+                        ScanJobError::Scanner(ScannerError::Io {
+                            path: PathBuf::from(&root.canonical_path),
+                            source: std::io::Error::other(source.to_string()),
+                        })
+                    })?;
+                    confirmed_missing_paths.extend(stat_missing);
                 }
                 let removed_media_paths = confirmed_missing_paths
                     .iter()
@@ -1433,15 +1591,22 @@ impl ScanJobService {
                 concurrency,
             )
             .await?;
+        let path_exists = batch_stat_reconciliation_entries(roots, batch, &quick_results).await?;
         let context = MovieReconciliationFileBatchContext {
             job,
             roots,
             batch,
             cancellation,
         };
-        for index in 0..batch.len() {
+        for (index, &exists) in path_exists.iter().enumerate().take(batch.len()) {
             if let Some(report) = self
-                .process_movie_reconciliation_entry(&context, &mut quick_results, &mut state, index)
+                .process_movie_reconciliation_entry(
+                    &context,
+                    &mut quick_results,
+                    exists,
+                    &mut state,
+                    index,
+                )
                 .await?
             {
                 return Ok(report);
@@ -1483,6 +1648,7 @@ impl ScanJobService {
         &self,
         context: &MovieReconciliationFileBatchContext<'_>,
         quick_results: &mut [Option<(String, ScanReport)>],
+        prechecked_exists: Option<bool>,
         state: &mut MovieReconciliationFileBatchState,
         index: usize,
     ) -> Result<Option<ScanBatchReport>, ScanJobError> {
@@ -1513,7 +1679,40 @@ impl ScanJobService {
             return Ok(None);
         }
         let path = Path::new(&root.canonical_path).join(&entry.relative_path);
-        if fs::metadata(&path).await.is_err() {
+        let is_media = is_supported_movie_file(&path);
+        if is_media && let Some((entry_id, quick_report)) = quick_results[index].take() {
+            let existing_entries = state
+                .existing_entries_by_root
+                .get(&root.id)
+                .ok_or(ScanJobError::LibraryNotFound)?;
+            state
+                .quick_seen_entry_ids
+                .entry(root.id.clone())
+                .or_default()
+                .push(entry_id);
+            if existing_entries
+                .get(&entry.relative_path)
+                .is_some_and(|existing| existing.last_seen_generation == job.generation)
+            {
+                state
+                    .changed_paths_by_root
+                    .entry(root.id.clone())
+                    .or_default()
+                    .push(entry.relative_path.clone());
+            }
+            state.next_count = state.next_count.saturating_add(1);
+            state.processed = state.processed.saturating_add(1);
+            state.completed_entries.push((index, entry.clone()));
+            state.created_items = state
+                .created_items
+                .saturating_add(quick_report.created_items);
+            return Ok(None);
+        }
+        let exists = match prechecked_exists {
+            Some(exists) => exists,
+            None => fs::metadata(&path).await.is_ok(),
+        };
+        if !exists {
             let root_is_available = fs::metadata(&root.canonical_path)
                 .await
                 .is_ok_and(|metadata| metadata.is_dir());
@@ -1543,7 +1742,7 @@ impl ScanJobService {
             }
             return Ok(None);
         }
-        if !is_supported_movie_file(&path) {
+        if !is_media {
             self.process_movie_reconciliation_sidecar(job, root, entry, &path, index, state)
                 .await?;
             return Ok(None);
@@ -1552,30 +1751,6 @@ impl ScanJobService {
             .existing_entries_by_root
             .get(&root.id)
             .ok_or(ScanJobError::LibraryNotFound)?;
-        if let Some((entry_id, quick_report)) = quick_results[index].take() {
-            state
-                .quick_seen_entry_ids
-                .entry(root.id.clone())
-                .or_default()
-                .push(entry_id);
-            if existing_entries
-                .get(&entry.relative_path)
-                .is_some_and(|existing| existing.last_seen_generation == job.generation)
-            {
-                state
-                    .changed_paths_by_root
-                    .entry(root.id.clone())
-                    .or_default()
-                    .push(entry.relative_path.clone());
-            }
-            state.next_count = state.next_count.saturating_add(1);
-            state.processed = state.processed.saturating_add(1);
-            state.completed_entries.push((index, entry.clone()));
-            state.created_items = state
-                .created_items
-                .saturating_add(quick_report.created_items);
-            return Ok(None);
-        }
         if existing_entries.contains_key(&entry.relative_path) {
             state
                 .changed_paths_by_root

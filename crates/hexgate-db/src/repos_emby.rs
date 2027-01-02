@@ -8,7 +8,7 @@ use hexgate_core::{HexError, Result};
 use sqlx::{QueryBuilder, Sqlite};
 
 use crate::models::*;
-use crate::repos::{Store, db_err, now_iso};
+use crate::repos::{Store, db_err, normalize_utc_rfc3339, now_iso};
 use crate::{parse_compat_timestamp, with_busy_retry};
 
 const DEFAULT_PLAYBACK_STAT_TTL_SECS: i64 = 15 * 60;
@@ -529,13 +529,11 @@ impl Store {
             let date_str = date_str.clone();
             async move {
                 let mut tx = self.begin_immediate().await?;
-                sqlx::query(
-                    "DELETE FROM playback_stat_dedupes WHERE datetime(expires_at) <= datetime(?)",
-                )
-                .bind(&now_str)
-                .execute(&mut *tx)
-                .await
-                .map_err(db_err)?;
+                sqlx::query("DELETE FROM playback_stat_dedupes WHERE expires_at <= ?")
+                    .bind(&now_str)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
 
                 let mut already_recorded = false;
                 if !keys.is_empty() {
@@ -546,9 +544,8 @@ impl Store {
                     for k in &keys {
                         sep.push_bind(k.as_str());
                     }
-                    sep.push_unseparated(") AND datetime(expires_at) > datetime(");
+                    sep.push_unseparated(") AND expires_at > ");
                     qb.push_bind(now_str.as_str());
-                    qb.push(")");
 
                     let existing: Vec<(String,)> = qb
                         .build_query_as()
@@ -1254,37 +1251,122 @@ impl Store {
         if season_number <= 0 || episode_number <= 0 {
             return Ok(None);
         }
-        let clean_keys: Vec<&str> = series_keys
-            .iter()
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .collect();
+        let mut seen = BTreeSet::new();
+        let mut clean_keys: Vec<&str> = Vec::with_capacity(series_keys.len());
+        for raw in series_keys {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed) {
+                clean_keys.push(trimmed);
+            }
+        }
         if clean_keys.is_empty() && tmdb_id <= 0 {
             return Ok(None);
         }
-        let marks = self.list_season_intro_marks().await?;
-        let mut best: Option<MediaSeasonIntroMarkRow> = None;
-        for m in marks {
-            if m.season_number != season_number || m.from_episode > episode_number {
-                continue;
-            }
-            let matched = (tmdb_id > 0 && m.tmdb_id == tmdb_id)
-                || clean_keys.iter().any(|k| *k == m.series_key);
-            if !matched {
-                continue;
-            }
-            let replace = match &best {
-                None => true,
-                Some(b) => {
-                    m.from_episode > b.from_episode
-                        || (m.from_episode == b.from_episode && m.updated_at > b.updated_at)
-                }
-            };
-            if replace {
-                best = Some(m);
+        let mut qb = QueryBuilder::<Sqlite>::new(
+            "SELECT * FROM media_season_intro_marks WHERE season_number = ",
+        );
+        qb.push_bind(season_number);
+        qb.push(" AND from_episode <= ");
+        qb.push_bind(episode_number);
+        qb.push(" AND (");
+        if tmdb_id > 0 {
+            qb.push("tmdb_id = ");
+            qb.push_bind(tmdb_id);
+            if !clean_keys.is_empty() {
+                qb.push(" OR ");
             }
         }
-        Ok(best)
+        if !clean_keys.is_empty() {
+            qb.push("series_key IN (");
+            let mut sep = qb.separated(", ");
+            for key in &clean_keys {
+                sep.push_bind(*key);
+            }
+            sep.push_unseparated(")");
+        }
+        qb.push(") ORDER BY from_episode DESC, updated_at DESC LIMIT 1");
+        qb.build_query_as()
+            .fetch_optional(self.pool())
+            .await
+            .map_err(db_err)
+    }
+
+    // -------------------------------------------------------------------------
+    // Emby User Accounts & Groups Batch Lookups (Wave-2 Host API Support)
+    // -------------------------------------------------------------------------
+
+    pub async fn get_emby_users_by_ids(
+        &self,
+        user_ids: &[String],
+    ) -> Result<HashMap<String, EmbyUserAccountRow>> {
+        let mut out = HashMap::new();
+        let mut seen = BTreeSet::new();
+        let mut unique: Vec<&str> = Vec::with_capacity(user_ids.len());
+        for raw in user_ids {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed) {
+                unique.push(trimmed);
+            }
+        }
+        if unique.is_empty() {
+            return Ok(out);
+        }
+        for chunk in unique.chunks(400) {
+            let mut qb = QueryBuilder::<Sqlite>::new(
+                "SELECT * FROM emby_user_accounts WHERE emby_user_id IN (",
+            );
+            let mut sep = qb.separated(", ");
+            for uid in chunk {
+                sep.push_bind(*uid);
+            }
+            sep.push_unseparated(")");
+            let rows: Vec<EmbyUserAccountRow> = qb
+                .build_query_as()
+                .fetch_all(self.pool())
+                .await
+                .map_err(db_err)?;
+            for row in rows {
+                out.insert(row.emby_user_id.clone(), row);
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn primary_group_ids_for_users(
+        &self,
+        user_ids: &[String],
+    ) -> Result<HashMap<String, String>> {
+        let mut out = HashMap::new();
+        let mut seen = BTreeSet::new();
+        let mut unique: Vec<&str> = Vec::with_capacity(user_ids.len());
+        for raw in user_ids {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed) {
+                unique.push(trimmed);
+            }
+        }
+        if unique.is_empty() {
+            return Ok(out);
+        }
+        for chunk in unique.chunks(400) {
+            let mut qb = QueryBuilder::<Sqlite>::new(
+                "SELECT user_id, group_id FROM emby_user_group_members WHERE user_id IN (",
+            );
+            let mut sep = qb.separated(", ");
+            for uid in chunk {
+                sep.push_bind(*uid);
+            }
+            sep.push_unseparated(") ORDER BY user_id ASC, created_at ASC, group_id ASC");
+            let rows: Vec<(String, String)> = qb
+                .build_query_as()
+                .fetch_all(self.pool())
+                .await
+                .map_err(db_err)?;
+            for (uid, gid) in rows {
+                out.entry(uid).or_insert(gid);
+            }
+        }
+        Ok(out)
     }
 
     // --- Segment Source Circuit Breaker State ---
@@ -1545,7 +1627,7 @@ impl Store {
         let next_retry = if job.next_retry_at.trim().is_empty() {
             now.clone()
         } else {
-            job.next_retry_at.clone()
+            normalize_utc_rfc3339(&job.next_retry_at)
         };
         let status = if job.status.trim().is_empty() {
             "pending"
@@ -1752,7 +1834,7 @@ impl Store {
             let mut tx = self.begin_immediate().await?;
             let candidate: Option<SegmentBackfillQueueRow> = sqlx::query_as(
                 r#"SELECT * FROM segment_backfill_queue
-                   WHERE status = 'pending' AND datetime(next_retry_at) <= datetime(?)
+                   WHERE status = 'pending' AND next_retry_at <= ?
                    ORDER BY priority DESC, updated_at ASC
                    LIMIT 1"#,
             )
@@ -1793,12 +1875,13 @@ impl Store {
     ) -> Result<()> {
         let now = now_iso();
         if let Some(retry) = next_retry_at.map(str::trim).filter(|s| !s.is_empty()) {
+            let norm_retry = normalize_utc_rfc3339(retry);
             sqlx::query(
                 "UPDATE segment_backfill_queue SET status = ?, last_error = ?, next_retry_at = ?, updated_at = ? WHERE item_id = ?",
             )
             .bind(status)
             .bind(last_error)
-            .bind(retry)
+            .bind(&norm_retry)
             .bind(&now)
             .bind(item_id.trim())
             .execute(self.pool())

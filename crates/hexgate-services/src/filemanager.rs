@@ -1312,7 +1312,15 @@ impl FileManagerService {
     pub async fn search(&self, storage: &str, path: &str, query: &str) -> Result<Vec<VfsFile>> {
         let q = query.trim().to_ascii_lowercase();
         if let Some(root_name) = storage.trim().strip_prefix("local:") {
-            let entries = self.local.list(root_name, path, query)?;
+            let local = self.local.clone();
+            let root_owned = root_name.to_owned();
+            let path_owned = path.to_owned();
+            let query_owned = query.to_owned();
+            let entries = tokio::task::spawn_blocking(move || {
+                local.list(&root_owned, &path_owned, &query_owned)
+            })
+            .await
+            .map_err(|e| HexError::Other(format!("local list join error: {e}")))??;
             return Ok(entries
                 .into_iter()
                 .map(|e| VfsFile {
@@ -1338,7 +1346,8 @@ impl FileManagerService {
             .collect())
     }
 
-    /// Cross-driver `?query=` search across all registered cloud drivers and configured local roots.
+    /// Cross-driver `?query=` search across all registered cloud drivers (concurrent fan-out,
+    /// capped at 4) and configured local roots (offloaded to `spawn_blocking`).
     pub async fn search_all_drivers(
         &self,
         query: &str,
@@ -1349,39 +1358,57 @@ impl FileManagerService {
             return Ok(Vec::new());
         }
         let cap = limit_per_driver.clamp(1, 200);
-        let mut hits = Vec::new();
+        let summaries = self.drivers.list();
+        let mut hits: Vec<CrossDriverSearchHit> = futures_util::stream::iter(summaries)
+            .map(|summary| async move {
+                let mut driver_hits = Vec::new();
+                if let Ok(entries) = self.search(&summary.name, "/", q).await {
+                    let kind = format!("{:?}", summary.kind).to_ascii_lowercase();
+                    for entry in entries.into_iter().take(cap) {
+                        driver_hits.push(CrossDriverSearchHit {
+                            storage: summary.name.clone(),
+                            kind: kind.clone(),
+                            entry,
+                        });
+                    }
+                }
+                driver_hits
+            })
+            .buffer_unordered(4)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
 
-        for summary in self.drivers.list() {
-            if let Ok(entries) = self.search(&summary.name, "/", q).await {
-                for entry in entries.into_iter().take(cap) {
-                    hits.push(CrossDriverSearchHit {
-                        storage: summary.name.clone(),
-                        kind: format!("{:?}", summary.kind).to_ascii_lowercase(),
-                        entry,
-                    });
+        let local = self.local.clone();
+        let q_owned = q.to_owned();
+        let local_hits = tokio::task::spawn_blocking(move || {
+            let mut out = Vec::new();
+            for root in local.roots() {
+                if let Ok(entries) = local.list(&root.name, "", &q_owned) {
+                    for e in entries.into_iter().take(cap) {
+                        out.push(CrossDriverSearchHit {
+                            storage: format!("local:{}", root.name),
+                            kind: "local".into(),
+                            entry: VfsFile {
+                                id: e.path.clone(),
+                                name: e.name,
+                                path: e.path,
+                                size: e.size as i64,
+                                is_dir: e.is_dir,
+                                modified_at: chrono::DateTime::from_timestamp(e.modified_at, 0),
+                                ..Default::default()
+                            },
+                        });
+                    }
                 }
             }
-        }
-
-        for root in self.local.roots() {
-            if let Ok(entries) = self.local.list(&root.name, "", q) {
-                for e in entries.into_iter().take(cap) {
-                    hits.push(CrossDriverSearchHit {
-                        storage: format!("local:{}", root.name),
-                        kind: "local".into(),
-                        entry: VfsFile {
-                            id: e.path.clone(),
-                            name: e.name,
-                            path: e.path,
-                            size: e.size as i64,
-                            is_dir: e.is_dir,
-                            modified_at: chrono::DateTime::from_timestamp(e.modified_at, 0),
-                            ..Default::default()
-                        },
-                    });
-                }
-            }
-        }
+            out
+        })
+        .await
+        .map_err(|e| HexError::Other(format!("local search join error: {e}")))?;
+        hits.extend(local_hits);
 
         Ok(hits)
     }

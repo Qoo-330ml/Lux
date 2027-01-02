@@ -6,7 +6,6 @@ import { useToast } from "@/lib/toast"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import PluginSandboxFrame from "@/components/PluginSandboxFrame"
 import SlidePanel from "@/components/SlidePanel"
 import {
   defaultConfig as defaultHexPoolConfig,
@@ -14,22 +13,12 @@ import {
   type HexPoolStatus,
   type HexPoolTab,
 } from "@/pages/hexpool/hexPoolTypes"
-import {
-  PTPolicyDrawer,
-  PTSiteCatalogModal,
-  type PTPolicyDrawerTab,
-} from "./PTManagementPanel"
-import CustomSiteAdapterDialog, { type CustomPTAdapterView } from "./CustomSiteAdapterDialog"
-import {
-  DiagnoseResultDialog,
-  EngineStatusDialog,
-  TGHistoryIndexDialog,
-} from "./SourceAuxDialogs"
+import type { PTPolicyDrawerTab } from "./PTManagementPanel"
+import type { CustomPTAdapterView } from "./CustomSiteAdapterDialog"
 import { usePTManagement } from "./usePTManagement"
 import { useTGHistoryIndex } from "./useTGHistoryIndex"
 import UnifiedSourcesCard, { type UnifiedSourceItem } from "./UnifiedSourcesCard"
 import SourceIcon from "./SourceIcon"
-import SourceInstanceEditorDrawer from "./SourceInstanceEditorDrawer"
 import {
   buildCreateDraft,
   buildCustomAdapterDraft,
@@ -49,6 +38,14 @@ import type {
 } from "./types"
 
 const HexPoolPage = lazy(() => import("@/pages/HexPool"))
+const PluginSandboxFrame = lazy(() => import("@/components/PluginSandboxFrame"))
+const PTPolicyDrawer = lazy(() => import("./PTManagementPanel").then(m => ({ default: m.PTPolicyDrawer })))
+const PTSiteCatalogModal = lazy(() => import("./PTManagementPanel").then(m => ({ default: m.PTSiteCatalogModal })))
+const CustomSiteAdapterDialog = lazy(() => import("./CustomSiteAdapterDialog"))
+const DiagnoseResultDialog = lazy(() => import("./SourceAuxDialogs").then(m => ({ default: m.DiagnoseResultDialog })))
+const EngineStatusDialog = lazy(() => import("./SourceAuxDialogs").then(m => ({ default: m.EngineStatusDialog })))
+const TGHistoryIndexDialog = lazy(() => import("./SourceAuxDialogs").then(m => ({ default: m.TGHistoryIndexDialog })))
+const SourceInstanceEditorDrawer = lazy(() => import("./SourceInstanceEditorDrawer"))
 
 type Props = {
   tabBar?: ReactNode
@@ -914,106 +911,136 @@ export default function SourcePluginsPanel({
       </SlidePanel>
 
       {/* Engine Status & Diagnose Modals */}
-      <EngineStatusDialog
-        open={engineModalOpen}
-        onOpenChange={setEngineModalOpen}
-        plugins={plugins}
-        loading={loading}
-        onRefresh={() => void loadSources()}
-        getTypeMeta={type => sourceTypeMeta(type, pluginById.get(type.toLowerCase())?.manifest)}
-      />
+      {engineModalOpen && (
+        <Suspense fallback={null}>
+          <EngineStatusDialog
+            open={engineModalOpen}
+            onOpenChange={setEngineModalOpen}
+            plugins={plugins}
+            loading={loading}
+            onRefresh={() => void loadSources()}
+            getTypeMeta={type => sourceTypeMeta(type, pluginById.get(type.toLowerCase())?.manifest)}
+          />
+        </Suspense>
+      )}
 
-      <DiagnoseResultDialog result={diagResult} onClose={() => setDiagResult(null)} />
+      {diagResult && (
+        <Suspense fallback={null}>
+          <DiagnoseResultDialog result={diagResult} onClose={() => setDiagResult(null)} />
+        </Suspense>
+      )}
 
       {/* PT Built-in Catalog Modal & Slide-over Policy Drawer */}
-      <PTSiteCatalogModal
-        open={ptCatalogOpen}
-        onOpenChange={setPtCatalogOpen}
-        sites={ptState.sites}
-        siteConfigDir={ptState.siteConfigDir}
-        loading={ptState.catalogLoading}
-        onRefresh={() => void ptState.loadCatalog()}
-        onSelectSitePreset={handleSelectPTSitePreset}
-        onOpenPolicyDrawer={() => openPTPolicyDrawer("policy")}
-        onOpenCustomAdapters={() => setCustomAdapterOpen(true)}
-      />
+      {ptCatalogOpen && (
+        <Suspense fallback={null}>
+          <PTSiteCatalogModal
+            open={ptCatalogOpen}
+            onOpenChange={setPtCatalogOpen}
+            sites={ptState.sites}
+            siteConfigDir={ptState.siteConfigDir}
+            loading={ptState.catalogLoading}
+            onRefresh={() => void ptState.loadCatalog()}
+            onSelectSitePreset={handleSelectPTSitePreset}
+            onOpenPolicyDrawer={() => openPTPolicyDrawer("policy")}
+            onOpenCustomAdapters={() => setCustomAdapterOpen(true)}
+          />
+        </Suspense>
+      )}
 
-      <PTPolicyDrawer
-        open={ptPolicyDrawerOpen}
-        onClose={() => setPtPolicyDrawerOpen(false)}
-        ptState={ptState}
-        initialTab={ptPolicyInitialTab}
-        onOpenCustomAdapters={() => setCustomAdapterOpen(true)}
-        onSynced={() => {
-          void loadSources()
-          onChanged?.()
-        }}
-      />
+      {ptPolicyDrawerOpen && (
+        <Suspense fallback={null}>
+          <PTPolicyDrawer
+            open={ptPolicyDrawerOpen}
+            onClose={() => setPtPolicyDrawerOpen(false)}
+            ptState={ptState}
+            initialTab={ptPolicyInitialTab}
+            onOpenCustomAdapters={() => setCustomAdapterOpen(true)}
+            onSynced={() => {
+              void loadSources()
+              onChanged?.()
+            }}
+          />
+        </Suspense>
+      )}
 
-      <CustomSiteAdapterDialog
-        open={customAdapterOpen}
-        onOpenChange={setCustomAdapterOpen}
-        onCreateInstanceFromAdapter={handleCreateInstanceFromAdapter}
-      />
+      {customAdapterOpen && (
+        <Suspense fallback={null}>
+          <CustomSiteAdapterDialog
+            open={customAdapterOpen}
+            onOpenChange={setCustomAdapterOpen}
+            onCreateInstanceFromAdapter={handleCreateInstanceFromAdapter}
+          />
+        </Suspense>
+      )}
 
       {/* Plugin Sandbox UI Dialog */}
-      <Dialog open={Boolean(sandboxTarget)} onOpenChange={open => { if (!open) setSandboxTarget(null) }}>
-        <DialogContent
-          hideClose
-          className="w-[95vw] max-w-none overflow-hidden border-0 bg-transparent p-0 shadow-none"
-          style={{ maxWidth: sandboxTarget?.manifest.ui_entry?.width || "56rem" }}
-        >
-          {sandboxTarget && (
-            <PluginSandboxFrame
-              pluginId={sandboxTarget.pluginId}
-              instanceId={sandboxTarget.instanceId}
-              manifest={sandboxTarget.manifest}
-              title={sandboxTarget.title}
-              onClose={() => setSandboxTarget(null)}
-              onConfigSaved={() => {
-                void loadSources()
-                onChanged?.()
-              }}
-              onDataChanged={() => {
-                onChanged?.()
-              }}
-            />
-          )}
-        </DialogContent>
-      </Dialog>
+      {sandboxTarget && (
+        <Dialog open={Boolean(sandboxTarget)} onOpenChange={open => { if (!open) setSandboxTarget(null) }}>
+          <DialogContent
+            hideClose
+            className="w-[95vw] max-w-none overflow-hidden border-0 bg-transparent p-0 shadow-none"
+            style={{ maxWidth: sandboxTarget.manifest.ui_entry?.width || "56rem" }}
+          >
+            <Suspense fallback={null}>
+              <PluginSandboxFrame
+                pluginId={sandboxTarget.pluginId}
+                instanceId={sandboxTarget.instanceId}
+                manifest={sandboxTarget.manifest}
+                title={sandboxTarget.title}
+                onClose={() => setSandboxTarget(null)}
+                onConfigSaved={() => {
+                  void loadSources()
+                  onChanged?.()
+                }}
+                onDataChanged={() => {
+                  onChanged?.()
+                }}
+              />
+            </Suspense>
+          </DialogContent>
+        </Dialog>
+      )}
 
       {/* Create / Edit Source Instance Drawer */}
-      <SourceInstanceEditorDrawer
-        draft={editorDraft}
-        copiedRSSKey={copiedRSSKey}
-        onCopyRSSLink={(key, url) => void copyRSSLink(key, url)}
-        onClose={() => setEditorDraft(null)}
-        onSaved={handleAfterMutation}
-        onDeleted={handleAfterMutation}
-        onCatalogRefresh={() => {
-          void loadSources()
-          setPtCatalogRefreshKey(k => k + 1)
-        }}
-      />
+      {editorDraft && (
+        <Suspense fallback={null}>
+          <SourceInstanceEditorDrawer
+            draft={editorDraft}
+            copiedRSSKey={copiedRSSKey}
+            onCopyRSSLink={(key, url) => void copyRSSLink(key, url)}
+            onClose={() => setEditorDraft(null)}
+            onSaved={handleAfterMutation}
+            onDeleted={handleAfterMutation}
+            onCatalogRefresh={() => {
+              void loadSources()
+              setPtCatalogRefreshKey(k => k + 1)
+            }}
+          />
+        </Suspense>
+      )}
 
       {/* Local History Index & Backfill Manager Dialog */}
-      <TGHistoryIndexDialog
-        target={history.target}
-        loading={history.loading}
-        busy={history.busy}
-        syncing={history.syncing}
-        data={history.data}
-        backfillPages={history.backfillPages}
-        backfillReset={history.backfillReset}
-        onChangePages={history.setBackfillPages}
-        onChangeReset={history.setBackfillReset}
-        onStartBackfill={() => void history.startBackfill()}
-        onStopBackfill={() => void history.stopBackfill()}
-        onSyncLatest={() => void history.syncLatest()}
-        onRefresh={history.refresh}
-        onClear={() => void history.clearIndex()}
-        onClose={history.closeDialog}
-      />
+      {history.target && (
+        <Suspense fallback={null}>
+          <TGHistoryIndexDialog
+            target={history.target}
+            loading={history.loading}
+            busy={history.busy}
+            syncing={history.syncing}
+            data={history.data}
+            backfillPages={history.backfillPages}
+            backfillReset={history.backfillReset}
+            onChangePages={history.setBackfillPages}
+            onChangeReset={history.setBackfillReset}
+            onStartBackfill={() => void history.startBackfill()}
+            onStopBackfill={() => void history.stopBackfill()}
+            onSyncLatest={() => void history.syncLatest()}
+            onRefresh={history.refresh}
+            onClear={() => void history.clearIndex()}
+            onClose={history.closeDialog}
+          />
+        </Suspense>
+      )}
     </div>
   )
 }

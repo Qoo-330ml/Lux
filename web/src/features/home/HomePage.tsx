@@ -1,10 +1,11 @@
 import { ChevronRight } from "lucide-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
-import { useCallback, useEffect, useMemo, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { HorizontalScrollRail } from "../../components/layout/HorizontalScrollRail";
 import { api } from "../../lib/api/client";
 import { queryKeys, queryRefreshIntervals } from "../../lib/api/query-keys";
+import { HOME_LIBRARY_IDS_STORAGE_PREFIX } from "../../lib/api/session";
 import { GLOBAL_COLLECTION_LIBRARY_ID } from "../../lib/api/types";
 import type { Library, LuxUser, MediaItem, PageResponse } from "../../lib/api/types";
 import { readAccountSettings } from "../account/account-settings";
@@ -32,6 +33,35 @@ import { LuxButton } from "../../components/ui";
 
 const EMPTY_LIBRARIES: Library[] = [];
 const EMPTY_MEDIA_ITEMS: MediaItem[] = [];
+const EMPTY_LIBRARY_IDS: string[] = [];
+
+function readCachedHomeLibraryIds(userId: string): string[] {
+  if (typeof window === "undefined") return EMPTY_LIBRARY_IDS;
+  try {
+    const raw = window.sessionStorage.getItem(`${HOME_LIBRARY_IDS_STORAGE_PREFIX}${encodeURIComponent(userId)}`);
+    if (!raw) return EMPTY_LIBRARY_IDS;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return EMPTY_LIBRARY_IDS;
+    const ids = parsed.filter((id): id is string => typeof id === "string" && id.length > 0);
+    return ids.length ? ids : EMPTY_LIBRARY_IDS;
+  } catch {
+    return EMPTY_LIBRARY_IDS;
+  }
+}
+
+function writeCachedHomeLibraryIds(userId: string, ids: readonly string[]) {
+  if (typeof window === "undefined") return;
+  try {
+    const key = `${HOME_LIBRARY_IDS_STORAGE_PREFIX}${encodeURIComponent(userId)}`;
+    if (!ids.length) {
+      window.sessionStorage.removeItem(key);
+      return;
+    }
+    window.sessionStorage.setItem(key, JSON.stringify(ids));
+  } catch {
+    // Ignore storage quota / privacy mode errors.
+  }
+}
 
 export function HomePage({ user }: { user: LuxUser }) {
   const queryClient = useQueryClient();
@@ -52,9 +82,16 @@ export function HomePage({ user }: { user: LuxUser }) {
     refetchInterval: (query) => homeRefetchInterval(query.state.data, realtimeState),
     refetchIntervalInBackground: false,
   });
+  const cachedLibraryIds = useMemo(() => readCachedHomeLibraryIds(user.id), [user.id]);
   const librariesQuery = useQuery({
     queryKey: queryKeys.libraries,
-    queryFn: ({ signal }) => api.homeLibraries(signal),
+    queryFn: async ({ signal }) => {
+      const response = await api.homeLibraries(signal);
+      if (!signal?.aborted) {
+        writeCachedHomeLibraryIds(user.id, (response.libraries ?? EMPTY_LIBRARIES).map((library) => library.id));
+      }
+      return response;
+    },
     staleTime: 30_000,
     retry: false,
     refetchInterval: (query) => homeRefetchInterval(query.state.data, realtimeState),
@@ -69,7 +106,10 @@ export function HomePage({ user }: { user: LuxUser }) {
     refetchIntervalInBackground: false,
   });
   const libraries = librariesQuery.data?.libraries ?? EMPTY_LIBRARIES;
-  const libraryIds = useMemo(() => libraries.map((library) => library.id), [libraries]);
+  const libraryIds = useMemo(
+    () => (librariesQuery.data ? libraries.map((library) => library.id) : cachedLibraryIds),
+    [cachedLibraryIds, libraries, librariesQuery.data],
+  );
   const latestLibrariesQuery = useQuery({
     queryKey: queryKeys.homeLatestLibraries(libraryIds),
     queryFn: ({ signal }) => api.homeLibrariesLatest(libraryIds, signal),
@@ -177,18 +217,67 @@ export function HomePage({ user }: { user: LuxUser }) {
   }, [queryClient]);
 
   const theme = useDocumentTheme();
-  const [heroTint, setHeroTint] = useState<LuxRgb | undefined>(undefined);
-  const [heroTintBlend, setHeroTintBlend] = useState<HeroTintBlend | undefined>(undefined);
-  const homeTintStyle = useMemo(() => {
-    const palette = heroTintBlend
-      ? resolveInterpolatedTintPalette(heroTintBlend.from, heroTintBlend.to, heroTintBlend.progress, theme)
-      : resolveHeroTintPalette(heroTint, theme);
-    return {
-      "--lux-hero-tint-top": rgbToHex(palette.top),
-      "--lux-hero-tint-bottom": rgbToHex(palette.bottom),
-      "--lux-hero-tint-glow": rgbToHex(palette.glow),
-    } as CSSProperties;
-  }, [heroTint, heroTintBlend, theme]);
+  const themeRef = useRef(theme);
+  themeRef.current = theme;
+  const tintBgRef = useRef<HTMLDivElement>(null);
+  const heroTintRef = useRef<LuxRgb | undefined>(undefined);
+  const heroTintBlendRef = useRef<HeroTintBlend | undefined>(undefined);
+  const tintRafRef = useRef<number | null>(null);
+
+  const applyTintToDom = useCallback(() => {
+    const tintEl = tintBgRef.current;
+    if (!tintEl) return;
+    const activeBlend = heroTintBlendRef.current;
+    const activeTheme = themeRef.current;
+    const palette = activeBlend
+      ? resolveInterpolatedTintPalette(activeBlend.from, activeBlend.to, activeBlend.progress, activeTheme)
+      : resolveHeroTintPalette(heroTintRef.current, activeTheme);
+    tintEl.classList.toggle("is-dragging", Boolean(activeBlend?.dragging));
+    tintEl.style.setProperty("--lux-hero-tint-top", rgbToHex(palette.top));
+    tintEl.style.setProperty("--lux-hero-tint-bottom", rgbToHex(palette.bottom));
+    tintEl.style.setProperty("--lux-hero-tint-glow", rgbToHex(palette.glow));
+  }, []);
+
+  const scheduleTintApply = useCallback(() => {
+    if (typeof window === "undefined" || typeof window.requestAnimationFrame !== "function") {
+      applyTintToDom();
+      return;
+    }
+    if (tintRafRef.current !== null) return;
+    tintRafRef.current = window.requestAnimationFrame(() => {
+      tintRafRef.current = null;
+      applyTintToDom();
+    });
+  }, [applyTintToDom]);
+
+  useEffect(() => {
+    applyTintToDom();
+  }, [applyTintToDom, theme]);
+
+  useEffect(() => () => {
+    if (tintRafRef.current !== null && typeof window !== "undefined") {
+      window.cancelAnimationFrame(tintRafRef.current);
+      tintRafRef.current = null;
+    }
+  }, []);
+
+  const handleHeroTintChange = useCallback((nextTint: LuxRgb | undefined) => {
+    heroTintRef.current = nextTint;
+    applyTintToDom();
+  }, [applyTintToDom]);
+
+  const handleHeroTintBlendChange = useCallback((nextBlend: HeroTintBlend | undefined) => {
+    heroTintBlendRef.current = nextBlend;
+    if (!nextBlend) {
+      if (tintRafRef.current !== null && typeof window !== "undefined") {
+        window.cancelAnimationFrame(tintRafRef.current);
+        tintRafRef.current = null;
+      }
+      applyTintToDom();
+      return;
+    }
+    scheduleTintApply();
+  }, [applyTintToDom, scheduleTintApply]);
 
   const continueWatching = continueWatchingQuery.data?.items ?? EMPTY_MEDIA_ITEMS;
   const slides = useMemo(() => heroSlides({
@@ -203,14 +292,14 @@ export function HomePage({ user }: { user: LuxUser }) {
   const showEmptyHero = slides.length === 0 && !heroIsLoading &&
     carousel.isSuccess && librariesQuery.isSuccess && continueWatchingQuery.isSuccess;
   return (
-    <div className={heroTintBlend?.dragging ? "lux-home is-dragging" : "lux-home"} style={homeTintStyle}>
-      <div className="lux-home-tint-bg" aria-hidden="true" />
+    <div className="lux-home">
+      <div ref={tintBgRef} className="lux-home-tint-bg" aria-hidden="true" />
       <HeroCarousel
         items={slides}
         isLoading={heroIsLoading}
         showEmptyState={showEmptyHero}
-        onTintChange={setHeroTint}
-        onTintBlendChange={setHeroTintBlend}
+        onTintChange={handleHeroTintChange}
+        onTintBlendChange={handleHeroTintBlendChange}
       />
       {carousel.error && !carousel.data ? (
         <div className="lux-editor-error" role="status">

@@ -108,6 +108,15 @@ impl<V> ExpiringCache<V> {
             },
         );
     }
+
+    /// Removes `key` if present.
+    pub(crate) fn remove(&self, key: &[u8]) {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        entries.remove(key);
+    }
 }
 
 /// Bounded cache of parsed [`IpCidr`] values keyed by their stored rule string.
@@ -159,6 +168,40 @@ impl ParsedIpCidrCache {
         Ok(matched)
     }
 
+    /// Parses and validates every stored CIDR string in `rules` (failing closed on overflow or any
+    /// malformed rule), reusing cached parsed [`IpCidr`] entries.
+    pub(crate) fn parse_rules<'a, I>(
+        &self,
+        rules: I,
+    ) -> Result<Arc<[IpCidr]>, IpBlacklistEvaluationError>
+    where
+        I: IntoIterator<Item = &'a str>,
+    {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut parsed_list = Vec::new();
+        for rule in rules {
+            if parsed_list.len() >= MAX_ACTIVE_IP_BLACKLIST_RULES_PER_REQUEST {
+                return Err(IpBlacklistEvaluationError::TooManyRules);
+            }
+            let cidr = if let Some(cached) = entries.get(rule) {
+                *cached
+            } else {
+                let parsed = IpCidr::parse(rule)
+                    .map_err(|_| IpBlacklistEvaluationError::InvalidStoredRule)?;
+                if entries.len() >= PARSED_IP_CIDR_CACHE_MAX_ENTRIES {
+                    entries.clear();
+                }
+                entries.insert(rule.to_owned(), parsed);
+                parsed
+            };
+            parsed_list.push(cidr);
+        }
+        Ok(parsed_list.into())
+    }
+
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.entries
@@ -166,6 +209,151 @@ impl ParsedIpCidrCache {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .len()
     }
+}
+
+/// Cached rule snapshot for one `(user_id, normalized_device_id, normalized_client_name)` tuple.
+///
+/// IP allow/deny decisions are NEVER stored here: only the pre-parsed CIDR list (or fail-closed
+/// evaluation error) and the static device/client match flag are cached under `rules_epoch`. Every
+/// request still evaluates its live `client_ip` against `ip_rules`.
+pub(crate) struct CachedAccessRuleSnapshot {
+    rules_epoch: u64,
+    ip_rules: Result<Arc<[IpCidr]>, IpBlacklistEvaluationError>,
+    pub(crate) device_or_client_matched: bool,
+}
+
+impl CachedAccessRuleSnapshot {
+    pub(crate) fn ip_rules(&self) -> Result<&Arc<[IpCidr]>, IpBlacklistEvaluationError> {
+        self.ip_rules.as_ref().map_err(|err| *err)
+    }
+}
+
+/// Short-TTL (`CACHE_TTL = 5s`), `AuthCacheEpochs::rules`-gated cache of parsed access blacklist
+/// rule snapshots keyed by `(user_id, normalized_device_id, normalized_client_name)`.
+pub(crate) struct AccessRuleSnapshotCache {
+    entries: ExpiringCache<CachedAccessRuleSnapshot>,
+    parsed_cidrs: Arc<ParsedIpCidrCache>,
+}
+
+impl Default for AccessRuleSnapshotCache {
+    fn default() -> Self {
+        Self {
+            entries: ExpiringCache::default(),
+            parsed_cidrs: Arc::new(ParsedIpCidrCache::default()),
+        }
+    }
+}
+
+impl AccessRuleSnapshotCache {
+    pub(crate) fn with_parsed_cidrs(parsed_cidrs: Arc<ParsedIpCidrCache>) -> Self {
+        Self {
+            entries: ExpiringCache::default(),
+            parsed_cidrs,
+        }
+    }
+
+    pub(crate) fn lookup(
+        &self,
+        user_id: &str,
+        normalized_device_id: Option<&str>,
+        normalized_client_name: Option<&str>,
+        current_rules_epoch: u64,
+    ) -> Option<Arc<CachedAccessRuleSnapshot>> {
+        let key =
+            access_rule_snapshot_cache_key(user_id, normalized_device_id, normalized_client_name);
+        let entry = self.entries.lookup(&key, Instant::now())?;
+        let snapshot = entry.value();
+        (snapshot.rules_epoch == current_rules_epoch).then_some(snapshot)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn store_raw(
+        &self,
+        user_id: &str,
+        normalized_device_id: Option<&str>,
+        normalized_client_name: Option<&str>,
+        snapshot_rules_epoch: u64,
+        current_rules_epoch: u64,
+        raw_ip_rules: &[String],
+        device_or_client_matched: bool,
+    ) -> Arc<CachedAccessRuleSnapshot> {
+        let ip_rules = if raw_ip_rules.len() > MAX_ACTIVE_IP_BLACKLIST_RULES_PER_REQUEST {
+            Err(IpBlacklistEvaluationError::TooManyRules)
+        } else {
+            self.parsed_cidrs
+                .parse_rules(raw_ip_rules.iter().map(String::as_str))
+        };
+        let value = CachedAccessRuleSnapshot {
+            rules_epoch: snapshot_rules_epoch,
+            ip_rules,
+            device_or_client_matched,
+        };
+        if snapshot_rules_epoch == current_rules_epoch {
+            let key = access_rule_snapshot_cache_key(
+                user_id,
+                normalized_device_id,
+                normalized_client_name,
+            );
+            self.entries.store(key.clone(), value, Instant::now());
+            if let Some(entry) = self.entries.lookup(&key, Instant::now()) {
+                return entry.value();
+            }
+            // Fallback if lookup races with an immediate eviction.
+            let ip_rules = if raw_ip_rules.len() > MAX_ACTIVE_IP_BLACKLIST_RULES_PER_REQUEST {
+                Err(IpBlacklistEvaluationError::TooManyRules)
+            } else {
+                self.parsed_cidrs
+                    .parse_rules(raw_ip_rules.iter().map(String::as_str))
+            };
+            return Arc::new(CachedAccessRuleSnapshot {
+                rules_epoch: snapshot_rules_epoch,
+                ip_rules,
+                device_or_client_matched,
+            });
+        }
+        Arc::new(value)
+    }
+}
+
+fn access_rule_snapshot_cache_key(
+    user_id: &str,
+    normalized_device_id: Option<&str>,
+    normalized_client_name: Option<&str>,
+) -> Vec<u8> {
+    let dev_bytes = normalized_device_id.map(str::as_bytes);
+    let client_bytes = normalized_client_name.map(str::as_bytes);
+    let cap = 4
+        + user_id.len()
+        + 1
+        + dev_bytes.map_or(0, |b| 4 + b.len())
+        + 1
+        + client_bytes.map_or(0, |b| 4 + b.len());
+    let mut key = Vec::with_capacity(cap);
+    key.extend_from_slice(&(user_id.len() as u32).to_le_bytes());
+    key.extend_from_slice(user_id.as_bytes());
+    match dev_bytes {
+        Some(bytes) => {
+            key.push(1);
+            key.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            key.extend_from_slice(bytes);
+        }
+        None => key.push(0),
+    }
+    match client_bytes {
+        Some(bytes) => {
+            key.push(1);
+            key.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            key.extend_from_slice(bytes);
+        }
+        None => key.push(0),
+    }
+    key
+}
+
+/// Evaluates a live client address against a pre-parsed CIDR slice (normalizing IPv4-mapped IPv6).
+pub(crate) fn ip_cidrs_match_address(cidrs: &[IpCidr], address: IpAddr) -> bool {
+    let normalized = normalize_mapped_ipv4(address);
+    cidrs.iter().any(|cidr| cidr.contains(normalized))
 }
 
 #[cfg(test)]
@@ -270,5 +458,65 @@ mod tests {
             assert_eq!(cache.matches_address(ip, [cidr.as_str()]), Ok(false));
         }
         assert!(cache.len() <= PARSED_IP_CIDR_CACHE_MAX_ENTRIES);
+    }
+
+    #[test]
+    fn access_rule_snapshot_cache_gates_on_rules_epoch_and_evaluates_live_ip() {
+        let cache = super::AccessRuleSnapshotCache::default();
+        let raw_rules = vec!["192.0.2.0/24".to_owned()];
+
+        let stored = cache.store_raw(
+            "u1",
+            Some("dev-1"),
+            Some("lux web"),
+            1,
+            1,
+            &raw_rules,
+            false,
+        );
+        let hit = cache
+            .lookup("u1", Some("dev-1"), Some("lux web"), 1)
+            .expect("snapshot hit at matching rules epoch");
+        assert!(Arc::ptr_eq(&stored, &hit));
+        assert!(!hit.device_or_client_matched);
+        let cidrs = hit.ip_rules().expect("parsed cidrs");
+        assert!(super::ip_cidrs_match_address(
+            cidrs,
+            "192.0.2.99".parse().expect("ip")
+        ));
+        assert!(!super::ip_cidrs_match_address(
+            cidrs,
+            "198.51.100.10".parse().expect("ip")
+        ));
+
+        // Bumping rules epoch invalidates immediately.
+        assert!(
+            cache
+                .lookup("u1", Some("dev-1"), Some("lux web"), 2)
+                .is_none()
+        );
+
+        // Overflow and invalid rules fail closed and remain cached as errors under the epoch.
+        let invalid = cache.store_raw(
+            "u2",
+            None,
+            Some("lux web"),
+            2,
+            2,
+            &["not-a-cidr".to_owned()],
+            false,
+        );
+        assert_eq!(
+            invalid.ip_rules().err(),
+            Some(IpBlacklistEvaluationError::InvalidStoredRule)
+        );
+        let too_many: Vec<String> = (0..=MAX_ACTIVE_IP_BLACKLIST_RULES_PER_REQUEST)
+            .map(|i| format!("10.0.{}.{}/32", (i / 256) % 256, i % 256))
+            .collect();
+        let overflow = cache.store_raw("u3", None, None, 2, 2, &too_many, false);
+        assert_eq!(
+            overflow.ip_rules().err(),
+            Some(IpBlacklistEvaluationError::TooManyRules)
+        );
     }
 }

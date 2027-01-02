@@ -2,6 +2,13 @@ import type { MediaActor } from "../../lib/api/types";
 import { HorizontalScrollRail } from "../../components/layout/HorizontalScrollRail";
 import { Link } from "react-router-dom";
 
+const CAST_AVATAR_MAX_WIDTH = 240;
+
+function castAvatarUrl(url: string) {
+  if (!url || /[?&]maxWidth=/i.test(url)) return url;
+  return `${url}${url.includes("?") ? "&" : "?"}maxWidth=${CAST_AVATAR_MAX_WIDTH}`;
+}
+
 function actorInitials(name: string) {
   const trimmed = name.trim();
   if (!trimmed) return "?";
@@ -28,7 +35,7 @@ export function MediaCast({ actors }: { actors: MediaActor[] }) {
               <Link className="lux-media-cast-link" to={`/people/${encodeURIComponent(actor.id)}`} aria-label={`查看${actor.name}的人物详情`}>
                 <div className="lux-media-cast-avatar" data-tone={index % 6}>
                   {actor.imageUrl ? (
-                    <img src={actor.imageUrl} alt={`${actor.name} 头像`} loading="lazy" />
+                    <img src={castAvatarUrl(actor.imageUrl)} alt={`${actor.name} 头像`} loading="lazy" decoding="async" />
                   ) : (
                     <span className="lux-media-cast-initials" aria-hidden="true">{actorInitials(actor.name)}</span>
                   )}

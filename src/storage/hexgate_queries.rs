@@ -7,8 +7,11 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use super::*;
+
+const HEXGATE_LIBRARY_STATS_CACHE_TTL: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Debug, sqlx::FromRow)]
 struct ActivePathRow {
@@ -134,7 +137,7 @@ impl Database {
              WHERE l.is_enabled = 1
              ORDER BY l.id ASC, lr.id ASC",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(self.read_pool())
         .await
         .map_err(self.sqlx_err())
     }
@@ -177,7 +180,7 @@ impl Database {
                      LIMIT 1",
                 )
                 .bind(&tmdb_str)
-                .fetch_optional(&self.pool)
+                .fetch_optional(self.read_pool())
                 .await
                 .map_err(self.sqlx_err())?;
 
@@ -190,31 +193,47 @@ impl Database {
         }
 
         if !imdb_trimmed.is_empty() {
-            let row = self
-                .query_as::<ActivePathRow>(
-                    "SELECT lr.canonical_path AS root_path,
-                            fe.relative_path AS relative_path
-                     FROM media_item_provider_ids pid
-                     JOIN media_items mi ON mi.id = pid.media_item_id
-                     JOIN libraries l ON l.id = mi.library_id
-                     LEFT JOIN media_sources ms
-                       ON ms.item_id = mi.id
-                      AND (ms.is_default = 1 OR NOT EXISTS (
-                            SELECT 1 FROM media_sources preferred
-                            WHERE preferred.item_id = mi.id AND preferred.is_default = 1
-                          ))
-                     LEFT JOIN filesystem_entries fe
-                       ON fe.id = ms.filesystem_entry_id AND fe.is_missing = 0
-                     LEFT JOIN library_roots lr ON lr.id = fe.library_root_id
-                     WHERE pid.item_type = 'MOVIE'
-                       AND pid.provider = 'imdb'
-                       AND lower(pid.provider_id) = lower(?)
-                       AND mi.removed_at IS NULL
-                       AND l.is_enabled = 1
-                     LIMIT 1",
-                )
-                .bind(imdb_trimmed)
-                .fetch_optional(&self.pool)
+            let mut imdb_candidates = vec![imdb_trimmed.to_ascii_lowercase()];
+            let imdb_upper = imdb_trimmed.to_ascii_uppercase();
+            if imdb_upper != imdb_candidates[0] {
+                imdb_candidates.push(imdb_upper);
+            }
+            if imdb_trimmed != imdb_candidates[0]
+                && imdb_candidates
+                    .get(1)
+                    .is_none_or(|upper| upper != imdb_trimmed)
+            {
+                imdb_candidates.push(imdb_trimmed.to_owned());
+            }
+            let placeholders = sql_placeholders(imdb_candidates.len());
+            let sql = format!(
+                "SELECT lr.canonical_path AS root_path,
+                        fe.relative_path AS relative_path
+                 FROM media_item_provider_ids pid
+                 JOIN media_items mi ON mi.id = pid.media_item_id
+                 JOIN libraries l ON l.id = mi.library_id
+                 LEFT JOIN media_sources ms
+                   ON ms.item_id = mi.id
+                  AND (ms.is_default = 1 OR NOT EXISTS (
+                        SELECT 1 FROM media_sources preferred
+                        WHERE preferred.item_id = mi.id AND preferred.is_default = 1
+                      ))
+                 LEFT JOIN filesystem_entries fe
+                   ON fe.id = ms.filesystem_entry_id AND fe.is_missing = 0
+                 LEFT JOIN library_roots lr ON lr.id = fe.library_root_id
+                 WHERE pid.item_type = 'MOVIE'
+                   AND pid.provider = 'imdb'
+                   AND pid.provider_id IN ({placeholders})
+                   AND mi.removed_at IS NULL
+                   AND l.is_enabled = 1
+                 LIMIT 1"
+            );
+            let mut statement = self.query_as_dynamic::<ActivePathRow>(sqlx::AssertSqlSafe(sql));
+            for candidate in &imdb_candidates {
+                statement = statement.bind(candidate);
+            }
+            let row = statement
+                .fetch_optional(self.read_pool())
                 .await
                 .map_err(self.sqlx_err())?;
 
@@ -268,7 +287,7 @@ impl Database {
                    AND ep.removed_at IS NULL",
             )
             .bind(&tmdb_str)
-            .fetch_all(&self.pool)
+            .fetch_all(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
 
@@ -331,7 +350,11 @@ impl Database {
             for id in chunk {
                 q = q.bind(id);
             }
-            for row in q.fetch_all(&self.pool).await.map_err(self.sqlx_err())? {
+            for row in q
+                .fetch_all(self.read_pool())
+                .await
+                .map_err(self.sqlx_err())?
+            {
                 if let Ok(parsed) = row.tmdb_id_text.parse::<i64>() {
                     out.entry(parsed).or_insert(row.item_id);
                 }
@@ -382,7 +405,7 @@ impl Database {
                 movie_query = movie_query.bind(id);
             }
             for row in movie_query
-                .fetch_all(&self.pool)
+                .fetch_all(self.read_pool())
                 .await
                 .map_err(self.sqlx_err())?
             {
@@ -413,7 +436,7 @@ impl Database {
                 tv_query = tv_query.bind(id);
             }
             for row in tv_query
-                .fetch_all(&self.pool)
+                .fetch_all(self.read_pool())
                 .await
                 .map_err(self.sqlx_err())?
             {
@@ -428,24 +451,115 @@ impl Database {
 
     /// Returns aggregate counts of active movies, series, episodes, and items added in the last
     /// 7 days across enabled Lux libraries.
+    ///
+    /// Served via `catalog_items` covering indexes on `self.read_pool()` when the read model is
+    /// populated and caught up (falling back to `media_items` on `self.read_pool()` before the
+    /// first drain), and cached briefly to absorb repeated dashboard polls.
     pub(crate) async fn load_lux_library_stats(
         &self,
         cutoff_unix: i64,
     ) -> Result<StoredLuxLibraryStats, StorageError> {
-        self.query_as::<StoredLuxLibraryStats>(
-            "SELECT CAST(COALESCE(SUM(CASE WHEN mi.item_type = 'MOVIE' THEN 1 ELSE 0 END), 0) AS BIGINT) AS movies,
-                    CAST(COALESCE(SUM(CASE WHEN mi.item_type = 'SERIES' THEN 1 ELSE 0 END), 0) AS BIGINT) AS series,
-                    CAST(COALESCE(SUM(CASE WHEN mi.item_type = 'EPISODE' THEN 1 ELSE 0 END), 0) AS BIGINT) AS episodes,
-                    CAST(COALESCE(SUM(CASE WHEN mi.item_type IN ('MOVIE', 'EPISODE') AND mi.added_at >= ? THEN 1 ELSE 0 END), 0) AS BIGINT) AS added_last_7_days
-             FROM media_items mi
-             JOIN libraries l ON l.id = mi.library_id
-             WHERE mi.removed_at IS NULL
-               AND l.is_enabled = 1",
-        )
-        .bind(cutoff_unix)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(self.sqlx_err())
+        {
+            let cache = self.hexgate_library_stats_cache.lock().await;
+            if let Some(entry) = cache.as_ref()
+                && entry.computed_at.elapsed() < HEXGATE_LIBRARY_STATS_CACHE_TTL
+                && (cutoff_unix - entry.cutoff_unix).abs() <= 15
+            {
+                return Ok(entry.stats.clone());
+            }
+        }
+
+        let catalog_ready: i64 = self
+            .query_scalar(
+                "SELECT CASE
+                     WHEN EXISTS (SELECT 1 FROM catalog_items)
+                      AND NOT EXISTS (
+                          SELECT 1 FROM catalog_outbox
+                          WHERE kind = 'catalog'
+                            AND id > COALESCE(
+                                (SELECT applied_seq FROM catalog_consumers
+                                 WHERE name = 'catalog_items_incremental@1'),
+                                0
+                            )
+                      )
+                     THEN 1 ELSE 0
+                 END",
+            )
+            .fetch_one(self.read_pool())
+            .await
+            .map_err(self.sqlx_err())?;
+
+        let stats = if catalog_ready != 0 {
+            let counts_future = async {
+                self.query_as::<(String, i64)>(
+                    "SELECT ci.item_type, COUNT(*)
+                     FROM catalog_items ci
+                     JOIN libraries l ON l.id = ci.library_id AND l.is_enabled = 1
+                     WHERE ci.removed_at IS NULL
+                       AND ci.merged_into IS NULL
+                       AND ci.item_type IN ('MOVIE', 'SERIES', 'EPISODE')
+                     GROUP BY ci.item_type",
+                )
+                .fetch_all(self.read_pool())
+                .await
+                .map_err(self.sqlx_err())
+            };
+            let recent_future = async {
+                self.query_scalar::<i64>(
+                    "SELECT COUNT(*)
+                     FROM catalog_items ci
+                     JOIN libraries l ON l.id = ci.library_id AND l.is_enabled = 1
+                     WHERE ci.removed_at IS NULL
+                       AND ci.merged_into IS NULL
+                       AND ci.effective_added_at >= ?
+                       AND ci.item_type IN ('MOVIE', 'EPISODE')",
+                )
+                .bind(cutoff_unix)
+                .fetch_one(self.read_pool())
+                .await
+                .map_err(self.sqlx_err())
+            };
+            let (by_type, added_last_7_days) = tokio::try_join!(counts_future, recent_future)?;
+            let mut movies = 0_i64;
+            let mut series = 0_i64;
+            let mut episodes = 0_i64;
+            for (item_type, count) in by_type {
+                match item_type.as_str() {
+                    "MOVIE" => movies = count,
+                    "SERIES" => series = count,
+                    "EPISODE" => episodes = count,
+                    _ => {}
+                }
+            }
+            StoredLuxLibraryStats {
+                movies,
+                series,
+                episodes,
+                added_last_7_days,
+            }
+        } else {
+            self.query_as::<StoredLuxLibraryStats>(
+                "SELECT CAST(COALESCE(SUM(CASE WHEN mi.item_type = 'MOVIE' THEN 1 ELSE 0 END), 0) AS BIGINT) AS movies,
+                        CAST(COALESCE(SUM(CASE WHEN mi.item_type = 'SERIES' THEN 1 ELSE 0 END), 0) AS BIGINT) AS series,
+                        CAST(COALESCE(SUM(CASE WHEN mi.item_type = 'EPISODE' THEN 1 ELSE 0 END), 0) AS BIGINT) AS episodes,
+                        CAST(COALESCE(SUM(CASE WHEN mi.item_type IN ('MOVIE', 'EPISODE') AND mi.added_at >= ? THEN 1 ELSE 0 END), 0) AS BIGINT) AS added_last_7_days
+                 FROM media_items mi
+                 JOIN libraries l ON l.id = mi.library_id
+                 WHERE mi.removed_at IS NULL
+                   AND l.is_enabled = 1",
+            )
+            .bind(cutoff_unix)
+            .fetch_one(self.read_pool())
+            .await
+            .map_err(self.sqlx_err())?
+        };
+
+        *self.hexgate_library_stats_cache.lock().await = Some(CachedHexgateLibraryStats {
+            computed_at: Instant::now(),
+            cutoff_unix,
+            stats: stats.clone(),
+        });
+        Ok(stats)
     }
 
     /// Counts active (non-disabled, non-deleted) Lux users for dashboard stats.
@@ -453,7 +567,7 @@ impl Database {
         self.query_scalar::<i64>(
             "SELECT COUNT(*) FROM users WHERE is_disabled = 0 AND deleted_at IS NULL",
         )
-        .fetch_one(&self.pool)
+        .fetch_one(self.read_pool())
         .await
         .map_err(self.sqlx_err())
     }
@@ -495,7 +609,7 @@ impl Database {
              LIMIT 1",
         )
         .bind(current_item_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.read_pool())
         .await
         .map_err(self.sqlx_err())
     }
@@ -547,7 +661,11 @@ impl Database {
             for id in chunk {
                 query = query.bind(id);
             }
-            for row in query.fetch_all(&self.pool).await.map_err(self.sqlx_err())? {
+            for row in query
+                .fetch_all(self.read_pool())
+                .await
+                .map_err(self.sqlx_err())?
+            {
                 if let Ok(tmdb_id) = row.tmdb_id_text.parse::<i64>() {
                     out.insert(
                         tmdb_id,
@@ -597,7 +715,7 @@ impl Database {
              LIMIT 1",
         )
         .bind(item_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.read_pool())
         .await
         .map_err(self.sqlx_err())
     }
@@ -618,7 +736,7 @@ impl Database {
              ORDER BY start_position_ticks ASC, chapter_index ASC, id ASC",
         )
         .bind(media_source_id)
-        .fetch_all(&self.pool)
+        .fetch_all(self.read_pool())
         .await
         .map_err(self.sqlx_err())
     }
@@ -664,6 +782,8 @@ impl Database {
             is_forced: i64,
         }
 
+        // Intentionally uses `&self.pool` for strict read-after-write immediately following STRM
+        // ingest before cloning probe data and updating `media_sources` / `media_items`.
         let Some(target) = self
             .query_as::<TargetSourceRow>(
                 "SELECT ms.id AS source_id,
@@ -891,7 +1011,7 @@ impl Database {
              LIMIT 1",
         )
         .bind(item_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.read_pool())
         .await
         .map_err(self.sqlx_err())
     }
@@ -922,20 +1042,36 @@ impl Database {
             provider_ids_json: Option<String>,
         }
 
+        // Indexed per-library UNION using `idx_media_items_library_name_sort` and
+        // `idx_media_items_library_sortname_sort` instead of a non-indexed OR scan.
+        // Intentionally reads on `&self.pool` right before updating `media_items`.
         let rows = self
             .query_as::<CandidateRow>(
-                "SELECT mi.id, mi.provider_ids_json
-                 FROM media_items mi
-                 JOIN libraries l ON l.id = mi.library_id
-                 WHERE mi.item_type = ?
-                   AND mi.removed_at IS NULL
-                   AND l.is_enabled = 1
-                   AND (LOWER(mi.title) = ? OR LOWER(mi.sort_title) = ?)
+                "SELECT id, provider_ids_json FROM (
+                     SELECT mi.id, mi.provider_ids_json
+                     FROM libraries l
+                     JOIN media_items mi
+                       ON mi.library_id = l.id
+                      AND mi.removed_at IS NULL
+                      AND LOWER(mi.title) = ?
+                     WHERE l.is_enabled = 1
+                       AND mi.item_type = ?
+                     UNION
+                     SELECT mi.id, mi.provider_ids_json
+                     FROM libraries l
+                     JOIN media_items mi
+                       ON mi.library_id = l.id
+                      AND mi.removed_at IS NULL
+                      AND LOWER(mi.sort_title) = ?
+                     WHERE l.is_enabled = 1
+                       AND mi.item_type = ?
+                 ) AS matched_items
                  LIMIT 20",
             )
+            .bind(&needle)
             .bind(item_type)
             .bind(&needle)
-            .bind(&needle)
+            .bind(item_type)
             .fetch_all(&self.pool)
             .await
             .map_err(self.sqlx_err())?;
@@ -993,7 +1129,7 @@ impl Database {
              ORDER BY library_id ASC",
         )
         .bind(user_id)
-        .fetch_all(&self.pool)
+        .fetch_all(self.read_pool())
         .await
         .map_err(self.sqlx_err())
     }
@@ -1033,7 +1169,7 @@ impl Database {
              LIMIT 500",
         )
         .bind(cutoff)
-        .fetch_all(&self.pool)
+        .fetch_all(self.read_pool())
         .await
         .map_err(self.sqlx_err())
     }
@@ -1284,5 +1420,91 @@ mod tests {
             .await
             .expect("count active users");
         assert_eq!(active_users, 1);
+    }
+
+    #[tokio::test]
+    async fn hexgate_queries_use_catalog_items_stats_cache_and_sargable_lookups() {
+        let (_dir, db) = crate::storage::test_database().await.expect("test db");
+        let library_id = Uuid::now_v7().to_string();
+        db.query(
+            "INSERT INTO libraries (id, name, kind, is_enabled) VALUES (?, 'Movies', 'MOVIE', 1)",
+        )
+        .bind(&library_id)
+        .execute(&db.pool)
+        .await
+        .expect("insert library");
+        db.query(
+            "INSERT INTO library_roots (id, library_id, canonical_path, display_path, is_available, is_writable)
+             VALUES ('hg-root', ?, '/media/hg', '/media/hg', 1, 1)",
+        )
+        .bind(&library_id)
+        .execute(&db.pool)
+        .await
+        .expect("insert root");
+        db.query(
+            "INSERT INTO filesystem_entries (id, library_root_id, relative_path, entry_kind, size, modified_at, last_seen_generation, is_missing)
+             VALUES ('hg-fe-1', 'hg-root', 'Inception.strm', 'FILE', 100, 100, 'gen-1', 0)",
+        )
+        .execute(&db.pool)
+        .await
+        .expect("insert fe");
+        db.query(
+            "INSERT INTO media_items (id, library_id, item_type, title, sort_title, provider_ids_json, identification_status, added_at, has_available_source)
+             VALUES
+                ('hg-m-1', ?, 'MOVIE', 'Inception', 'inception', '{\"imdb\":\"tt1375666\"}', 'LOCAL_CONFIRMED', 5000, 1),
+                ('hg-s-1', ?, 'SERIES', 'Andor', 'andor', '{}', 'LOCAL_CONFIRMED', 5000, 0)",
+        )
+        .bind(&library_id)
+        .bind(&library_id)
+        .execute(&db.pool)
+        .await
+        .expect("insert media items");
+        db.query(
+            "INSERT INTO media_sources (id, item_id, source_kind, filesystem_entry_id, is_default, probe_status)
+             VALUES ('hg-ms-1', 'hg-m-1', 'STRM_URL', 'hg-fe-1', 1, 'READY')",
+        )
+        .execute(&db.pool)
+        .await
+        .expect("insert ms");
+
+        // Drain catalog_items so load_lux_library_stats uses the catalog_items covering path.
+        while db
+            .drain_catalog_items_incremental(100)
+            .await
+            .expect("drain catalog_items")
+            > 0
+        {}
+
+        // First call computes from catalog_items; second call hits short TTL cache (0 SQL queries).
+        let stats = db
+            .load_lux_library_stats(4000)
+            .await
+            .expect("load_lux_library_stats via catalog_items");
+        assert_eq!(stats.movies, 1);
+        assert_eq!(stats.series, 1);
+        assert_eq!(stats.episodes, 0);
+        assert_eq!(stats.added_last_7_days, 1);
+
+        db.reset_query_count();
+        let cached_stats = db
+            .load_lux_library_stats(4005)
+            .await
+            .expect("cached load_lux_library_stats");
+        assert_eq!(cached_stats, stats);
+        assert_eq!(db.query_count(), 0, "expected TTL cache hit");
+
+        // Sargable IMDb lookup matches case-insensitively without LOWER(pid.provider_id).
+        let found_path = db
+            .find_active_movie_path_by_provider_ids(0, "TT1375666")
+            .await
+            .expect("imdb lookup");
+        assert_eq!(found_path.as_deref(), Some("/media/hg/Inception.strm"));
+
+        // Indexed UNION organizer correction matches by title/sort_title and updates TMDB ID.
+        let updated = db
+            .apply_hexgate_organizer_correction("inception", "movie", 27205)
+            .await
+            .expect("apply correction");
+        assert_eq!(updated, vec!["hg-m-1".to_owned()]);
     }
 }

@@ -207,6 +207,9 @@ pub const HOST_QUOTA_EXCEEDED_CODE: &str = "HOST_QUOTA_EXCEEDED";
 pub const HOST_RPC_NOT_ENABLED_CODE: &str = "HOST_RPC_NOT_ENABLED";
 pub const HOST_RPC_BUSY_CODE: &str = "HOST_RPC_BUSY";
 pub const MEDIA_PROBE_CAPABILITY: &str = "media.probe";
+/// Standard RPC error code returned by a `media_probe` plugin (such as a remote metadata cache
+/// lookup plugin) to indicate a cache miss so Lux falls back to its built-in container probe.
+pub const MEDIA_PROBE_CACHE_MISS_ERROR_CODE: &str = "MEDIA_PROBE_CACHE_MISS";
 pub const IP_LOCATION_CAPABILITY: &str = "ip.location";
 pub const STRM_RESOLVE_CAPABILITY: &str = "strm.resolve";
 pub const CHAPTER_DETECT_CAPABILITY: &str = "chapters.detect";
@@ -2019,6 +2022,73 @@ impl PluginEmbyRouteResponse {
     }
 }
 
+/// Zero-allocation [`std::io::Write`] sink that counts serialized bytes and short-circuits as
+/// soon as `limit` is exceeded.
+struct LimitedCountingWriter {
+    written: usize,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl LimitedCountingWriter {
+    fn new(limit: usize) -> Self {
+        Self {
+            written: 0,
+            limit,
+            exceeded: false,
+        }
+    }
+}
+
+impl std::io::Write for LimitedCountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let Some(next) = self.written.checked_add(buf.len()) else {
+            self.exceeded = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "serialized payload exceeds byte limit",
+            ));
+        };
+        if next > self.limit {
+            self.exceeded = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "serialized payload exceeds byte limit",
+            ));
+        }
+        self.written = next;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum JsonSizeCheckError {
+    Exceeded,
+    Serialize,
+}
+
+fn check_json_encoded_size<T: Serialize + ?Sized>(
+    value: &T,
+    limit: usize,
+) -> Result<usize, JsonSizeCheckError> {
+    let mut writer = LimitedCountingWriter::new(limit);
+    match serde_json::to_writer(&mut writer, value) {
+        Ok(()) => Ok(writer.written),
+        Err(_) if writer.exceeded => Err(JsonSizeCheckError::Exceeded),
+        Err(_) => Err(JsonSizeCheckError::Serialize),
+    }
+}
+
+/// Returns `true` if `value` serializes to valid JSON within `limit` bytes without allocating a
+/// buffer for the serialized output.
+pub fn json_encoded_size_within<T: Serialize + ?Sized>(value: &T, limit: usize) -> bool {
+    check_json_encoded_size(value, limit).is_ok()
+}
+
 impl PluginMediaInfoImport {
     pub fn is_valid(&self) -> bool {
         let target = &self.target;
@@ -2045,9 +2115,7 @@ impl PluginMediaInfoImport {
                         .split(['/', '\\'])
                         .any(|component| matches!(component, "." | ".."))
             })
-            || serde_json::to_vec(self)
-                .ok()
-                .is_none_or(|bytes| bytes.len() > 256 * 1024)
+            || !json_encoded_size_within(self, 256 * 1024)
         {
             return false;
         }
@@ -2213,10 +2281,14 @@ impl LoginBackgroundRpcResult {
             return Err(LoginBackgroundRpcValidationError::InvalidProvider);
         }
 
-        let encoded = serde_json::to_vec(&value)
-            .map_err(|_| LoginBackgroundRpcValidationError::InvalidPayload)?;
-        if encoded.len() > MAX_LOGIN_BACKGROUND_RESULT_BYTES {
-            return Err(LoginBackgroundRpcValidationError::ResultTooLarge);
+        match check_json_encoded_size(&value, MAX_LOGIN_BACKGROUND_RESULT_BYTES) {
+            Ok(_) => {}
+            Err(JsonSizeCheckError::Exceeded) => {
+                return Err(LoginBackgroundRpcValidationError::ResultTooLarge);
+            }
+            Err(JsonSizeCheckError::Serialize) => {
+                return Err(LoginBackgroundRpcValidationError::InvalidPayload);
+            }
         }
         let result = serde_json::from_value::<Self>(value)
             .map_err(|_| LoginBackgroundRpcValidationError::InvalidPayload)?;
@@ -5694,5 +5766,21 @@ mod tests {
         assert_eq!(tree_req.cid, "288811");
         assert_eq!(tree_req.max_depth, Some(4));
         assert_eq!(tree_req.max_files, Some(2000));
+    }
+
+    #[test]
+    fn limited_counting_writer_checks_json_size_without_allocating_buffer() {
+        let small = json!({"k": "value"});
+        let encoded_len = serde_json::to_vec(&small).expect("encode").len();
+        assert!(super::json_encoded_size_within(&small, encoded_len));
+        assert!(!super::json_encoded_size_within(&small, encoded_len - 1));
+        assert_eq!(
+            super::check_json_encoded_size(&small, encoded_len),
+            Ok(encoded_len)
+        );
+        assert_eq!(
+            super::check_json_encoded_size(&small, encoded_len - 1),
+            Err(super::JsonSizeCheckError::Exceeded)
+        );
     }
 }

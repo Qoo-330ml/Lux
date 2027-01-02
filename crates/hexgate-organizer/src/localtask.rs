@@ -374,7 +374,11 @@ impl LocalOrganizer {
     ) -> Result<LocalOrganizeReport> {
         let mode = LocalTransferMode::parse(&task.local_mode)?;
         let src_root = PathBuf::from(task.source_path.trim());
-        if !src_root.is_dir() {
+        let src_root_check = src_root.clone();
+        let src_is_dir = tokio::task::spawn_blocking(move || src_root_check.is_dir())
+            .await
+            .map_err(|e| HexError::Other(format!("local dir check join error: {e}")))?;
+        if !src_is_dir {
             return Err(HexError::NotFound(format!(
                 "来源路径不是有效目录: {}",
                 task.source_path
@@ -486,14 +490,42 @@ impl LocalOrganizer {
         };
 
         let mut claimed_targets: HashSet<String> = HashSet::new();
-        let mut discovered_videos = Vec::new();
-        let scan_cancelled = collect_local_videos(
-            &src_root,
-            task.min_video_size_mb,
-            &custom_video_ext_set,
-            cancel_ref,
-            &mut discovered_videos,
-        )?;
+        let scan_root = src_root.clone();
+        let min_video_size_mb = task.min_video_size_mb;
+        let scan_video_exts = custom_video_ext_set.clone();
+        let scan_cancel = opts.cancel.clone();
+        let scan_snapshot_entries = snapshot_boundary_entries.clone();
+        let scan_only_paths = norm_only_paths.clone();
+        let scan_only_ids = norm_only_ids.clone();
+        let (scan_cancelled, mut discovered_videos) = tokio::task::spawn_blocking(move || {
+            let mut found: Vec<(PathBuf, i64)> = Vec::new();
+            let cancelled = collect_local_videos(
+                &scan_root,
+                min_video_size_mb,
+                &scan_video_exts,
+                scan_cancel.as_ref(),
+                &mut found,
+            )?;
+            if !cancelled {
+                if !scan_snapshot_entries.is_empty() {
+                    found.retain(|(path, _)| {
+                        matches_local_snapshot_boundary(&scan_root, path, &scan_snapshot_entries)
+                    });
+                }
+                if scan_only_paths.is_some() || scan_only_ids.is_some() {
+                    found.retain(|(path, _)| {
+                        matches_local_source_filter(
+                            path,
+                            scan_only_paths.as_ref(),
+                            scan_only_ids.as_ref(),
+                        )
+                    });
+                }
+            }
+            Result::Ok((cancelled, found))
+        })
+        .await
+        .map_err(|e| HexError::Other(format!("local video scan join error: {e}")))??;
         if scan_cancelled || is_local_cancelled(cancel_ref) {
             report.cancelled = true;
             self.events.publish(
@@ -501,18 +533,6 @@ impl LocalOrganizer {
                 serde_json::json!({ "task_name": task.name, "mode": mode.label(), "succeeded": 0 }),
             );
             return Ok(report);
-        }
-
-        if !snapshot_boundary_entries.is_empty() {
-            discovered_videos.retain(|(path, _)| {
-                matches_local_snapshot_boundary(&src_root, path, &snapshot_boundary_entries)
-            });
-        }
-
-        if selective_mode {
-            discovered_videos.retain(|(path, _)| {
-                matches_local_source_filter(path, norm_only_paths.as_ref(), norm_only_ids.as_ref())
-            });
         }
 
         if require_episode_plan_match {
@@ -1459,32 +1479,42 @@ impl LocalOrganizer {
             && opts.clean_empty_source_dirs
             && mode == LocalTransferMode::Move
         {
-            if selective_mode {
-                if let Some(ref paths) = norm_only_paths {
-                    for p_str in paths {
-                        let p = Path::new(p_str);
-                        if p.is_dir() && p != src_root {
-                            report.empty_dirs_removed += cleanup_empty_subdirs(p);
+            let clean_src_root = src_root.clone();
+            let clean_only_paths = norm_only_paths.clone();
+            let clean_snapshot_entries = snapshot_boundary_entries.clone();
+            let removed = tokio::task::spawn_blocking(move || {
+                let mut count = 0usize;
+                if selective_mode {
+                    if let Some(ref paths) = clean_only_paths {
+                        for p_str in paths {
+                            let p = Path::new(p_str);
+                            if p.is_dir() && p != clean_src_root {
+                                count += cleanup_empty_subdirs(p);
+                            }
                         }
                     }
-                }
-            } else if !snapshot_boundary_entries.is_empty() {
-                for entry in &snapshot_boundary_entries {
-                    let candidate = if Path::new(entry).is_absolute() {
-                        PathBuf::from(entry)
-                    } else {
-                        src_root.join(entry)
-                    };
-                    if candidate.is_dir() && candidate != src_root {
-                        report.empty_dirs_removed += cleanup_empty_subdirs(&candidate);
-                        if std::fs::remove_dir(&candidate).is_ok() {
-                            report.empty_dirs_removed += 1;
+                } else if !clean_snapshot_entries.is_empty() {
+                    for entry in &clean_snapshot_entries {
+                        let candidate = if Path::new(entry).is_absolute() {
+                            PathBuf::from(entry)
+                        } else {
+                            clean_src_root.join(entry)
+                        };
+                        if candidate.is_dir() && candidate != clean_src_root {
+                            count += cleanup_empty_subdirs(&candidate);
+                            if std::fs::remove_dir(&candidate).is_ok() {
+                                count += 1;
+                            }
                         }
                     }
+                } else {
+                    count = cleanup_empty_subdirs(&clean_src_root);
                 }
-            } else {
-                report.empty_dirs_removed = cleanup_empty_subdirs(&src_root);
-            }
+                count
+            })
+            .await
+            .unwrap_or(0);
+            report.empty_dirs_removed += removed;
         }
 
         if active_snapshot_id > 0 && !report.cancelled && !task.dry_run {
@@ -1733,19 +1763,23 @@ impl LocalOrganizer {
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
                 .collect();
-            let mut cur = Some(old_parent);
-            while let Some(dir) = cur {
-                if dest_roots.iter().any(|r| r == dir) {
-                    break;
+            let old_parent_owned = old_parent.to_path_buf();
+            let _ = tokio::task::spawn_blocking(move || {
+                let mut cur = Some(old_parent_owned.as_path());
+                while let Some(dir) = cur {
+                    if dest_roots.iter().any(|r| r == dir) {
+                        break;
+                    }
+                    if !dest_roots.iter().any(|r| dir.starts_with(r)) {
+                        break;
+                    }
+                    if std::fs::remove_dir(dir).is_err() {
+                        break;
+                    }
+                    cur = dir.parent();
                 }
-                if !dest_roots.iter().any(|r| dir.starts_with(r)) {
-                    break;
-                }
-                if std::fs::remove_dir(dir).is_err() {
-                    break;
-                }
-                cur = dir.parent();
-            }
+            })
+            .await;
         }
 
         let new_path_str = clean_local_path(&dest_path.to_string_lossy());

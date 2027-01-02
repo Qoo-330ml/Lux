@@ -576,7 +576,9 @@
 
 .lux-skeleton-page { min-height: 100vh; min-height: 100dvh; }
 
-.lux-skeleton-block, .lux-skeleton-row, .lux-skeleton-line { background: linear-gradient(100deg, #101014 25%, #1a1a20 50%, #101014 75%); background-size: 200% 100%; animation: lux-shimmer 1.8s ease-in-out infinite; }
+.lux-skeleton-block, .lux-skeleton-row, .lux-skeleton-line, .lux-library-page-skeleton-card { position: relative; overflow: hidden; background: #101014; }
+
+.lux-skeleton-block::after, .lux-skeleton-row::after, .lux-skeleton-line::after, .lux-library-page-skeleton-card::after { position: absolute; inset: 0; background: linear-gradient(100deg, transparent 20%, rgba(255,255,255,.06) 50%, transparent 80%); transform: translateX(-100%); animation: lux-shimmer 1.8s ease-in-out infinite; content: ""; pointer-events: none; will-change: transform; }
 
 .lux-skeleton-block { min-height: min(92vh, 920px); }
 
@@ -598,9 +600,9 @@
 
 .lux-library-page-skeleton-control { display: block; width: 130px; height: 38px; }
 
-.lux-library-page-skeleton-card { display: block; min-height: 290px; border-radius: 10px; background: linear-gradient(100deg, #101014 25%, #1a1a20 50%, #101014 75%); background-size: 200% 100%; animation: lux-shimmer 1.8s ease-in-out infinite; }
+.lux-library-page-skeleton-card { display: block; min-height: 290px; border-radius: 10px; }
 
-@keyframes lux-shimmer { to { background-position: -200% 0; } }
+@keyframes lux-shimmer { to { transform: translateX(100%); } }
 
 .lux-status-pill { padding: 6px 10px; border-radius: 999px; font-size: .7rem; }
 

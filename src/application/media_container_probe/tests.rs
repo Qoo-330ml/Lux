@@ -779,3 +779,58 @@ async fn probes_http_range_server_forwards_user_agent_and_maps_error_codes() {
 
     server_task.abort();
 }
+
+#[tokio::test]
+async fn mkv_seekhead_coalesces_adjacent_info_and_tracks_into_single_range_fetch() {
+    struct CountingMemorySource {
+        data: Vec<u8>,
+        range_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl RangeSource for CountingMemorySource {
+        async fn read_range(
+            &self,
+            start: u64,
+            len: usize,
+        ) -> Result<RangeChunk, ContainerProbeError> {
+            self.range_calls.fetch_add(1, Ordering::SeqCst);
+            let total = self.data.len() as u64;
+            if start >= total {
+                return Ok(RangeChunk {
+                    data: Vec::new(),
+                    total_size: Some(total),
+                });
+            }
+            let start_usize = start as usize;
+            let end_usize = start_usize
+                .saturating_add(len.min(MAX_SINGLE_RANGE_BYTES))
+                .min(self.data.len());
+            Ok(RangeChunk {
+                data: self.data[start_usize..end_usize].to_vec(),
+                total_size: Some(total),
+            })
+        }
+
+        fn total_size(&self) -> Option<u64> {
+            Some(self.data.len() as u64)
+        }
+
+        fn hint_extension(&self) -> Option<&str> {
+            Some("mkv")
+        }
+    }
+
+    let bytes = build_sample_mkv(true);
+    let source = CountingMemorySource {
+        data: bytes,
+        range_calls: AtomicUsize::new(0),
+    };
+    let result = probe_from_source(&source)
+        .await
+        .expect("coalesced mkv probe should succeed");
+    assert_eq!(result.duration_ticks, Some(5_400 * 10_000_000));
+    assert_eq!(result.streams.len(), 3);
+    // 1 initial head read + 1 coalesced Info+Tracks read = 2 total (down from 3).
+    assert_eq!(source.range_calls.load(Ordering::SeqCst), 2);
+}

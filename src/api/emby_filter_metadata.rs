@@ -19,7 +19,56 @@
 //! before migration 0249 carry no tag rows until that backfill has run, so an older library keeps
 //! answering an empty list until then.
 
+use serde::ser::SerializeSeq;
+
 use super::*;
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct EmbyFilterNameIdServerView<'a> {
+    name: &'a str,
+    id: &'a str,
+    server_id: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct EmbyFilterMetadataPageView<I: Serialize> {
+    items: I,
+    total_record_count: i64,
+    start_index: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct EmbyLegacyFiltersView<'a> {
+    genres: Vec<&'a str>,
+    tags: Vec<&'a str>,
+    official_ratings: Vec<&'a str>,
+    years: &'a [i32],
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct EmbyNameGuidPairView<'a> {
+    name: &'a str,
+    id: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct EmbyFilters2View<'a> {
+    genres: Vec<EmbyNameGuidPairView<'a>>,
+    tags: Vec<&'a str>,
+    official_ratings: Vec<&'a str>,
+    years: &'a [i32],
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct EmbyPrefixItemView<'a> {
+    name: &'a str,
+}
 
 /// Query of the Emby filter-panel metadata endpoints.
 ///
@@ -110,20 +159,32 @@ pub(super) async fn emby_official_ratings(
         }
         Err(CatalogError::Storage(_)) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
-    Json(json!({
-        "Items": ratings
-            .into_iter()
-            .map(|rating| {
-                json!({
-                    "Name": rating.certification_code,
-                    "Id": rating.certification_code,
-                    "ServerId": state.server_id,
-                })
-            })
-            .collect::<Vec<_>>(),
-        "TotalRecordCount": total,
-        "StartIndex": offset,
-    }))
+    struct RatingsSliceView<'a> {
+        ratings: &'a [crate::storage::StoredMediaCertification],
+        server_id: &'a str,
+    }
+    impl Serialize for RatingsSliceView<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut seq = serializer.serialize_seq(Some(self.ratings.len()))?;
+            for rating in self.ratings {
+                let view = EmbyFilterNameIdServerView {
+                    name: &rating.certification_code,
+                    id: &rating.certification_code,
+                    server_id: self.server_id,
+                };
+                seq.serialize_element(&view)?;
+            }
+            seq.end()
+        }
+    }
+    Json(EmbyFilterMetadataPageView {
+        items: RatingsSliceView {
+            ratings: &ratings,
+            server_id: &state.server_id,
+        },
+        total_record_count: total,
+        start_index: offset,
+    })
     .into_response()
 }
 
@@ -164,20 +225,32 @@ pub(super) async fn emby_tags(
         }
         Err(CatalogError::Storage(_)) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
-    Json(json!({
-        "Items": tags
-            .into_iter()
-            .map(|tag| {
-                json!({
-                    "Name": tag.name,
-                    "Id": tag.name,
-                    "ServerId": state.server_id,
-                })
-            })
-            .collect::<Vec<_>>(),
-        "TotalRecordCount": total,
-        "StartIndex": offset,
-    }))
+    struct TagsSliceView<'a> {
+        tags: &'a [crate::storage::StoredMediaFacet],
+        server_id: &'a str,
+    }
+    impl Serialize for TagsSliceView<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut seq = serializer.serialize_seq(Some(self.tags.len()))?;
+            for tag in self.tags {
+                let view = EmbyFilterNameIdServerView {
+                    name: &tag.name,
+                    id: &tag.name,
+                    server_id: self.server_id,
+                };
+                seq.serialize_element(&view)?;
+            }
+            seq.end()
+        }
+    }
+    Json(EmbyFilterMetadataPageView {
+        items: TagsSliceView {
+            tags: &tags,
+            server_id: &state.server_id,
+        },
+        total_record_count: total,
+        start_index: offset,
+    })
     .into_response()
 }
 
@@ -260,16 +333,20 @@ pub(super) async fn emby_items_filters(
         Ok(filters) => filters,
         Err(status) => return status.into_response(),
     };
-    Json(json!({
-        "Genres": filters.genres.into_iter().map(|genre| genre.name).collect::<Vec<_>>(),
-        "Tags": filters.tags.into_iter().map(|tag| tag.name).collect::<Vec<_>>(),
-        "OfficialRatings": filters
+    Json(EmbyLegacyFiltersView {
+        genres: filters
+            .genres
+            .iter()
+            .map(|genre| genre.name.as_str())
+            .collect(),
+        tags: filters.tags.iter().map(|tag| tag.name.as_str()).collect(),
+        official_ratings: filters
             .official_ratings
-            .into_iter()
-            .map(|rating| rating.certification_code)
-            .collect::<Vec<_>>(),
-        "Years": filters.years,
-    }))
+            .iter()
+            .map(|rating| rating.certification_code.as_str())
+            .collect(),
+        years: &filters.years,
+    })
     .into_response()
 }
 
@@ -283,25 +360,23 @@ pub(super) async fn emby_items_filters2(
         Ok(filters) => filters,
         Err(status) => return status.into_response(),
     };
-    Json(json!({
-        "Genres": filters
+    Json(EmbyFilters2View {
+        genres: filters
             .genres
-            .into_iter()
-            .map(|genre| {
-                json!({
-                    "Name": genre.name,
-                    "Id": emby_facet_id(Some(crate::storage::MediaFacetKind::Genre), &genre.name_key),
-                })
+            .iter()
+            .map(|genre| EmbyNameGuidPairView {
+                name: &genre.name,
+                id: emby_facet_id(Some(crate::storage::MediaFacetKind::Genre), &genre.name_key),
             })
-            .collect::<Vec<_>>(),
-        "Tags": filters.tags.into_iter().map(|tag| tag.name).collect::<Vec<_>>(),
-        "OfficialRatings": filters
+            .collect(),
+        tags: filters.tags.iter().map(|tag| tag.name.as_str()).collect(),
+        official_ratings: filters
             .official_ratings
-            .into_iter()
-            .map(|rating| rating.certification_code)
-            .collect::<Vec<_>>(),
-        "Years": filters.years,
-    }))
+            .iter()
+            .map(|rating| rating.certification_code.as_str())
+            .collect(),
+        years: &filters.years,
+    })
     .into_response()
 }
 
@@ -336,11 +411,9 @@ pub(super) async fn emby_items_prefixes(
         }
         Err(CatalogError::Storage(_)) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
-    Json(
-        prefixes
-            .into_iter()
-            .map(|prefix| json!({ "Name": prefix }))
-            .collect::<Vec<_>>(),
-    )
-    .into_response()
+    let view: Vec<EmbyPrefixItemView<'_>> = prefixes
+        .iter()
+        .map(|prefix| EmbyPrefixItemView { name: prefix })
+        .collect();
+    Json(view).into_response()
 }

@@ -196,6 +196,55 @@ pub struct EmbyHttpClient {
     stop_between_delay: Duration,
 }
 
+type CachedEmbyClientEntry = ((String, String), Arc<EmbyHttpClient>);
+
+/// Reusable cache holding a shared `Arc<EmbyHttpClient>` keyed by `(base_url, api_key)`.
+/// Avoids rebuilding `reqwest::Client` connection pools and re-probing `/emby` prefixes on
+/// every request; rebuilds automatically whenever Emby URL or API key changes.
+#[derive(Clone, Default)]
+pub struct EmbyClientCache {
+    inner: Arc<RwLock<Option<CachedEmbyClientEntry>>>,
+}
+
+impl EmbyClientCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&self) {
+        if let Ok(mut g) = self.inner.write() {
+            *g = None;
+        }
+    }
+
+    pub fn get_or_build(&self, cfg: &EmbyConfig) -> Option<Arc<EmbyHttpClient>> {
+        self.get_or_build_with(cfg, |c| c)
+    }
+
+    pub fn get_or_build_with<F>(&self, cfg: &EmbyConfig, init: F) -> Option<Arc<EmbyHttpClient>>
+    where
+        F: FnOnce(EmbyHttpClient) -> EmbyHttpClient,
+    {
+        let base_url = cfg.url.trim().trim_end_matches('/').to_owned();
+        let api_key = cfg.api_key.trim().to_owned();
+        if base_url.is_empty() || api_key.is_empty() {
+            return None;
+        }
+        let key = (base_url, api_key);
+        if let Ok(g) = self.inner.read()
+            && let Some((cached_key, client)) = g.as_ref()
+            && *cached_key == key
+        {
+            return Some(Arc::clone(client));
+        }
+        let built = Arc::new(init(EmbyHttpClient::new(&key.0, &key.1)));
+        if let Ok(mut g) = self.inner.write() {
+            *g = Some((key, Arc::clone(&built)));
+        }
+        Some(built)
+    }
+}
+
 impl EmbyHttpClient {
     pub fn new(base_url: &str, api_key: &str) -> Self {
         let http = reqwest::Client::builder()

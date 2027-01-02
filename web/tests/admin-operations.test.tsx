@@ -101,7 +101,7 @@ describe("AdminOperationsPage", () => {
     const goRunsBtn = container.querySelector<HTMLButtonElement>('button[aria-label="前往运行记录"]');
     expect(goRunsBtn).not.toBeNull();
     act(() => goRunsBtn?.click());
-    expect(container.querySelector('#runs-title')).not.toBeNull();
+    await vi.waitFor(() => expect(container.querySelector('#runs-title')).not.toBeNull());
   });
 
   it("does not show an empty default library plan as a duplicate executable task", async () => {
@@ -791,7 +791,7 @@ describe("AdminOperationsPage", () => {
     });
     expect(container.textContent).toContain("还没有注册任务");
 
-    act(() => container.querySelector<HTMLButtonElement>('button[role="tab"]:nth-child(2)')?.click());
+    await openRunsTab();
     expect(container.textContent).toContain("整库元数据匹配");
     expect(container.textContent).toContain("运行中");
     expect(container.textContent).toContain("低匹配 2 项");
@@ -827,12 +827,12 @@ describe("AdminOperationsPage", () => {
     renderPage();
 
     await act(async () => {
-      await vi.waitFor(() => expect(metadataJobs).toHaveBeenCalled());
       await vi.waitFor(() => expect(container.textContent).toContain("运行记录"));
     });
-    expect(metadataJobs.mock.calls.map(([, options]) => options?.includePending ?? false)).toEqual([false]);
+    // Inactive runtime-records queries must not fire while on the registered-tasks tab.
+    expect(metadataJobs).not.toHaveBeenCalled();
 
-    act(() => container.querySelector<HTMLButtonElement>('button[role="tab"]:nth-child(2)')?.click());
+    await openRunsTab();
     await act(async () => {
       await vi.waitFor(() =>
         expect(metadataJobs.mock.calls.map(([, options]) => options?.includePending ?? false)).toContain(true),
@@ -880,7 +880,7 @@ describe("AdminOperationsPage", () => {
     await act(async () => {
       await vi.waitFor(() => expect(container.textContent).toContain("已注册任务"));
     });
-    act(() => container.querySelector<HTMLButtonElement>('button[role="tab"]:nth-child(2)')?.click());
+    await openRunsTab();
 
     expect(container.textContent).not.toContain("部分条目处理失败");
     expect(container.textContent).not.toContain("失败原因");
@@ -938,7 +938,7 @@ describe("AdminOperationsPage", () => {
     await act(async () => {
       await vi.waitFor(() => expect(container.textContent).toContain("已注册任务"));
     });
-    act(() => container.querySelector<HTMLButtonElement>('button[role="tab"]:nth-child(2)')?.click());
+    await openRunsTab();
 
     await act(async () => {
       container.querySelector<HTMLButtonElement>('button[aria-label="查看元数据仅补全问题详情"]')?.click();
@@ -979,7 +979,7 @@ describe("AdminOperationsPage", () => {
     await act(async () => {
       await vi.waitFor(() => expect(container.textContent).toContain("已注册任务"));
     });
-    act(() => container.querySelector<HTMLButtonElement>('button[role="tab"]:nth-child(2)')?.click());
+    await openRunsTab();
     act(() => container.querySelector<HTMLButtonElement>('button[aria-label="运行记录状态"]')?.click());
     act(() => document.querySelector<HTMLButtonElement>('button[data-value="COMPLETED_WITH_ISSUES"]')?.click());
 
@@ -1016,7 +1016,7 @@ describe("AdminOperationsPage", () => {
     const oldEventsKey = ["admin", "job-events", issue.id, "previous-attempt"];
     queryClient.setQueryData(oldEventsKey, { events: ["old reason"] });
     await act(async () => { await vi.waitFor(() => expect(container.textContent).toContain("已注册任务")); });
-    act(() => container.querySelector<HTMLButtonElement>('button[role="tab"]:nth-child(2)')?.click());
+    await openRunsTab();
     expect(container.textContent).toContain("索引已完成，后处理未完成");
     expect(container.querySelector(".lux-job-icon svg.lucide-triangle-alert")).not.toBeNull();
     expect(events).not.toHaveBeenCalled();
@@ -1045,7 +1045,7 @@ describe("AdminOperationsPage", () => {
     else events.mockRejectedValue(new Error("unavailable"));
     renderPage();
     await act(async () => { await vi.waitFor(() => expect(container.textContent).toContain("已注册任务")); });
-    act(() => container.querySelector<HTMLButtonElement>('button[role="tab"]:nth-child(2)')?.click());
+    await openRunsTab();
     act(() => container.querySelector<HTMLButtonElement>('button[aria-label="查看扫描后处理原因"]')?.click());
     await act(async () => { await vi.waitFor(() => expect(container.textContent).toContain(mode === "missing" ? "未找到详细原因记录" : "原因记录读取失败")); });
     expect(container.textContent).toContain("未完成目标已保留");
@@ -1064,7 +1064,7 @@ describe("AdminOperationsPage", () => {
     vi.spyOn(api, "adminScheduledTasks").mockResolvedValue({ scheduledTasks: [], total: 0 });
     renderPage();
     await act(async () => { await vi.waitFor(() => expect(container.textContent).toContain("已注册任务")); });
-    act(() => container.querySelector<HTMLButtonElement>('button[role="tab"]:nth-child(2)')?.click());
+    await openRunsTab();
     expect(container.querySelectorAll(".lux-admin-job-row")).toHaveLength(4);
     expect(container.querySelector('button[aria-label="重试任务"]')).toBeNull();
     expect(container.querySelectorAll(".lux-job-status.status-completed-with-issues")).toHaveLength(1);
@@ -1094,7 +1094,7 @@ describe("AdminOperationsPage", () => {
     await act(async () => {
       await vi.waitFor(() => expect(container.textContent).toContain("已注册任务"));
     });
-    act(() => container.querySelector<HTMLButtonElement>('button[role="tab"]:nth-child(2)')?.click());
+    await openRunsTab();
 
     const rows = [...container.querySelectorAll<HTMLElement>(".lux-admin-job-row")];
     expect(rows).toHaveLength(2);
@@ -1123,7 +1123,7 @@ describe("AdminOperationsPage", () => {
     await act(async () => {
       await vi.waitFor(() => expect(container.textContent).toContain("已注册任务"));
     });
-    act(() => container.querySelector<HTMLButtonElement>('button[role="tab"]:nth-child(2)')?.click());
+    await openRunsTab();
     expect(container.textContent).toContain("正在发现目录");
     expect(container.querySelector<HTMLElement>(".lux-job-progress.is-indeterminate")).not.toBeNull();
     expect(container.querySelector<HTMLButtonElement>('button[aria-label="取消任务"]')).not.toBeNull();
@@ -1147,7 +1147,7 @@ describe("AdminOperationsPage", () => {
     await act(async () => {
       await vi.waitFor(() => expect(container.textContent).toContain("已注册任务"));
     });
-    act(() => container.querySelector<HTMLButtonElement>('button[role="tab"]:nth-child(2)')?.click());
+    await openRunsTab();
     expect(container.textContent).toContain("正在停止…");
     expect(container.querySelector<HTMLButtonElement>('button[aria-label="正在取消任务"]')?.disabled).toBe(true);
   });
@@ -1173,7 +1173,7 @@ describe("AdminOperationsPage", () => {
     await act(async () => {
       await vi.waitFor(() => expect(container.textContent).toContain("已注册任务"));
     });
-    act(() => container.querySelector<HTMLButtonElement>('button[role="tab"]:nth-child(2)')?.click());
+    await openRunsTab();
 
     expect(container.textContent).toContain("正在发现目录");
     expect(container.textContent).not.toContain("10 / 10");
@@ -1238,7 +1238,7 @@ describe("AdminOperationsPage", () => {
     await act(async () => {
       await vi.waitFor(() => expect(container.textContent).toContain("已注册任务"));
     });
-    act(() => container.querySelector<HTMLButtonElement>('button[role="tab"]:nth-child(2)')?.click());
+    await openRunsTab();
 
     const rows = [...container.querySelectorAll<HTMLElement>(".lux-admin-job-row")];
     const movieRow = rows.find((row) => row.textContent?.includes("电影库"));
@@ -1281,7 +1281,7 @@ describe("AdminOperationsPage", () => {
     await act(async () => {
       await vi.waitFor(() => expect(container.textContent).toContain("已注册任务"));
     });
-    act(() => container.querySelector<HTMLButtonElement>('button[role="tab"]:nth-child(2)')?.click());
+    await openRunsTab();
 
     expect(container.textContent).toContain("索引已完成，后处理进行中");
     expect(container.textContent).toContain("当前：媒体探测");
@@ -1310,7 +1310,7 @@ describe("AdminOperationsPage", () => {
     await act(async () => {
       await vi.waitFor(() => expect(container.textContent).toContain("已注册任务"));
     });
-    act(() => container.querySelector<HTMLButtonElement>('button[role="tab"]:nth-child(2)')?.click());
+    await openRunsTab();
     expect(container.textContent).toContain("STRM 媒体信息扫描");
     expect(container.textContent).toContain("STRM 媒体信息任务 · 媒体库：电影库");
     expect(container.textContent).toContain("2 / 10");
@@ -1354,7 +1354,7 @@ describe("AdminOperationsPage", () => {
     await act(async () => {
       await vi.waitFor(() => expect(container.textContent).toContain("已注册任务"));
     });
-    act(() => container.querySelector<HTMLButtonElement>('button[role="tab"]:nth-child(2)')?.click());
+    await openRunsTab();
     expect(container.querySelector<HTMLButtonElement>('button[aria-label="重试任务"]')).not.toBeNull();
     act(() => container.querySelector<HTMLButtonElement>('button[aria-label="重试任务"]')?.click());
     await act(async () => {
@@ -1398,7 +1398,7 @@ describe("AdminOperationsPage", () => {
     await act(async () => {
       await vi.waitFor(() => expect(container.textContent).toContain("已注册任务"));
     });
-    act(() => container.querySelector<HTMLButtonElement>('button[role="tab"]:nth-child(2)')?.click());
+    await openRunsTab();
     expect(container.textContent).toContain("片头片尾检测");
     expect(container.textContent).toContain("弹幕匹配");
     expect(container.textContent).toContain("1 / 4");
@@ -1870,7 +1870,7 @@ describe("AdminOperationsPage", () => {
     await act(async () => {
       await vi.waitFor(() => expect(container.textContent).toContain("已注册任务"));
     });
-    act(() => container.querySelector<HTMLButtonElement>('button[role="tab"]:nth-child(2)')?.click());
+    await openRunsTab();
 
     expect(container.querySelector(".lux-operations-runs-note")).not.toBeNull();
     expect(container.querySelector("table.lux-runs-table")).not.toBeNull();
@@ -2088,12 +2088,15 @@ describe("AdminOperationsPage", () => {
     };
 
     await act(async () => {
+      await vi.waitFor(() => expect(container.textContent).toContain("运行记录"));
+    });
+    // Switch to Runs tab so runtime-records KPIs load on demand, then filter to COMPLETED only
+    await openRunsTab();
+    await act(async () => {
       await vi.waitFor(() => expect(kpiValue("正在运行")).toBe("1"));
     });
     expect(kpiValue("失败记录")).toBe("1");
 
-    // Switch to Runs tab and filter to COMPLETED only
-    act(() => container.querySelector<HTMLButtonElement>('button[role="tab"]:nth-child(2)')?.click());
     act(() => container.querySelector<HTMLButtonElement>('button[aria-label="运行记录状态"]')?.click());
     act(() => document.querySelector<HTMLButtonElement>('button[data-value="COMPLETED"]')?.click());
 
@@ -2103,7 +2106,7 @@ describe("AdminOperationsPage", () => {
     expect(kpiValue("正在运行")).toBe("1");
     expect(kpiValue("失败记录")).toBe("1");
 
-    // Switch to Logs tab: KPI summary cards hide to give logs full height, and returning to task tabs keeps KPIs 1 and 1
+    // Switch to Logs tab: KPI summary cards hide to give logs full height, and returning to task tabs keeps cached KPIs 1 and 1
     act(() => container.querySelector<HTMLButtonElement>('button[role="tab"]:nth-child(3)')?.click());
     expect(container.querySelector(".lux-operations-summary")).toBeNull();
     act(() => container.querySelector<HTMLButtonElement>('button[role="tab"]:nth-child(1)')?.click());
@@ -2183,6 +2186,20 @@ describe("AdminOperationsPage", () => {
     expect(container.textContent).not.toContain("Cron 保存失败");
   });
 
+  async function openRunsTab() {
+    const runsTab = container.querySelector<HTMLButtonElement>('button[role="tab"]:nth-child(2)');
+    act(() => runsTab?.click());
+    await vi.waitFor(
+      async () => {
+        await act(async () => {
+          await Promise.resolve();
+        });
+        expect(container.querySelector("#runs-title")).not.toBeNull();
+      },
+      { timeout: 3000 },
+    );
+  }
+
   async function openLogsTab(channelLabel?: string) {
     act(() => container.querySelector<HTMLButtonElement>('button[role="tab"]:nth-child(3)')?.click());
     await vi.waitFor(
@@ -2200,6 +2217,17 @@ describe("AdminOperationsPage", () => {
       );
       expect(channelButton).toBeDefined();
       act(() => channelButton?.click());
+      if (channelLabel === "管理审计") {
+        await vi.waitFor(
+          async () => {
+            await act(async () => {
+              await Promise.resolve();
+            });
+            expect(container.textContent).not.toContain("正在读取管理审计日志");
+          },
+          { timeout: 3000 },
+        );
+      }
     }
   }
 

@@ -1607,6 +1607,11 @@ impl Database {
         Arc::clone(&self.auth_cache)
     }
 
+    #[doc(hidden)]
+    pub fn invalidate_auth_rule_cache(&self) {
+        self.auth_cache.invalidate_rules();
+    }
+
     /// The wake-up signal of the mail outbox queue this database owns.
     ///
     /// The delivery worker waits on it; every path that appends a mail row signals it through

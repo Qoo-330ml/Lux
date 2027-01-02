@@ -44,16 +44,16 @@ use crate::{
             HTTP_PUBLIC_WEBHOOK_CAPABILITY, IP_LOCATION_CAPABILITY, IpLocationRpcRequest,
             IpLocationRpcResult, LOGIN_BACKGROUND_GET_CAPABILITY, LOGIN_BACKGROUND_GET_METHOD,
             LUX_EDITION_HEXGATE, LUX_EDITION_STANDARD, LoginBackgroundRpcResult,
-            MAX_SUBTITLE_BYTES, MEDIA_PROBE_CAPABILITY, METADATA_SEARCH_CAPABILITY,
-            MediaProbeRpcResult, MediaProbeRpcStreamType, NOTIFICATION_SEND_CAPABILITY,
-            NOTIFICATION_SEND_METHOD, NotificationSendRpcResult, PLUGIN_API_VERSION,
-            PLUGIN_API_VERSION_V2, PLUGIN_API_VERSION_V3, PLUGIN_CATEGORY_MEDIA,
-            PLUGIN_CATEGORY_MIGRATION, PLUGIN_CATEGORY_NETWORK, PLUGIN_CATEGORY_NOTIFICATION,
-            PLUGIN_CATEGORY_SCRAPER, PLUGIN_CATEGORY_UTILITY, PLUGIN_TYPE_CHAPTER_DETECTOR,
-            PLUGIN_TYPE_DANMAKU, PLUGIN_TYPE_DATA_MIGRATION, PLUGIN_TYPE_GENERAL,
-            PLUGIN_TYPE_IP_LOCATION, PLUGIN_TYPE_LOGIN_BACKGROUND, PLUGIN_TYPE_MEDIA_PROBE,
-            PLUGIN_TYPE_NOTIFICATION, PLUGIN_TYPE_STRM_RESOLVER, PLUGIN_TYPE_SUBTITLE,
-            PLUGIN_UI_MOUNT_ADMIN_NAV, PLUGIN_UI_MOUNT_ADMIN_USER_DETAIL,
+            MAX_SUBTITLE_BYTES, MEDIA_PROBE_CACHE_MISS_ERROR_CODE, MEDIA_PROBE_CAPABILITY,
+            METADATA_SEARCH_CAPABILITY, MediaProbeRpcResult, MediaProbeRpcStreamType,
+            NOTIFICATION_SEND_CAPABILITY, NOTIFICATION_SEND_METHOD, NotificationSendRpcResult,
+            PLUGIN_API_VERSION, PLUGIN_API_VERSION_V2, PLUGIN_API_VERSION_V3,
+            PLUGIN_CATEGORY_MEDIA, PLUGIN_CATEGORY_MIGRATION, PLUGIN_CATEGORY_NETWORK,
+            PLUGIN_CATEGORY_NOTIFICATION, PLUGIN_CATEGORY_SCRAPER, PLUGIN_CATEGORY_UTILITY,
+            PLUGIN_TYPE_CHAPTER_DETECTOR, PLUGIN_TYPE_DANMAKU, PLUGIN_TYPE_DATA_MIGRATION,
+            PLUGIN_TYPE_GENERAL, PLUGIN_TYPE_IP_LOCATION, PLUGIN_TYPE_LOGIN_BACKGROUND,
+            PLUGIN_TYPE_MEDIA_PROBE, PLUGIN_TYPE_NOTIFICATION, PLUGIN_TYPE_STRM_RESOLVER,
+            PLUGIN_TYPE_SUBTITLE, PLUGIN_UI_MOUNT_ADMIN_NAV, PLUGIN_UI_MOUNT_ADMIN_USER_DETAIL,
             PLUGIN_UI_MOUNT_PUBLIC_PAGE, PLUGIN_UI_MOUNT_USER_PORTAL_NAV, PluginConfigField,
             PluginConfigOption, PluginEmbyRouteRequest, PluginEmbyRouteResponse,
             PluginPublicWebhook, PluginUiMount, PluginUiPanelConfig, QUOTA_BALANCE_METHOD,
@@ -123,6 +123,12 @@ const LOGIN_BACKGROUND_RETRY_BASE: i64 = 60;
 const LOGIN_BACKGROUND_RETRY_MAX: i64 = 6 * 60 * 60;
 const PLUGIN_ICON_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 const MAX_CACHED_PLUGIN_ICONS: usize = 128;
+const PLUGIN_STORE_INDEX_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+/// Short TTL for skipping per-call `stat()` on warm plugin config and availability cache hits.
+/// Intra-instance mutations still invalidate synchronously via `config_generation`.
+const PLUGIN_CONFIG_STAT_TTL: Duration = Duration::from_secs(2);
+/// In-memory TTL for validated login-background payloads and selected custom asset IDs.
+const LOGIN_BACKGROUND_RESULT_CACHE_TTL: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PluginIconAsset {
@@ -225,8 +231,28 @@ pub(super) struct ConfigFileStamp {
 
 #[derive(Clone)]
 pub(super) struct CachedPluginConfig {
+    pub(super) loaded_at: Instant,
+    pub(super) config_generation: u64,
     pub(super) stamp: ConfigFileStamp,
     pub(super) values: Arc<Map<String, Value>>,
+}
+
+#[derive(Clone)]
+pub(super) struct CachedLoginBackgroundResult {
+    pub(super) loaded_at: Instant,
+    pub(super) login_background_generation: u64,
+    pub(super) installation_generation: u64,
+    pub(super) config_generation: u64,
+    pub(super) result: LoginBackgroundRpcResult,
+}
+
+#[derive(Clone)]
+pub(super) struct CachedCustomLoginBackgroundAsset {
+    pub(super) loaded_at: Instant,
+    pub(super) login_background_generation: u64,
+    pub(super) installation_generation: u64,
+    pub(super) config_generation: u64,
+    pub(super) asset_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -263,6 +289,9 @@ pub(crate) struct PluginRuntimeCache {
     pub(super) config_generation: u64,
     pub(super) config_values: HashMap<String, CachedPluginConfig>,
     pub(super) availabilities: HashMap<String, CachedPluginAvailability>,
+    pub(super) login_background_generation: u64,
+    pub(super) login_background_results: HashMap<String, CachedLoginBackgroundResult>,
+    pub(super) selected_custom_login_background_asset_id: Option<CachedCustomLoginBackgroundAsset>,
     pub(super) scraper_backoff: Arc<crate::application::scraper::ScraperBackoffRegistry>,
 }
 
@@ -308,6 +337,25 @@ impl PluginRuntimeCache {
         }
     }
 
+    /// Returns a warm cached availability without `stat()`ing disk while the entry is still
+    /// inside `ttl` and matches all current generation counters.
+    pub(super) fn get_fresh_availability_without_stat(
+        &self,
+        plugin_id: &str,
+        ttl: Duration,
+    ) -> Option<PluginAvailability> {
+        let cached = self.availabilities.get(plugin_id)?;
+        if cached.loaded_at.elapsed() < ttl
+            && cached.config_generation == self.config_generation
+            && cached.installation_generation == self.installation_generation
+            && cached.grants_generation == self.grants_generation
+        {
+            Some(cached.availability)
+        } else {
+            None
+        }
+    }
+
     pub(super) fn get_availability(
         &self,
         plugin_id: &str,
@@ -327,6 +375,38 @@ impl PluginRuntimeCache {
             self.installation_generation,
             self.grants_generation,
         ))
+    }
+
+    /// Refreshes `loaded_at` on a cached availability entry whose on-disk config stamp did not
+    /// change across a stat revalidation.
+    pub(super) fn touch_availability(
+        &mut self,
+        plugin_id: &str,
+        config_stamp: Option<ConfigFileStamp>,
+        observed_generations: (u64, u64, u64),
+    ) {
+        let (config_generation, installation_generation, grants_generation) = observed_generations;
+        if self.config_generation == config_generation
+            && self.installation_generation == installation_generation
+            && self.grants_generation == grants_generation
+            && let Some(cached) = self.availabilities.get_mut(plugin_id)
+            && cached.config_stamp == config_stamp
+        {
+            cached.loaded_at = Instant::now();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn expire_config_stat_ttl_for_test(&mut self) {
+        let aged = Instant::now()
+            .checked_sub(PLUGIN_CONFIG_STAT_TTL + Duration::from_millis(50))
+            .unwrap_or_else(Instant::now);
+        for cached in self.availabilities.values_mut() {
+            cached.loaded_at = aged;
+        }
+        for cached in self.config_values.values_mut() {
+            cached.loaded_at = aged;
+        }
     }
 
     pub(super) fn insert_availability(
@@ -355,9 +435,107 @@ impl PluginRuntimeCache {
         }
     }
 
+    pub(super) fn get_login_background_result(
+        &self,
+        plugin_id: &str,
+    ) -> Result<LoginBackgroundRpcResult, (u64, u64, u64)> {
+        if let Some(cached) = self.login_background_results.get(plugin_id)
+            && cached.loaded_at.elapsed() < LOGIN_BACKGROUND_RESULT_CACHE_TTL
+            && cached.login_background_generation == self.login_background_generation
+            && cached.installation_generation == self.installation_generation
+            && cached.config_generation == self.config_generation
+        {
+            return Ok(cached.result.clone());
+        }
+        Err((
+            self.login_background_generation,
+            self.installation_generation,
+            self.config_generation,
+        ))
+    }
+
+    pub(super) fn insert_login_background_result(
+        &mut self,
+        plugin_id: String,
+        result: LoginBackgroundRpcResult,
+        observed_generations: (u64, u64, u64),
+    ) {
+        let (login_background_generation, installation_generation, config_generation) =
+            observed_generations;
+        if self.login_background_generation == login_background_generation
+            && self.installation_generation == installation_generation
+            && self.config_generation == config_generation
+        {
+            self.login_background_results.insert(
+                plugin_id,
+                CachedLoginBackgroundResult {
+                    loaded_at: Instant::now(),
+                    login_background_generation,
+                    installation_generation,
+                    config_generation,
+                    result,
+                },
+            );
+        }
+    }
+
+    pub(super) fn get_selected_custom_login_background_asset_id(
+        &self,
+    ) -> Result<Option<String>, (u64, u64, u64)> {
+        if let Some(cached) = self.selected_custom_login_background_asset_id.as_ref()
+            && cached.loaded_at.elapsed() < LOGIN_BACKGROUND_RESULT_CACHE_TTL
+            && cached.login_background_generation == self.login_background_generation
+            && cached.installation_generation == self.installation_generation
+            && cached.config_generation == self.config_generation
+        {
+            return Ok(cached.asset_id.clone());
+        }
+        Err((
+            self.login_background_generation,
+            self.installation_generation,
+            self.config_generation,
+        ))
+    }
+
+    pub(super) fn insert_selected_custom_login_background_asset_id(
+        &mut self,
+        asset_id: Option<String>,
+        observed_generations: (u64, u64, u64),
+    ) {
+        let (login_background_generation, installation_generation, config_generation) =
+            observed_generations;
+        if self.login_background_generation == login_background_generation
+            && self.installation_generation == installation_generation
+            && self.config_generation == config_generation
+        {
+            self.selected_custom_login_background_asset_id =
+                Some(CachedCustomLoginBackgroundAsset {
+                    loaded_at: Instant::now(),
+                    login_background_generation,
+                    installation_generation,
+                    config_generation,
+                    asset_id,
+                });
+        }
+    }
+
+    pub(super) fn invalidate_login_background(&mut self, plugin_id: Option<&str>) {
+        self.login_background_generation = self.login_background_generation.wrapping_add(1);
+        self.selected_custom_login_background_asset_id = None;
+        match plugin_id {
+            Some(plugin_id) => {
+                self.login_background_results.remove(plugin_id);
+            }
+            None => {
+                self.login_background_results.clear();
+            }
+        }
+    }
+
     pub(super) fn invalidate_installation_and_grants(&mut self, plugin_id: Option<&str>) {
         self.installation_generation = self.installation_generation.wrapping_add(1);
         self.grants_generation = self.grants_generation.wrapping_add(1);
+        self.selected_custom_login_background_asset_id = None;
         self.scraper_backoff.clear(plugin_id);
         match plugin_id {
             Some(plugin_id) => {
@@ -365,26 +543,31 @@ impl PluginRuntimeCache {
                 self.granted_host_api.remove(plugin_id);
                 self.availabilities.remove(plugin_id);
                 self.availabilities.remove(IP138_PLUGIN_ID);
+                self.login_background_results.remove(plugin_id);
             }
             None => {
                 self.installation_statuses.clear();
                 self.granted_host_api.clear();
                 self.availabilities.clear();
+                self.login_background_results.clear();
             }
         }
     }
 
     pub(super) fn invalidate_config(&mut self, plugin_id: Option<&str>) {
         self.config_generation = self.config_generation.wrapping_add(1);
+        self.selected_custom_login_background_asset_id = None;
         self.scraper_backoff.clear(plugin_id);
         match plugin_id {
             Some(plugin_id) => {
                 self.config_values.remove(plugin_id);
                 self.availabilities.remove(plugin_id);
+                self.login_background_results.remove(plugin_id);
             }
             None => {
                 self.config_values.clear();
                 self.availabilities.clear();
+                self.login_background_results.clear();
             }
         }
     }
@@ -392,42 +575,7 @@ impl PluginRuntimeCache {
     pub(super) fn invalidate_all(&mut self) {
         self.invalidate_installation_and_grants(None);
         self.invalidate_config(None);
-    }
-}
-
-/// Zero-allocation [`io::Write`] sink that counts serialized bytes and short-circuits as soon as
-/// `limit` is exceeded.
-struct LimitedCountingWriter {
-    written: usize,
-    limit: usize,
-}
-
-impl LimitedCountingWriter {
-    fn new(limit: usize) -> Self {
-        Self { written: 0, limit }
-    }
-}
-
-impl io::Write for LimitedCountingWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let Some(next) = self.written.checked_add(buf.len()) else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "serialized payload exceeds byte limit",
-            ));
-        };
-        if next > self.limit {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "serialized payload exceeds byte limit",
-            ));
-        }
-        self.written = next;
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+        self.invalidate_login_background(None);
     }
 }
 
@@ -437,9 +585,10 @@ pub(super) fn json_encoded_size_within<T: serde::Serialize + ?Sized>(
     value: &T,
     limit: usize,
 ) -> bool {
-    let mut writer = LimitedCountingWriter::new(limit);
-    serde_json::to_writer(&mut writer, value).is_ok()
+    crate::application::plugin_protocol::json_encoded_size_within(value, limit)
 }
+
+type StoreIndexCacheCell = Arc<RwLock<Option<(Instant, Arc<PluginStoreIndex>)>>>;
 
 #[derive(Clone)]
 pub struct PluginService {
@@ -456,6 +605,8 @@ pub struct PluginService {
     supervisor: PluginSupervisor,
     builtin_logs: Arc<builtin::BuiltinPluginLogBuffer>,
     store: Option<PluginStore>,
+    store_index_cache: StoreIndexCacheCell,
+    store_index_fetch_lock: Arc<Mutex<()>>,
     icon_cache: Arc<Mutex<HashMap<String, CachedPluginIcon>>>,
     provider_cache: ProviderResponseCache,
     login_background_refresh_notify: Arc<Notify>,
@@ -700,12 +851,25 @@ pub(crate) fn valid_media_probe_user_agent(user_agent: &str) -> bool {
         && !user_agent.chars().any(char::is_control)
 }
 
+fn valid_media_probe_content_sha1(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || !trimmed.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
 fn media_probe_params(
     url: &str,
     include_media_info: bool,
     include_thumbnail: bool,
     thumbnail_position_percent: i64,
     user_agent: Option<&str>,
+    content_sha1: Option<&str>,
+    source_size: Option<i64>,
 ) -> serde_json::Value {
     let mut params = serde_json::json!({
         "url": url,
@@ -713,13 +877,19 @@ fn media_probe_params(
         "includeThumbnail": include_thumbnail,
         "thumbnailPositionPercent": thumbnail_position_percent,
     });
-    if let Some(user_agent) = user_agent.filter(|value| valid_media_probe_user_agent(value))
-        && let Some(object) = params.as_object_mut()
-    {
-        object.insert(
-            "userAgent".to_owned(),
-            serde_json::Value::String(user_agent.to_owned()),
-        );
+    if let Some(object) = params.as_object_mut() {
+        if let Some(user_agent) = user_agent.filter(|value| valid_media_probe_user_agent(value)) {
+            object.insert(
+                "userAgent".to_owned(),
+                serde_json::Value::String(user_agent.to_owned()),
+            );
+        }
+        if let Some(sha1) = content_sha1.and_then(valid_media_probe_content_sha1) {
+            object.insert("sha1".to_owned(), serde_json::Value::String(sha1));
+        }
+        if let Some(size) = source_size.filter(|&value| value > 0) {
+            object.insert("fileSize".to_owned(), serde_json::Value::from(size));
+        }
     }
     params
 }

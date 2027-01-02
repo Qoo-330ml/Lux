@@ -1885,6 +1885,7 @@ async fn cleanup_caches_after_immediate_delete(
     let norm_path = normalize_cloud_path(remote_path);
     if !norm_path.is_empty() && norm_path != "/" {
         let _ = state.store.delete_path_pickcode_by_path(&norm_path).await;
+        state.invalidate_path_pickcode_cache(Some(&norm_path));
         if let Some(trimmed) = norm_path.strip_prefix('/')
             && !trimmed.is_empty()
         {
@@ -2117,7 +2118,7 @@ async fn prewarm_next_episode_task(
     current_pos: Option<(i64, i64)>,
     client_ip: String,
 ) {
-    let Some(emby_client) = EmbyHttpClient::from_config(&emby_cfg) else {
+    let Some(emby_client) = state.shared_emby_client_for(&emby_cfg) else {
         return;
     };
     let mut effective_pos = current_pos;
@@ -3739,7 +3740,7 @@ async fn list_emby_libraries(_auth: AdminAuth, State(state): State<AppState>) ->
         return Json(json!({ "items": &items, "data": &items })).into_response();
     }
     let emby_cfg = state.config.read().emby.clone();
-    let Some(client) = EmbyHttpClient::from_config(&emby_cfg) else {
+    let Some(client) = state.shared_emby_client_for(&emby_cfg) else {
         return api_err(StatusCode::BAD_REQUEST, "Emby 未配置");
     };
     let folders = match client.get_media_folders().await {
@@ -3861,25 +3862,48 @@ async fn serve_emby_fanart(
     }
 }
 
-fn emby_image_proxy_http_client(base_url: &str) -> reqwest::Client {
-    let allowed_host = Url::parse(base_url.trim())
-        .ok()
-        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()));
-    reqwest::Client::builder()
+async fn fetch_emby_image_same_host(
+    http: &reqwest::Client,
+    initial_url: &str,
+    allowed_host: Option<&str>,
+    token: &str,
+) -> std::result::Result<reqwest::Response, reqwest::Error> {
+    let mut current = Url::parse(initial_url);
+    let mut current_str = initial_url.to_owned();
+    for hop in 0..=3usize {
+        let resp = http
+            .get(&current_str)
+            .header("X-Emby-Token", token)
+            .timeout(Duration::from_secs(12))
+            .send()
+            .await?;
+        if resp.status().is_redirection()
+            && hop < 3
+            && let Some(loc) = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+        {
+            let next_url = match current {
+                Ok(ref base) => base.join(loc.trim()).ok(),
+                Err(_) => Url::parse(loc.trim()).ok(),
+            };
+            if let Some(next) = next_url {
+                let next_host = next.host_str().map(|h| h.to_ascii_lowercase());
+                if allowed_host.is_some() && next_host.as_deref() == allowed_host {
+                    current_str = next.to_string();
+                    current = Ok(next);
+                    continue;
+                }
+            }
+        }
+        return Ok(resp);
+    }
+    http.get(&current_str)
+        .header("X-Emby-Token", token)
         .timeout(Duration::from_secs(12))
-        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-            if attempt.previous().len() >= 3 {
-                return attempt.stop();
-            }
-            let next_host = attempt.url().host_str().map(|h| h.to_ascii_lowercase());
-            if allowed_host.is_some() && next_host == allowed_host {
-                attempt.follow()
-            } else {
-                attempt.stop()
-            }
-        }))
-        .build()
-        .unwrap_or_else(|_| emby_http_client())
+        .send()
+        .await
 }
 
 async fn proxy_emby_image(
@@ -3895,21 +3919,27 @@ async fn proxy_emby_image(
     if base.trim().is_empty() || api_key.trim().is_empty() || primary_url.trim().is_empty() {
         return api_err(StatusCode::NOT_FOUND, "Emby not configured");
     }
-    let http = emby_image_proxy_http_client(&base);
+    let allowed_host = Url::parse(base.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()));
     let token = api_key.trim();
 
-    let mut resp = match http
-        .get(primary_url)
-        .header("X-Emby-Token", token)
-        .send()
-        .await
+    let mut resp = match fetch_emby_image_same_host(
+        &state.proxy_http,
+        primary_url,
+        allowed_host.as_deref(),
+        token,
+    )
+    .await
     {
         Ok(r) => r,
         Err(e) => return api_err(StatusCode::BAD_GATEWAY, e.to_string()),
     };
     if resp.status() == reqwest::StatusCode::NOT_FOUND
         && let Some(fb_url) = fallback_emby_url
-        && let Ok(fb_resp) = http.get(fb_url).header("X-Emby-Token", token).send().await
+        && let Ok(fb_resp) =
+            fetch_emby_image_same_host(&state.proxy_http, fb_url, allowed_host.as_deref(), token)
+                .await
     {
         resp = fb_resp;
     }
@@ -4028,7 +4058,7 @@ async fn proxy_emby_user_avatar(
         };
     }
     let emby_cfg = state.config.read().emby.clone();
-    let Some(client) = EmbyHttpClient::from_config(&emby_cfg) else {
+    let Some(client) = state.shared_emby_client_for(&emby_cfg) else {
         return api_err(StatusCode::NOT_FOUND, "Emby not configured");
     };
     let tag_opt = (!q.tag.trim().is_empty()).then_some(q.tag.trim());
@@ -4086,7 +4116,7 @@ async fn proxy_emby_item_poster(
         };
     }
     let emby_cfg = state.config.read().emby.clone();
-    let Some(client) = EmbyHttpClient::from_config(&emby_cfg) else {
+    let Some(client) = state.shared_emby_client_for(&emby_cfg) else {
         return api_err(StatusCode::NOT_FOUND, "Emby not configured");
     };
     let tag_opt = (!q.tag.trim().is_empty()).then_some(q.tag.trim());
@@ -4421,7 +4451,7 @@ async fn resolve_parent_series_tmdb_id(
     }
     if !emby_cfg.url.trim().is_empty()
         && !emby_cfg.api_key.trim().is_empty()
-        && let Some(client) = EmbyHttpClient::from_config(emby_cfg)
+        && let Some(client) = state.shared_emby_client_for(emby_cfg)
         && let Ok(fetched) = client.fetch_items_provider_ids(&[sid.to_owned()]).await
         && let Some(pids) = fetched.get(sid)
     {
@@ -4445,7 +4475,7 @@ async fn sync_emby_shadow_episodes_parity_locked(
     full: bool,
 ) -> std::result::Result<ShadowSyncParityResult, String> {
     let emby_cfg = state.config.read().emby.clone();
-    let Some(client) = EmbyHttpClient::from_config(&emby_cfg) else {
+    let Some(client) = state.shared_emby_client_for(&emby_cfg) else {
         return Err("Emby 未配置".into());
     };
     let sync_started = Utc::now();
@@ -4805,10 +4835,11 @@ pub(crate) async fn compute_seven_days_added(state: &AppState) -> i64 {
 }
 
 async fn fetch_remote_emby_stats_jellyfin_safe(
+    state: &AppState,
     emby_cfg: &EmbyConfig,
     force_refresh: bool,
 ) -> (bool, i64, i64, i64) {
-    let Some(client) = EmbyHttpClient::from_config(emby_cfg) else {
+    let Some(client) = state.shared_emby_client_for(emby_cfg) else {
         return (false, 0, 0, 0);
     };
     let cache_key = format!("{}\0{}", emby_cfg.url.trim(), emby_cfg.api_key.trim());
@@ -4968,7 +4999,7 @@ async fn emby_stats(
         .as_deref()
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let (available, movies, series, users) =
-        fetch_remote_emby_stats_jellyfin_safe(&emby_cfg, force_refresh).await;
+        fetch_remote_emby_stats_jellyfin_safe(&state, &emby_cfg, force_refresh).await;
     let seven_days_added = compute_seven_days_added(&state).await;
     let days = q.days.unwrap_or(30).clamp(1, 365);
     let (events, total_events) =
@@ -5601,7 +5632,7 @@ async fn ensure_local_emby_user_row(state: &AppState, user_id: &str) -> Result<(
         }
     } else {
         let emby_cfg = state.config.read().emby.clone();
-        if let Some(client) = EmbyHttpClient::from_config(&emby_cfg)
+        if let Some(client) = state.shared_emby_client_for(&emby_cfg)
             && let Ok(remote) = client.get_user(uid).await
         {
             if !remote.name.trim().is_empty() {
@@ -5672,7 +5703,7 @@ async fn ensure_local_emby_user_rows_batch(
         }
     } else {
         let emby_cfg = state.config.read().emby.clone();
-        if let Some(client) = EmbyHttpClient::from_config(&emby_cfg)
+        if let Some(client) = state.shared_emby_client_for(&emby_cfg)
             && let Ok(users) = client.list_users().await
         {
             for u in users {
@@ -5816,7 +5847,7 @@ async fn list_emby_users(_auth: AdminAuth, State(state): State<AppState>) -> Res
         .into_iter()
         .map(|(uid, reason, message)| (uid, (reason, message)))
         .collect();
-        if let Some(client) = EmbyHttpClient::from_config(&emby_cfg) {
+        if let Some(client) = state.shared_emby_client_for(&emby_cfg) {
             match client.list_users().await {
                 Ok(users) => {
                     emby_connected = true;
@@ -6016,6 +6047,7 @@ async fn set_emby_user_disabled(
         .await
     {
         Ok(()) => {
+            state.invalidate_emby_user_access_cache(Some(uid));
             state.emit_topic_event("emby", json!({ "user_id": uid, "disabled": req.disabled }));
             Json(json!({ "ok": true, "disabled": req.disabled })).into_response()
         }
@@ -6037,6 +6069,7 @@ async fn delete_emby_user(
 
     match state.services.monitor.delete_user_local(uid).await {
         Ok(deleted) => {
+            state.invalidate_emby_user_access_cache(Some(uid));
             // Also remove personal guest cookies owned by this user and prune any local config
             // bindings referencing `uid` (NEVER touches remote Emby!).
             let mut cfg_changed = false;
@@ -6134,6 +6167,7 @@ async fn set_emby_user_expiry(
         .await
     {
         Ok(()) => {
+            state.invalidate_emby_user_access_cache(Some(uid));
             state.emit_topic_event("emby", json!({ "user_expiry_updated": uid }));
             Json(json!({ "ok": true, "message": "用户到期设置已更新" })).into_response()
         }
@@ -6248,6 +6282,9 @@ async fn batch_clear_expiry(
         .await
     {
         Ok(updated) => {
+            for uid in &req.user_ids {
+                state.invalidate_emby_user_access_cache(Some(uid));
+            }
             Json(json!({ "updated": updated, "success_count": updated })).into_response()
         }
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -6269,6 +6306,9 @@ async fn batch_set_never_expire(
         .await
     {
         Ok(updated) => {
+            for uid in &req.user_ids {
+                state.invalidate_emby_user_access_cache(Some(uid));
+            }
             if req.never_expires {
                 let now = Utc::now().to_rfc3339();
                 for uid in &req.user_ids {
@@ -6501,6 +6541,7 @@ async fn delete_user_group(
 
     match state.services.monitor.delete_group(gid).await {
         Ok(n) => {
+            state.invalidate_emby_user_access_cache(None);
             let mut next_cfg = state.config.read().clone();
             let config_pruned = prune_group_references_from_config(&mut next_cfg, gid);
             if config_pruned {
@@ -6553,7 +6594,10 @@ async fn add_group_member(
         .add_group_member(&group_id, &req.user_id)
         .await
     {
-        Ok(()) => Json(json!({ "added": true })).into_response(),
+        Ok(()) => {
+            state.invalidate_emby_user_access_cache(Some(&req.user_id));
+            Json(json!({ "added": true })).into_response()
+        }
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
@@ -6569,7 +6613,10 @@ async fn remove_group_member(
         .remove_group_member(&group_id, &user_id)
         .await
     {
-        Ok(n) => Json(json!({ "removed": n })).into_response(),
+        Ok(n) => {
+            state.invalidate_emby_user_access_cache(Some(&user_id));
+            Json(json!({ "removed": n })).into_response()
+        }
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
@@ -6610,7 +6657,7 @@ async fn set_group_disabled(
     let host_users = state.host_users();
     let emby_cfg = state.config.read().emby.clone();
     let emby_client = if host_users.is_none() {
-        EmbyHttpClient::from_config(&emby_cfg)
+        state.shared_emby_client_for(&emby_cfg)
     } else {
         None
     };
@@ -6731,6 +6778,7 @@ async fn set_group_disabled(
 
         match db_res {
             Ok(()) => {
+                state.invalidate_emby_user_access_cache(Some(uid));
                 success_count += 1;
             }
             Err(e) => {
@@ -7278,7 +7326,7 @@ async fn register_public_invite(
     };
     let host_users = state.host_users();
     let emby_client = if host_users.is_none() {
-        EmbyHttpClient::from_config(&emby_cfg)
+        state.shared_emby_client_for(&emby_cfg)
     } else {
         None
     };
@@ -7613,7 +7661,7 @@ async fn enrich_segment_meta_with_parent_ids(state: &AppState, meta: &mut Segmen
         return !meta.imdb_id.is_empty() || meta.tmdb_id > 0 || meta.tvdb_id > 0;
     }
     let emby_cfg = state.config.read().emby.clone();
-    let Some(client) = EmbyHttpClient::from_config(&emby_cfg) else {
+    let Some(client) = state.shared_emby_client_for(&emby_cfg) else {
         return false;
     };
     if !emby_cfg.url.trim().is_empty() && !emby_cfg.api_key.trim().is_empty() {

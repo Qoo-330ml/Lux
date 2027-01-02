@@ -420,7 +420,7 @@ impl Database {
         .bind(user_id)
         .bind(limit.clamp(1, 1_000))
         .bind(offset.max(0))
-        .fetch_all(&self.pool)
+        .fetch_all(self.read_pool())
         .await
         .map_err(self.sqlx_err())
     }
@@ -570,7 +570,7 @@ impl Database {
         let rows = statement
             .bind(query.limit)
             .bind(offset)
-            .fetch_all(&self.pool)
+            .fetch_all(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
         if let Some((_, total)) = rows.first() {
@@ -585,7 +585,7 @@ impl Database {
         let mut statement = self.query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(count_sql));
         statement = bind_catalog_values(statement, binds.iter().copied());
         let total = statement
-            .fetch_one(&self.pool)
+            .fetch_one(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
         Ok((Vec::new(), total))
@@ -804,7 +804,7 @@ impl Database {
     ) -> Result<Option<i64>, StorageError> {
         self.query_scalar::<Option<i64>>(RESUME_THRESHOLD_FOR_ITEM_SQL)
             .bind(item_id)
-            .fetch_one(&self.pool)
+            .fetch_one(self.read_pool())
             .await
             .map_err(self.sqlx_err())
     }

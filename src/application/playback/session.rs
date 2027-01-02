@@ -1,4 +1,9 @@
-use std::{fmt, net::IpAddr, sync::Arc, time::Duration};
+use std::{
+    fmt,
+    net::IpAddr,
+    sync::{Arc, Mutex as StdMutex},
+    time::{Duration, Instant},
+};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
@@ -8,11 +13,13 @@ use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 use crate::storage::{
-    Database, NewAuditEvent, NewEmbyDirectPlaybackTicket, NewTranscodingHistory,
-    NewUserActivityEvent, NewWebPlaybackEvent, NewWebPlaybackSession, PlaybackAdmissionResult,
-    StorageError, StoredEmbyDirectPlaybackTicket, StoredTranscodingSessionRow,
-    StoredWebPlaybackAccessContext, StoredWebPlaybackSession, UserAccessBlacklistRuleMatchQuery,
-    UserPlaybackPolicy, WebPlaybackEventClaim, WebPlaybackTranscodingDetails,
+    AuthCacheEpochSnapshot, Database, NewAuditEvent, NewEmbyDirectPlaybackTicket,
+    NewTranscodingHistory, NewUserActivityEvent, NewWebPlaybackEvent, NewWebPlaybackSession,
+    PlaybackAdmissionResult, StorageError, StoredEmbyDirectPlaybackTicket,
+    StoredEmbyDirectPlaybackTicketUser, StoredEmbyDirectPlaybackTicketWithUser,
+    StoredTranscodingSessionRow, StoredWebPlaybackAccessContext, StoredWebPlaybackSession,
+    UserAccessBlacklistRuleMatchQuery, UserPlaybackPolicy, WebPlaybackEventClaim,
+    WebPlaybackTranscodingDetails,
 };
 
 use crate::application::transcoding::TranscodingSettings;
@@ -20,7 +27,10 @@ use crate::application::user_access_rules::{
     IpBlacklistEvaluationError, MAX_ACTIVE_IP_BLACKLIST_RULES_PER_REQUEST,
     UserAccessBlacklistRuleType, normalize_user_access_blacklist_value,
 };
-use crate::auth::cache::ParsedIpCidrCache;
+use crate::auth::cache::{
+    AccessRuleSnapshotCache, CACHE_TTL, ExpiringCache, ParsedIpCidrCache, ip_cidrs_match_address,
+};
+use crate::network::IpCidr;
 
 use super::decision::{
     PlaybackBitrateLimit, PlaybackCapabilities, PlaybackDecisionInput, PlaybackPlan,
@@ -277,6 +287,46 @@ struct WebPlaybackSessionCleanup {
     worker: crate::application::background_loop::BackgroundLoopHandle,
 }
 
+/// Cached active direct-playback ticket + live user state + parsed IP rules under one
+/// [`AuthCacheEpochSnapshot`]. Live `expires_at`, `client_ip` CIDR match, and remote-access checks
+/// are ALWAYS evaluated per request.
+struct CachedDirectPlaybackTicketContext {
+    snapshot: AuthCacheEpochSnapshot,
+    ticket: StoredEmbyDirectPlaybackTicket,
+    user: StoredEmbyDirectPlaybackTicketUser,
+    ip_rules: Arc<[IpCidr]>,
+}
+
+/// Cached active HLS/Web playback resource context + parsed IP rules under one
+/// [`AuthCacheEpochSnapshot`]. Live `expires_at` and `client_ip` CIDR match are ALWAYS evaluated
+/// per request.
+struct CachedWebPlaybackResourceContext {
+    snapshot: AuthCacheEpochSnapshot,
+    session: StoredWebPlaybackSession,
+    policy: Option<UserPlaybackPolicy>,
+    user: Option<PlaybackResourceUserState>,
+    ip_rules: Arc<[IpCidr]>,
+}
+
+#[derive(Clone, Default)]
+struct WebPlaybackSessionCaches {
+    rule_snapshots: Arc<AccessRuleSnapshotCache>,
+    direct_tickets: Arc<ExpiringCache<CachedDirectPlaybackTicketContext>>,
+    resource_contexts: Arc<ExpiringCache<CachedWebPlaybackResourceContext>>,
+    transcoding_settings: Arc<StdMutex<Option<(TranscodingSettings, Instant)>>>,
+}
+
+impl WebPlaybackSessionCaches {
+    fn with_parsed_cidrs(ip_cidr_cache: Arc<ParsedIpCidrCache>) -> Self {
+        Self {
+            rule_snapshots: Arc::new(AccessRuleSnapshotCache::with_parsed_cidrs(ip_cidr_cache)),
+            direct_tickets: Arc::new(ExpiringCache::default()),
+            resource_contexts: Arc::new(ExpiringCache::default()),
+            transcoding_settings: Arc::new(StdMutex::new(None)),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct WebPlaybackSessionService {
     database: Database,
@@ -284,7 +334,9 @@ pub struct WebPlaybackSessionService {
     hls: HlsManager,
     start_locks: SessionStartLocks,
     cleanup: WebPlaybackSessionCleanup,
+    #[cfg_attr(not(test), allow(dead_code))]
     ip_cidr_cache: Arc<ParsedIpCidrCache>,
+    caches: WebPlaybackSessionCaches,
 }
 
 impl WebPlaybackSessionService {
@@ -347,13 +399,15 @@ impl WebPlaybackSessionService {
                 async move { run_web_playback_cleanup(database, hls, wake, shutdown).await }
             },
         );
+        let ip_cidr_cache = Arc::new(ParsedIpCidrCache::default());
         Self {
             database,
             signer: Arc::new(ResourceSigner::random()),
             hls,
             start_locks: SessionStartLocks::default(),
             cleanup: WebPlaybackSessionCleanup { wake, worker },
-            ip_cidr_cache: Arc::new(ParsedIpCidrCache::default()),
+            caches: WebPlaybackSessionCaches::with_parsed_cidrs(Arc::clone(&ip_cidr_cache)),
+            ip_cidr_cache,
         }
     }
 
@@ -497,6 +551,7 @@ impl WebPlaybackSessionService {
         {
             return Err(WebPlaybackSessionError::NotFound);
         }
+        self.caches.resource_contexts.remove(session_id.as_bytes());
         Ok(())
     }
 
@@ -520,6 +575,7 @@ impl WebPlaybackSessionService {
         {
             return Err(WebPlaybackSessionError::NotFound);
         }
+        self.caches.resource_contexts.remove(session_id.as_bytes());
         Ok(())
     }
 }

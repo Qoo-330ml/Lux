@@ -264,6 +264,7 @@ impl PeopleService {
         };
         let mut updated = false;
         let mut after_item_id: Option<String> = None;
+        let mut written_nfo_keys: HashSet<(String, String, Option<String>)> = HashSet::new();
         loop {
             let item_ids = database
                 .list_person_credit_item_ids(
@@ -279,6 +280,12 @@ impl PeopleService {
                 break;
             };
             let page_len = item_ids.len();
+            let mut page_credit_updates: Vec<(
+                String,
+                Vec<NewPersonCredit>,
+                Option<String>,
+                String,
+            )> = Vec::new();
             for item_id in item_ids {
                 let new_path = library_item_directory_at_root(&self.metadata_dir, &item_id)
                     .map_err(PeopleError::from)?
@@ -315,11 +322,18 @@ impl PeopleService {
                         &update,
                         &locked_fields,
                     ));
-                    if replace_existing_nfo {
-                        self.write_person_nfo_for_actor_replacing_metadata(actor)
-                            .await?;
-                    } else {
-                        self.write_person_nfo_for_actor(actor).await?;
+                    let nfo_dedup_key = (
+                        actor.name.clone(),
+                        actor.provider.clone(),
+                        actor.person_key.clone(),
+                    );
+                    if written_nfo_keys.insert(nfo_dedup_key) {
+                        if replace_existing_nfo {
+                            self.write_person_nfo_for_actor_replacing_metadata(actor)
+                                .await?;
+                        } else {
+                            self.write_person_nfo_for_actor(actor).await?;
+                        }
                     }
                     item_updated = true;
                 }
@@ -335,16 +349,32 @@ impl PeopleService {
                     .iter()
                     .map(person_credit_from_stored_actor)
                     .collect::<Vec<_>>();
-                database
-                    .replace_person_credits_with_relation_checksum(
-                        &item_id,
-                        &credits,
-                        relation.source_fingerprint.as_deref(),
-                        Some(&relation_checksum),
+                page_credit_updates.push((
+                    item_id,
+                    credits,
+                    relation.source_fingerprint.clone(),
+                    relation_checksum,
+                ));
+                updated = true;
+            }
+            if !page_credit_updates.is_empty() {
+                let batch_refs = page_credit_updates
+                    .iter()
+                    .map(
+                        |(item_id, credits, source_fingerprint, relation_checksum)| {
+                            (
+                                item_id.as_str(),
+                                credits.as_slice(),
+                                source_fingerprint.as_deref(),
+                                Some(relation_checksum.as_str()),
+                            )
+                        },
                     )
+                    .collect::<Vec<_>>();
+                database
+                    .replace_person_credits_batch_with_relation_checksum(&batch_refs)
                     .await
                     .map_err(|error| PeopleError::Storage(error.to_string()))?;
-                updated = true;
             }
             after_item_id = Some(last);
             if page_len < PERSON_CREDIT_PAGE_SIZE as usize {
@@ -433,7 +463,7 @@ impl PeopleService {
         write_atomically(&nfo_path, &bytes).await
     }
 
-    pub(super) async fn person_nfo_bytes_with_existing(
+    pub(super) async fn person_nfo_bytes_with_existing_and_changed(
         &self,
         path: &Path,
         name: &str,
@@ -441,12 +471,13 @@ impl PeopleService {
         provider_id: &str,
         metadata: Option<&PersonMetadata>,
         identities: &[PersonIdentity],
-    ) -> Result<Vec<u8>, PeopleError> {
-        let mut bytes = read_people_file(path)
-            .await?
+    ) -> Result<(Vec<u8>, bool), PeopleError> {
+        let existing = read_people_file(path).await?;
+        let mut bytes = existing
+            .as_ref()
             .map(|existing| {
-                merge_person_nfo_bytes(&existing, name, provider, provider_id, metadata)
-                    .unwrap_or(existing)
+                merge_person_nfo_bytes(existing, name, provider, provider_id, metadata)
+                    .unwrap_or_else(|| existing.clone())
             })
             .unwrap_or_else(|| person_nfo_bytes(name, provider, provider_id, metadata));
         for identity in identities {
@@ -456,7 +487,29 @@ impl PeopleService {
             bytes = merge_person_nfo_bytes(&bytes, name, &identity.provider, &identity.id, None)
                 .unwrap_or(bytes);
         }
-        Ok(bytes)
+        let changed = existing.as_deref() != Some(bytes.as_slice());
+        Ok((bytes, changed))
+    }
+
+    pub(super) async fn person_nfo_bytes_with_existing(
+        &self,
+        path: &Path,
+        name: &str,
+        provider: &str,
+        provider_id: &str,
+        metadata: Option<&PersonMetadata>,
+        identities: &[PersonIdentity],
+    ) -> Result<Vec<u8>, PeopleError> {
+        self.person_nfo_bytes_with_existing_and_changed(
+            path,
+            name,
+            provider,
+            provider_id,
+            metadata,
+            identities,
+        )
+        .await
+        .map(|(bytes, _)| bytes)
     }
 
     pub(super) async fn person_nfo_bytes_with_replaced_metadata(

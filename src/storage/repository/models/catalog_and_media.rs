@@ -297,6 +297,8 @@ pub(crate) struct StoredStrmMediaSource {
     pub(crate) poster_fallback_required: bool,
     pub(crate) has_media_info: bool,
     pub(crate) external_url: Option<String>,
+    pub(crate) content_sha1: Option<String>,
+    pub(crate) source_size: Option<i64>,
     pub(crate) root_path: String,
     pub(crate) relative_path: String,
     pub(crate) thumbnail_path: Option<String>,

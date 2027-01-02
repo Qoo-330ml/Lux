@@ -683,7 +683,7 @@ impl<T: Serialize> Serialize for EmbyItemsResponseView<T> {
     }
 }
 
-pub(super) struct EmbyCatalogBatchContext {
+pub(in super::super) struct EmbyCatalogBatchContext {
     field_set: EmbyFieldSet,
     include_people: bool,
     include_top_level_media_streams: bool,
@@ -987,7 +987,119 @@ pub(in super::super) async fn emby_catalog_items_for_user_with_preferred_source(
     Ok(items)
 }
 
-pub(super) async fn load_emby_catalog_batch_context(
+#[allow(clippy::too_many_arguments)]
+pub(in super::super) async fn emby_catalog_similar_page_response(
+    state: &ReadyAppState,
+    user_id: &str,
+    page: &CatalogPage,
+    fields: Option<&str>,
+    can_download: bool,
+    can_delete: bool,
+    include_user_data: bool,
+    image_type_limit: Option<i64>,
+    enabled_image_types: Option<&[String]>,
+) -> Response {
+    struct EmbySimilarItemsSliceView<'a> {
+        items: &'a [CatalogItem],
+        ctx: &'a EmbyCatalogBatchContext,
+        render: EmbyCatalogBatchRenderOptions<'a>,
+        include_user_data: bool,
+        image_type_limit: Option<i64>,
+        enabled_image_types: Option<&'a [String]>,
+    }
+
+    impl Serialize for EmbySimilarItemsSliceView<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut seq = serializer.serialize_seq(Some(self.items.len()))?;
+            for (index, item) in self.items.iter().enumerate() {
+                let view = self
+                    .ctx
+                    .item_view(item, index, &self.render)
+                    .with_include_user_data(self.include_user_data)
+                    .with_image_type_limit(self.image_type_limit)
+                    .with_enabled_image_types(self.enabled_image_types);
+                seq.serialize_element(&view)?;
+            }
+            seq.end()
+        }
+    }
+
+    match load_emby_catalog_batch_context(state, user_id, &page.items, fields).await {
+        Ok(ctx) => Json(EmbyItemsResponseView {
+            items: EmbySimilarItemsSliceView {
+                items: &page.items,
+                ctx: &ctx,
+                render: EmbyCatalogBatchRenderOptions {
+                    server_id: &state.server_id,
+                    can_download,
+                    can_delete,
+                    preferred_source_id: None,
+                    group_counts: None,
+                    member_counts: None,
+                    force_is_folder: false,
+                },
+                include_user_data,
+                image_type_limit,
+                enabled_image_types,
+            },
+            total_record_count: page.total,
+            start_index: None,
+        })
+        .into_response(),
+        Err(status) => status.into_response(),
+    }
+}
+
+pub(in super::super) fn emby_catalog_ancestors_response(
+    ancestor_items: &[CatalogItem],
+    ctx: Option<&EmbyCatalogBatchContext>,
+    server_id: &str,
+    can_download: bool,
+    can_delete: bool,
+    library_node: Option<&Value>,
+) -> Response {
+    struct EmbyAncestorsSliceView<'a> {
+        items: &'a [CatalogItem],
+        ctx: Option<&'a EmbyCatalogBatchContext>,
+        render: EmbyCatalogBatchRenderOptions<'a>,
+        library_node: Option<&'a Value>,
+    }
+
+    impl Serialize for EmbyAncestorsSliceView<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let total = self.items.len() + usize::from(self.library_node.is_some());
+            let mut seq = serializer.serialize_seq(Some(total))?;
+            if let Some(ctx) = self.ctx {
+                for (index, item) in self.items.iter().enumerate() {
+                    let view = ctx.item_view(item, index, &self.render);
+                    seq.serialize_element(&view)?;
+                }
+            }
+            if let Some(node) = self.library_node {
+                seq.serialize_element(node)?;
+            }
+            seq.end()
+        }
+    }
+
+    Json(EmbyAncestorsSliceView {
+        items: ancestor_items,
+        ctx,
+        render: EmbyCatalogBatchRenderOptions {
+            server_id,
+            can_download,
+            can_delete,
+            preferred_source_id: None,
+            group_counts: None,
+            member_counts: None,
+            force_is_folder: false,
+        },
+        library_node,
+    })
+    .into_response()
+}
+
+pub(in super::super) async fn load_emby_catalog_batch_context(
     state: &ReadyAppState,
     user_id: &str,
     catalog_items: &[CatalogItem],
@@ -2374,26 +2486,19 @@ pub(in super::super) async fn emby_user_suggestions(
         .take(limit as usize)
         .collect::<Vec<_>>();
     let page = CatalogPage::new(slice, total, start_index, limit);
-    let items = match emby_catalog_items_for_user_with_preferred_source(
+    emby_catalog_page_for_user_with_preferred_source_and_options(
         &state,
         &principal.user_id_string(),
         &page,
         query.fields.as_deref(),
         auth_principal.can_download(),
-        auth_principal.can_manage_server(),
-        None,
+        EmbyCatalogPageOptions {
+            can_delete: auth_principal.can_manage_server(),
+            preferred_source_id: None,
+            include_start_index: true,
+        },
     )
     .await
-    {
-        Ok(items) => items,
-        Err(status) => return status.into_response(),
-    };
-    Json(json!({
-        "Items": items,
-        "TotalRecordCount": total,
-        "StartIndex": start_index,
-    }))
-    .into_response()
 }
 
 #[derive(Deserialize, Default)]
@@ -2545,41 +2650,138 @@ pub(in super::super) async fn emby_movies_recommendations(
         }
     }
     let user_id_string = principal.user_id_string();
-    let mut categories = Vec::new();
-    for (seed, recommendation_type) in seeds {
-        let similar_page =
-            match similar_items_page(&state, principal, &seed.id, 0, item_limit).await {
-                Ok(Some(page)) => page,
-                Ok(None) => continue,
-                Err(CatalogError::Storage(_)) => {
-                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    // Run similar_items_page concurrently across bounded seeds (at most 8) while preserving
+    // deterministic category order.
+    let mut join_set = tokio::task::JoinSet::new();
+    for (idx, (seed, recommendation_type)) in seeds.into_iter().enumerate() {
+        let state = state.clone();
+        join_set.spawn(async move {
+            let outcome = match similar_items_page(&state, principal, &seed.id, 0, item_limit).await
+            {
+                Ok(Some(page)) => Ok(Some((seed, recommendation_type, page.items))),
+                Ok(None) | Err(CatalogError::AccessDenied | CatalogError::LibraryNotFound) => {
+                    Ok(None)
                 }
-                Err(CatalogError::AccessDenied | CatalogError::LibraryNotFound) => continue,
+                Err(CatalogError::Storage(_)) => Err(StatusCode::SERVICE_UNAVAILABLE),
             };
-        if similar_page.items.is_empty() {
+            (idx, outcome)
+        });
+    }
+    let mut indexed_results = Vec::new();
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok((idx, Ok(item))) => indexed_results.push((idx, item)),
+            Ok((_, Err(status))) => return status.into_response(),
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+    }
+    indexed_results.sort_by_key(|(idx, _)| *idx);
+    let seed_results = indexed_results
+        .into_iter()
+        .map(|(_, item)| item)
+        .collect::<Vec<_>>();
+
+    // Deduplicate all unique items across categories so `load_emby_catalog_batch_context` runs
+    // once for the entire response instead of once per seed category.
+    struct PendingRecommendationCategory {
+        recommendation_type: &'static str,
+        baseline_item_name: String,
+        category_id: String,
+        item_indices: Vec<usize>,
+    }
+
+    let mut unique_items: Vec<CatalogItem> = Vec::new();
+    let mut index_by_id: HashMap<String, usize> = HashMap::new();
+    let mut pending_categories: Vec<PendingRecommendationCategory> = Vec::new();
+    for (seed, recommendation_type, items) in seed_results.into_iter().flatten() {
+        if items.is_empty() {
             continue;
         }
-        let items = match emby_catalog_items_for_user_with_preferred_source(
-            &state,
-            &user_id_string,
-            &similar_page,
-            query.fields.as_deref(),
-            auth_principal.can_download(),
-            auth_principal.can_manage_server(),
-            None,
-        )
-        .await
-        {
-            Ok(items) => items,
-            Err(status) => return status.into_response(),
-        };
-        categories.push(json!({
-            "Items": items,
-            "RecommendationType": recommendation_type,
-            "BaselineItemName": seed.title,
-            "CategoryId": emby_public_id(&seed.id),
-        }));
+        let mut item_indices = Vec::with_capacity(items.len());
+        for item in items {
+            let idx = if let Some(&existing) = index_by_id.get(&item.id) {
+                existing
+            } else {
+                let next_idx = unique_items.len();
+                index_by_id.insert(item.id.clone(), next_idx);
+                unique_items.push(item);
+                next_idx
+            };
+            item_indices.push(idx);
+        }
+        pending_categories.push(PendingRecommendationCategory {
+            recommendation_type,
+            baseline_item_name: seed.title,
+            category_id: emby_public_id(&seed.id),
+            item_indices,
+        });
     }
+
+    let ctx = match load_emby_catalog_batch_context(
+        &state,
+        &user_id_string,
+        &unique_items,
+        query.fields.as_deref(),
+    )
+    .await
+    {
+        Ok(ctx) => ctx,
+        Err(status) => return status.into_response(),
+    };
+
+    struct EmbyRecommendationItemsView<'a> {
+        unique_items: &'a [CatalogItem],
+        item_indices: &'a [usize],
+        ctx: &'a EmbyCatalogBatchContext,
+        render: EmbyCatalogBatchRenderOptions<'a>,
+    }
+
+    impl Serialize for EmbyRecommendationItemsView<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut seq = serializer.serialize_seq(Some(self.item_indices.len()))?;
+            for &index in self.item_indices {
+                if let Some(item) = self.unique_items.get(index) {
+                    let view = self.ctx.item_view(item, index, &self.render);
+                    seq.serialize_element(&view)?;
+                }
+            }
+            seq.end()
+        }
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct EmbyRecommendationCategoryView<'a> {
+        items: EmbyRecommendationItemsView<'a>,
+        recommendation_type: &'static str,
+        baseline_item_name: &'a str,
+        category_id: &'a str,
+    }
+
+    let can_download = auth_principal.can_download();
+    let can_delete = auth_principal.can_manage_server();
+    let categories: Vec<EmbyRecommendationCategoryView<'_>> = pending_categories
+        .iter()
+        .map(|category| EmbyRecommendationCategoryView {
+            items: EmbyRecommendationItemsView {
+                unique_items: &unique_items,
+                item_indices: &category.item_indices,
+                ctx: &ctx,
+                render: EmbyCatalogBatchRenderOptions {
+                    server_id: &state.server_id,
+                    can_download,
+                    can_delete,
+                    preferred_source_id: None,
+                    group_counts: None,
+                    member_counts: None,
+                    force_is_folder: false,
+                },
+            },
+            recommendation_type: category.recommendation_type,
+            baseline_item_name: &category.baseline_item_name,
+            category_id: &category.category_id,
+        })
+        .collect();
     Json(categories).into_response()
 }
 
@@ -2629,24 +2831,17 @@ pub(in super::super) async fn emby_shows_upcoming(
         }
         Err(CatalogError::Storage(_)) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
-    let items = match emby_catalog_items_for_user_with_preferred_source(
+    emby_catalog_page_for_user_with_preferred_source_and_options(
         &state,
         &principal.user_id_string(),
         &page,
         query.fields.as_deref(),
         auth_principal.can_download(),
-        auth_principal.can_manage_server(),
-        None,
+        EmbyCatalogPageOptions {
+            can_delete: auth_principal.can_manage_server(),
+            preferred_source_id: None,
+            include_start_index: true,
+        },
     )
     .await
-    {
-        Ok(items) => items,
-        Err(status) => return status.into_response(),
-    };
-    Json(json!({
-        "Items": items,
-        "TotalRecordCount": page.total,
-        "StartIndex": start_index,
-    }))
-    .into_response()
 }

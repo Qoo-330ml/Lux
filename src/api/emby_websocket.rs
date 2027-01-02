@@ -489,8 +489,19 @@ async fn run_connection(mut socket: WebSocket, context: ConnectionContext) {
             if let Some(result) = sessions_result {
                 match result {
                     Ok(entries) => {
-                        let payload =
-                            json!({"MessageType": "Sessions", "Data": entries}).to_string();
+                        #[derive(Serialize)]
+                        struct SessionsMessage<'a, T: Serialize> {
+                            #[serde(rename = "MessageType")]
+                            message_type: &'static str,
+                            #[serde(rename = "Data")]
+                            data: &'a T,
+                        }
+                        let Ok(payload) = serde_json::to_string(&SessionsMessage {
+                            message_type: "Sessions",
+                            data: &entries,
+                        }) else {
+                            continue;
+                        };
                         if payload_fits(&payload, &limits) {
                             if !send_bounded(
                                 &mut socket,

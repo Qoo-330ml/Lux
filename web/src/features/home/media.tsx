@@ -1,21 +1,21 @@
 import { ChevronRight, Database, MessageSquareText, MoreHorizontal, Play, ScanLine, ScanSearch, X } from "lucide-react";
-import { QueryClientContext, useQuery, type QueryClient } from "@tanstack/react-query";
+import { QueryClientContext } from "@tanstack/react-query";
 import { createPortal } from "react-dom";
 import { Link } from "react-router-dom";
-import { memo, useCallback, useContext, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type MouseEvent, type ReactNode } from "react";
+import { memo, useCallback, useContext, useMemo, useRef, useState, type CSSProperties, type MouseEvent, type ReactNode } from "react";
 import { HorizontalScrollRail } from "../../components/layout/HorizontalScrollRail";
 import { api } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
 import { GLOBAL_COLLECTION_LIBRARY_ID } from "../../lib/api/types";
-import type { AuthSession, Library, MediaItem } from "../../lib/api/types";
+import type { Library, MediaItem, MetadataRefreshMode } from "../../lib/api/types";
+import { useCurrentUser } from "../../lib/auth/current-user-context";
 import { MediaCardEditors } from "./media-card-editors";
 import { MediaCardVisual, MediaCardCopy } from "./media-card-visual";
 import { useImageVariants } from "../../lib/media/image-variants";
 import { MediaCardOverlay } from "./media-card-overlay";
-import { useItemMetadataRefreshMode } from "../media/useItemMetadataRefreshMode";
 import { positionMediaActionMenuAtPoint } from "../media/MediaActionMenu";
 import { usePopoverPosition } from "../media/usePopoverPosition";
-import { useLibraryGridKeepAlive } from "../library/LibraryGrid";
+import { useLibraryGridKeepAlive } from "../library/libraryGridKeepAliveContext";
 import { useTouchLongPress } from "../../lib/hooks/useTouchLongPress";
 import type { MediaCardEditor } from "./media-card-editors";
 import { EpisodeCount, MediaPlaceholder, Rating, episodeTitle, imageUrl, mediaTitle, mediaTypeLabel, playbackProgress, playbackPositionTicks, remainingRuntimeLabel } from "../../lib/media/display";
@@ -25,17 +25,11 @@ const NON_DOWNLOADABLE_ITEM_TYPES = new Set(["SERIES", "SEASON", "BOX_SET", "FOL
 
 export const MediaCard = memo(function MediaCard({ item, landscape = false, metadataAttention = false, detailSearch, selectionMode = false, selected = false, folderHref, detailHref: detailHrefOverride, readOnly = false, artOverlay, onSelectionChange }: { item: MediaItem; landscape?: boolean; metadataAttention?: boolean; detailSearch?: string; selectionMode?: boolean; selected?: boolean; folderHref?: string; detailHref?: string; readOnly?: boolean; artOverlay?: ReactNode; onSelectionChange?: (itemId: string, selected: boolean) => void }) {
   const queryClient = useContext(QueryClientContext);
-  const session = useQuery({
-    queryKey: queryKeys.me,
-    queryFn: () => api.me(),
-    enabled: false,
-  });
-  const currentUser = session.data?.user;
+  const currentUser = useCurrentUser();
   const canManageMedia = currentUser ? currentUser.canManageServer === true : true;
   const canDownloadMedia = currentUser ? currentUser.canDownload !== false : true;
   const hasContextMenuActions = canManageMedia
     || (canDownloadMedia && !NON_DOWNLOADABLE_ITEM_TYPES.has(item.itemType ?? ""));
-  const metadataRefreshMode = useItemMetadataRefreshMode(item, !readOnly && canManageMedia);
   const [editor, setEditor] = useState<MediaCardEditor>();
   const [contextPoint, setContextPoint] = useState<{ x: number; y: number } | null>(null);
   const [actionError, setActionError] = useState<string>();
@@ -57,16 +51,16 @@ export const MediaCard = memo(function MediaCard({ item, landscape = false, meta
     }
   }, [item.id, queryClient]);
 
-  const refreshMetadata = useCallback(async () => {
+  const refreshMetadata = useCallback(async (mode?: MetadataRefreshMode) => {
     setActionError(undefined);
     setActionNotice(undefined);
     try {
-      await api.startItemMetadataRefresh(item.id, metadataRefreshMode ?? "FILL_MISSING");
+      await api.startItemMetadataRefresh(item.id, mode ?? "FILL_MISSING");
       setActionNotice("刷新任务已提交");
     } catch (cause) {
       setActionError(cause instanceof Error ? cause.message : "元数据刷新任务提交失败，请重试。");
     }
-  }, [item.id, metadataRefreshMode]);
+  }, [item.id]);
 
   const scanLibrary = useCallback(async () => {
     setActionError(undefined);
@@ -90,7 +84,7 @@ export const MediaCard = memo(function MediaCard({ item, landscape = false, meta
   const closeDeleteDialog = useCallback(() => setDeleteOpen(false), []);
   const markDeleted = useCallback(() => setDeleted(true), []);
   const noteVersionDeleted = useCallback(() => setActionNotice("已删除默认视频版本"), []);
-  const refresh = useCallback(() => void refreshMetadata(), [refreshMetadata]);
+  const refresh = useCallback((mode?: MetadataRefreshMode) => void refreshMetadata(mode), [refreshMetadata]);
   const scan = useCallback(() => void scanLibrary(), [scanLibrary]);
   const lockMetadata = useCallback(() => void setMetadataLock(true), [setMetadataLock]);
   const unlockMetadata = useCallback(() => void setMetadataLock(false), [setMetadataLock]);
@@ -138,7 +132,7 @@ export const MediaCard = memo(function MediaCard({ item, landscape = false, meta
         onContextMenu={openContextMenu}
         {...longPress.handlers}
       >
-        <MediaCardOverlay item={item} selectionMode={selectionMode} selected={selected} readOnly={readOnly} canManageMedia={canManageMedia} canDownload={canDownloadMedia} artOverlay={artOverlay} onSelectionChange={onSelectionChange} onEditorChange={openEditor} onScrapeDanmaku={openDanmaku} contextPoint={contextPoint} onDelete={openDeleteDialog} onRefreshMetadata={refresh} refreshMode={metadataRefreshMode} onScanFolder={scan} onLockMetadata={lockMetadata} onUnlockMetadata={unlockMetadata}>
+        <MediaCardOverlay item={item} selectionMode={selectionMode} selected={selected} readOnly={readOnly} canManageMedia={canManageMedia} canDownload={canDownloadMedia} artOverlay={artOverlay} onSelectionChange={onSelectionChange} onEditorChange={openEditor} onScrapeDanmaku={openDanmaku} contextPoint={contextPoint} onDelete={openDeleteDialog} onRefreshMetadata={refresh} onScanFolder={scan} onLockMetadata={lockMetadata} onUnlockMetadata={unlockMetadata}>
           {visual}
         </MediaCardOverlay>
         <MediaCardCopy item={item} metadataAttention={metadataAttention} href={item.itemType === "FOLDER" ? folderHref : detailHref} />
@@ -495,14 +489,6 @@ function libraryMosaicMeta(library: Library, isSystemCollection: boolean) {
   }
 }
 
-function useOptionalSessionUser(queryClient: QueryClient | undefined) {
-  return useSyncExternalStore(
-    (onStoreChange) => (queryClient ? queryClient.getQueryCache().subscribe(onStoreChange) : () => {}),
-    () => queryClient?.getQueryData<AuthSession>(queryKeys.me)?.user,
-    () => queryClient?.getQueryData<AuthSession>(queryKeys.me)?.user,
-  );
-}
-
 export function LibraryCard({
   library,
   coverItems,
@@ -517,7 +503,7 @@ export function LibraryCard({
   subtitle?: string;
 }) {
   const queryClient = useContext(QueryClientContext);
-  const currentUser = useOptionalSessionUser(queryClient);
+  const currentUser = useCurrentUser();
   const canManageLibraries = currentUser ? currentUser.canManageServer === true : true;
   const isSystemCollection = library.id === GLOBAL_COLLECTION_LIBRARY_ID;
   const canOpenMenu = !isSystemCollection && canManageLibraries;

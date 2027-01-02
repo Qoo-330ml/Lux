@@ -546,10 +546,10 @@ fn push_system_log_filters(
         sep.push_unseparated(")");
     }
     if categories.len() == 1 {
-        qb.push(" AND LOWER(category) = ");
+        qb.push(" AND category = ");
         qb.push_bind(categories[0].clone());
     } else if categories.len() > 1 {
-        qb.push(" AND LOWER(category) IN (");
+        qb.push(" AND category IN (");
         let mut sep = qb.separated(", ");
         for c in categories {
             sep.push_bind(c.clone());
@@ -591,11 +591,12 @@ impl Store {
                 } else {
                     created_at.clone()
                 };
+                let category = e.category.trim().to_ascii_lowercase();
                 sqlx::query(
                     "INSERT INTO system_logs (level, category, message, metadata, created_at) VALUES (?, ?, ?, ?, ?)",
                 )
                 .bind(&e.level)
-                .bind(&e.category)
+                .bind(&category)
                 .bind(&e.message)
                 .bind(&e.metadata)
                 .bind(&ts)
@@ -1416,13 +1417,19 @@ impl Store {
         batch_size: i64,
     ) -> Result<u64> {
         let batch_size = batch_size.max(1);
+        // Compute a sargable index upper bound (+16h covers max UTC+14 offset and space-formatted
+        // timestamps) so SQLite uses the B-tree index on `{time_col}` to skip recent rows while
+        // still validating mixed-format boundary rows via `datetime(...)`.
+        let upper_bound_iso = parse_compat_timestamp(cutoff_iso)
+            .map(|dt| (dt + ChronoDuration::hours(16)).to_rfc3339())
+            .unwrap_or_else(|| cutoff_iso.to_owned());
         let stmt = if extra_where.trim().is_empty() {
             format!(
-                "DELETE FROM {table} WHERE {pk_col} IN (SELECT {pk_col} FROM {table} WHERE {time_col} IS NOT NULL AND {time_col} <> '' AND datetime({time_col}) IS NOT NULL AND datetime({time_col}) < datetime(?) LIMIT ?)"
+                "DELETE FROM {table} WHERE {pk_col} IN (SELECT {pk_col} FROM {table} WHERE {time_col} > '' AND {time_col} < ? AND datetime({time_col}) IS NOT NULL AND datetime({time_col}) < datetime(?) LIMIT ?)"
             )
         } else {
             format!(
-                "DELETE FROM {table} WHERE {pk_col} IN (SELECT {pk_col} FROM {table} WHERE {time_col} IS NOT NULL AND {time_col} <> '' AND datetime({time_col}) IS NOT NULL AND datetime({time_col}) < datetime(?) AND ({extra_where}) LIMIT ?)"
+                "DELETE FROM {table} WHERE {pk_col} IN (SELECT {pk_col} FROM {table} WHERE {time_col} > '' AND {time_col} < ? AND datetime({time_col}) IS NOT NULL AND datetime({time_col}) < datetime(?) AND ({extra_where}) LIMIT ?)"
             )
         };
 
@@ -1430,8 +1437,10 @@ impl Store {
         loop {
             let affected = with_busy_retry(|| {
                 let sql = sqlx::AssertSqlSafe(stmt.clone());
+                let upper = upper_bound_iso.clone();
                 async move {
                     let res = sqlx::query(sql)
+                        .bind(&upper)
                         .bind(cutoff_iso)
                         .bind(batch_size)
                         .execute(self.pool())

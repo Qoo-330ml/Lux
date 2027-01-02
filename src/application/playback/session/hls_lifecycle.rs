@@ -94,11 +94,33 @@ impl WebPlaybackSessionService {
         Ok(())
     }
 
-    /// Current administrator transcoding policy; unreadable rows fall back to defaults.
+    /// Current administrator transcoding policy; cached for [`CACHE_TTL`] and updated immediately
+    /// by [`Self::apply_transcoding_settings`]. Unreadable rows fall back to defaults.
     pub(crate) async fn transcoding_settings(
         &self,
     ) -> crate::application::transcoding::TranscodingSettings {
-        crate::application::transcoding::read_transcoding_settings(&self.database).await
+        let now = Instant::now();
+        {
+            let guard = self
+                .caches
+                .transcoding_settings
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((settings, stored_at)) = guard.as_ref()
+                && now.saturating_duration_since(*stored_at) < CACHE_TTL
+            {
+                return settings.clone();
+            }
+        }
+        let settings =
+            crate::application::transcoding::read_transcoding_settings(&self.database).await;
+        let mut guard = self
+            .caches
+            .transcoding_settings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some((settings.clone(), Instant::now()));
+        settings
     }
 
     /// Applies a policy change immediately so capability reporting and the next session agree.
@@ -106,6 +128,14 @@ impl WebPlaybackSessionService {
         &self,
         settings: &crate::application::transcoding::TranscodingSettings,
     ) {
+        {
+            let mut guard = self
+                .caches
+                .transcoding_settings
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = Some((settings.clone(), Instant::now()));
+        }
         self.hls.apply_settings(settings);
     }
 
@@ -113,8 +143,9 @@ impl WebPlaybackSessionService {
     pub(crate) async fn refresh_hardware_status(
         &self,
     ) -> crate::application::playback::hls::HardwareEncoderStatus {
-        let settings = self.transcoding_settings().await;
-        self.hls.apply_settings(&settings);
+        let settings =
+            crate::application::transcoding::read_transcoding_settings(&self.database).await;
+        self.apply_transcoding_settings(&settings);
         self.hls.probe_hardware_encoder().await
     }
 
@@ -153,6 +184,7 @@ impl WebPlaybackSessionService {
             )
             .await?
         {
+            self.caches.resource_contexts.remove(session.id.as_bytes());
             Ok(())
         } else {
             Err(WebPlaybackSessionError::NotFound)
@@ -529,19 +561,17 @@ impl WebPlaybackSessionService {
     ) -> Result<i64, WebPlaybackSessionError> {
         let now = unix_timestamp();
         let expires_at = now.saturating_add(WEB_PLAYBACK_SESSION_TTL_SECONDS);
-        if !self
+        let Some(play_session_id) = self
             .database
-            .touch_web_playback_session(session_id, user_id, expires_at, now)
+            .touch_web_playback_session_with_play_session_id(session_id, user_id, expires_at, now)
             .await?
-        {
+        else {
             return Err(WebPlaybackSessionError::NotFound);
-        }
-        if let Some(session) = self.database.find_web_playback_session(session_id).await? {
-            let _ = self
-                .database
-                .renew_existing_playback_admission(user_id, &session.play_session_id, now)
-                .await?;
-        }
+        };
+        let _ = self
+            .database
+            .renew_existing_playback_admission(user_id, &play_session_id, now)
+            .await?;
         Ok(expires_at)
     }
 
@@ -607,6 +637,7 @@ impl WebPlaybackSessionService {
         outcome: TranscodingOutcome,
         failure_reason: Option<&str>,
     ) -> Result<(), WebPlaybackSessionError> {
+        self.caches.resource_contexts.remove(session_id.as_bytes());
         let session = self.database.find_web_playback_session(session_id).await?;
         // Stopping also removes the HLS working directory, so the session identifier must be
         // resolved to a stored session owned by the caller before it is used.
@@ -680,26 +711,44 @@ impl WebPlaybackSessionService {
                 now: unix_timestamp(),
             })
             .await?;
-        let session = self
-            .database
-            .find_web_playback_session(event.session_id)
-            .await?;
+        let session = if event.state != "STOPPED"
+            && let Some(entry) = self
+                .caches
+                .resource_contexts
+                .lookup(event.session_id.as_bytes(), Instant::now())
+            && self
+                .database
+                .auth_cache()
+                .principal_is_current(entry.value().snapshot)
+            && entry.value().session.user_id == event.user_id
+        {
+            Some(entry.value().session.clone())
+        } else {
+            self.database
+                .find_web_playback_session(event.session_id)
+                .await?
+        };
         if matches!(
             claim,
             WebPlaybackEventClaim::Accepted | WebPlaybackEventClaim::Duplicate
         ) && event.state == "STOPPED"
-            && let Err(error) = self.hls.stop(event.session_id).await
         {
-            tracing::warn!(
-                session_id = %event.session_id,
-                %error,
-                "failed to release stopped Web HLS session"
-            );
+            self.caches
+                .resource_contexts
+                .remove(event.session_id.as_bytes());
+            if let Err(error) = self.hls.stop(event.session_id).await {
+                tracing::warn!(
+                    session_id = %event.session_id,
+                    %error,
+                    "failed to release stopped Web HLS session"
+                );
+            }
         }
         Ok((claim, session))
     }
 
     async fn stop_failed_hls_session(&self, session_id: &str) {
+        self.caches.resource_contexts.remove(session_id.as_bytes());
         if let Ok(Some(session)) = self.database.find_web_playback_session(session_id).await {
             record_transcoding_snapshot(
                 &self.database,

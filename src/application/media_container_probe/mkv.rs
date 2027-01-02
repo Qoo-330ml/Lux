@@ -59,6 +59,8 @@ const ID_BIT_DEPTH: u32 = 0x6264;
 const ID_CLUSTER: u32 = 0x1F43_B675;
 
 const MAX_FOLLOWUP_ELEMENT_BYTES: usize = 512 * 1024;
+const INFO_FOLLOWUP_BYTES: usize = 64 * 1024;
+const MAX_COALESCED_FOLLOWUP_GAP_BYTES: u64 = 256 * 1024;
 
 #[derive(Default)]
 struct MkvInfo {
@@ -183,10 +185,57 @@ pub(crate) async fn parse_mkv(
     }
 
     // If Info or Tracks sat past the initial head window (e.g., muxed at EOF), use SeekHead offsets.
+    // When both are missing and sit within a bounded window of each other, coalesce them into a
+    // single Range request instead of issuing two sequential round trips.
+    if info.is_none()
+        && streams.is_empty()
+        && let (Some(info_rel), Some(tracks_rel)) = (seek_info_offset, seek_tracks_offset)
+    {
+        let info_abs = segment_offset.saturating_add(info_rel);
+        let tracks_abs = segment_offset.saturating_add(tracks_rel);
+        let min_abs = info_abs.min(tracks_abs);
+        let gap = info_abs.abs_diff(tracks_abs);
+        if gap <= MAX_COALESCED_FOLLOWUP_GAP_BYTES {
+            let needed_tail = if info_abs <= tracks_abs {
+                MAX_FOLLOWUP_ELEMENT_BYTES
+            } else {
+                INFO_FOLLOWUP_BYTES
+            };
+            let fetch_len = (gap as usize)
+                .saturating_add(needed_tail)
+                .min(MAX_FOLLOWUP_ELEMENT_BYTES);
+            if let Ok(chunk) = source.read_range(min_abs, fetch_len).await {
+                let info_off = (info_abs - min_abs) as usize;
+                if info_off < chunk.data.len()
+                    && let Some((ID_INFO, size, payload_start)) =
+                        read_element_header(&chunk.data, info_off)
+                    && size.is_none_or(|len| {
+                        usize::try_from(len)
+                            .is_ok_and(|l| payload_start.saturating_add(l) <= chunk.data.len())
+                    })
+                {
+                    let end = element_end(payload_start, size, chunk.data.len());
+                    info = Some(parse_info(&chunk.data[payload_start..end]));
+                }
+                let tracks_off = (tracks_abs - min_abs) as usize;
+                if tracks_off < chunk.data.len()
+                    && let Some((ID_TRACKS, size, payload_start)) =
+                        read_element_header(&chunk.data, tracks_off)
+                    && size.is_none_or(|len| {
+                        usize::try_from(len)
+                            .is_ok_and(|l| payload_start.saturating_add(l) <= chunk.data.len())
+                    })
+                {
+                    let end = element_end(payload_start, size, chunk.data.len());
+                    streams = parse_tracks(&chunk.data[payload_start..end]);
+                }
+            }
+        }
+    }
     if info.is_none()
         && let Some(rel) = seek_info_offset
         && let Ok(chunk) = source
-            .read_range(segment_offset.saturating_add(rel), 64 * 1024)
+            .read_range(segment_offset.saturating_add(rel), INFO_FOLLOWUP_BYTES)
             .await
         && let Some((ID_INFO, size, payload_start)) = read_element_header(&chunk.data, 0)
     {

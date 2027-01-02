@@ -39,6 +39,16 @@ export default defineConfig({
               priority: 20,
             },
             {
+              name: 'vendor-icons',
+              test: /[\\/]node_modules[\\/]lucide-react[\\/]/,
+              priority: 15,
+            },
+            {
+              name: 'ui-primitives',
+              test: /[\\/]src[\\/]components[\\/]ui[\\/]/,
+              priority: 12,
+            },
+            {
               name: 'vendor-qrcode',
               test: /[\\/]node_modules[\\/](qrcode|dijkstrajs|pngjs)[\\/]/,
               priority: 10,

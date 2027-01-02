@@ -46,11 +46,11 @@
 
 .lux-main-detail { background: radial-gradient(circle at 50% -10%, rgba(56, 34, 50, .22), transparent 42%), var(--lux-bg); }
 
-.lux-home { position: relative; isolation: isolate; min-height: 100vh; min-height: 100dvh; transition: --lux-hero-tint-top .45s ease-in-out, --lux-hero-tint-bottom .45s ease-in-out, --lux-hero-tint-glow .45s ease-in-out; }
+.lux-home { position: relative; isolation: isolate; min-height: 100vh; min-height: 100dvh; }
 
-.lux-home.is-dragging { transition: none; }
+.lux-home-tint-bg { position: absolute; z-index: 0; top: 0; right: 0; left: 0; height: 1480px; pointer-events: none; transition: --lux-hero-tint-top .45s ease-in-out, --lux-hero-tint-bottom .45s ease-in-out, --lux-hero-tint-glow .45s ease-in-out; background: radial-gradient(ellipse 84% 44% at 50% 16%, color-mix(in srgb, var(--lux-hero-tint-glow) 34%, transparent) 0%, color-mix(in srgb, var(--lux-hero-tint-glow) 11%, transparent) 54%, transparent 82%), linear-gradient(180deg, var(--lux-hero-tint-top) 0%, var(--lux-hero-tint-top) 34%, var(--lux-hero-tint-bottom) 60%, color-mix(in srgb, var(--lux-hero-tint-bottom) 44%, transparent) 80%, transparent 100%); }
 
-.lux-home-tint-bg { position: absolute; z-index: 0; top: 0; right: 0; left: 0; height: 1480px; pointer-events: none; background: radial-gradient(ellipse 84% 44% at 50% 16%, color-mix(in srgb, var(--lux-hero-tint-glow) 34%, transparent) 0%, color-mix(in srgb, var(--lux-hero-tint-glow) 11%, transparent) 54%, transparent 82%), linear-gradient(180deg, var(--lux-hero-tint-top) 0%, var(--lux-hero-tint-top) 34%, var(--lux-hero-tint-bottom) 60%, color-mix(in srgb, var(--lux-hero-tint-bottom) 44%, transparent) 80%, transparent 100%); }
+.lux-home-tint-bg.is-dragging { transition: none; }
 
 .lux-hero { position: relative; z-index: 1; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; min-height: clamp(440px, 58vh, 540px); overflow: hidden; isolation: isolate; user-select: none; touch-action: pan-y; }
 
@@ -309,7 +309,7 @@
 
 .lux-library-card-menu-trigger { position: absolute; z-index: 5; right: 8px; bottom: 8px; display: grid; place-items: center; width: 44px; height: 44px; padding: 0; border: 0; border-radius: 50%; color: #fff; background: transparent; box-shadow: none; opacity: 0; pointer-events: none; transform: translateY(3px); transition: opacity .2s ease, transform .2s var(--lux-ease); }
 
-.lux-library-card-menu-trigger::before { position: absolute; inset: 0; width: 32px; height: 32px; margin: auto; box-sizing: border-box; border: 1px solid rgba(255,255,255,.22); border-radius: 50%; background: rgba(16,16,20,.68); box-shadow: 0 6px 16px rgba(0,0,0,.3); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); content: ""; pointer-events: none; transition: background .2s ease, border-color .2s ease; }
+.lux-library-card-menu-trigger::before { position: absolute; inset: 0; width: 32px; height: 32px; margin: auto; box-sizing: border-box; border: 1px solid rgba(255,255,255,.22); border-radius: 50%; background: rgba(16,16,20,.8); box-shadow: 0 6px 16px rgba(0,0,0,.3); content: ""; pointer-events: none; transition: background .2s ease, border-color .2s ease; }
 
 .lux-library-card-menu-trigger-icon { position: relative; z-index: 1; display: grid; place-items: center; }
 
@@ -345,19 +345,19 @@ button.lux-media-card-link:focus-visible { outline: 2px solid var(--lux-focus-ri
 
 .lux-media-card:hover .lux-media-art { box-shadow: var(--lux-poster-shadow-hover); }
 
-.lux-rating { position: absolute; z-index: 4; top: 8px; right: 8px; display: inline-flex; align-items: center; gap: 3px; max-width: calc(100% - 16px); padding: 2px 6px; overflow: hidden; border: 0; border-radius: 999px; color: rgba(255,255,255,.96); background: rgba(0,0,0,.52); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); font-size: .62rem; line-height: 1.2; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.lux-rating { position: absolute; z-index: 4; top: 8px; right: 8px; display: inline-flex; align-items: center; gap: 3px; max-width: calc(100% - 16px); padding: 2px 6px; overflow: hidden; border: 0; border-radius: 999px; color: rgba(255,255,255,.96); background: rgba(12,12,16,.74); font-size: .62rem; line-height: 1.2; font-variant-numeric: tabular-nums; white-space: nowrap; }
 
 .lux-rating::before { content: "★"; color: #f5b942; font-size: .78em; line-height: 1; }
 
 .lux-card-rating { right: auto; left: 8px; }
 
-.lux-card-favorite-badge { position: absolute; z-index: 4; top: 8px; right: 8px; display: grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; color: #ff4f6d; background: rgba(0,0,0,.52); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); pointer-events: none; }
+.lux-card-favorite-badge { position: absolute; z-index: 4; top: 8px; right: 8px; display: grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; color: #ff4f6d; background: rgba(12,12,16,.74); pointer-events: none; }
 
 .lux-media-art:has(.lux-media-episode-count) .lux-card-favorite-badge { top: 34px; }
 
 .lux-rating strong { font-weight: 700; }
 
-.lux-media-episode-count { position: absolute; z-index: 3; top: 8px; right: 8px; display: inline-flex; align-items: center; max-width: calc(100% - 16px); padding: 2px 6px; overflow: hidden; border: 0; border-radius: 999px; color: rgba(255,255,255,.94); background: rgba(0,0,0,.52); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); font-size: .61rem; font-weight: 650; line-height: 1.2; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.lux-media-episode-count { position: absolute; z-index: 3; top: 8px; right: 8px; display: inline-flex; align-items: center; max-width: calc(100% - 16px); padding: 2px 6px; overflow: hidden; border: 0; border-radius: 999px; color: rgba(255,255,255,.94); background: rgba(12,12,16,.74); font-size: .61rem; font-weight: 650; line-height: 1.2; font-variant-numeric: tabular-nums; white-space: nowrap; }
 
 .lux-media-card-landscape .lux-media-art { aspect-ratio: 16 / 9; border-radius: var(--lux-radius-md); }
 
@@ -377,7 +377,7 @@ button.lux-media-card-link:focus-visible { outline: 2px solid var(--lux-focus-ri
 
 .lux-continue-remove { position: absolute; z-index: 4; top: 4px; right: 4px; display: grid; place-items: center; width: 44px; height: 44px; padding: 0; border: 0; color: #fff; background: transparent; cursor: pointer; opacity: 0; pointer-events: none; transition: opacity .2s ease, transform .2s var(--lux-ease); }
 
-.lux-continue-remove::before { position: absolute; inset: 0; width: 30px; height: 30px; margin: auto; box-sizing: border-box; border: 1px solid rgba(255,255,255,.26); border-radius: 50%; background: rgba(14,14,18,.68); box-shadow: 0 6px 16px rgba(0,0,0,.32); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); content: ""; pointer-events: none; transition: background .2s ease, border-color .2s ease, transform .2s var(--lux-ease); }
+.lux-continue-remove::before { position: absolute; inset: 0; width: 30px; height: 30px; margin: auto; box-sizing: border-box; border: 1px solid rgba(255,255,255,.26); border-radius: 50%; background: rgba(14,14,18,.8); box-shadow: 0 6px 16px rgba(0,0,0,.32); content: ""; pointer-events: none; transition: background .2s ease, border-color .2s ease, transform .2s var(--lux-ease); }
 
 .lux-continue-remove-icon { position: relative; z-index: 1; display: grid; place-items: center; }
 
@@ -431,7 +431,7 @@ button.lux-media-card-link:focus-visible { outline: 2px solid var(--lux-focus-ri
   .lux-media-placeholder-spinner { animation: none; }
 }
 
-.lux-media-hover-play { position: absolute; z-index: 3; top: 50%; left: 50%; display: grid; place-items: center; width: 40px; height: 40px; border: 1px solid rgba(255,255,255,.22); border-radius: 50%; color: #fff; background: rgba(20,20,24,.72); box-shadow: 0 6px 18px rgba(0,0,0,.32); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); opacity: 0; transform: translate(-50%, -44%) scale(.86); transition: opacity .2s ease, transform .2s var(--lux-ease); }
+.lux-media-hover-play { position: absolute; z-index: 3; top: 50%; left: 50%; display: grid; place-items: center; width: 40px; height: 40px; border: 1px solid rgba(255,255,255,.22); border-radius: 50%; color: #fff; background: rgba(20,20,24,.82); box-shadow: 0 6px 18px rgba(0,0,0,.32); opacity: 0; transform: translate(-50%, -44%) scale(.86); transition: opacity .2s ease, transform .2s var(--lux-ease); }
 
 .lux-media-hover-play svg { transform: translateX(1px); }
 
@@ -439,7 +439,7 @@ button.lux-media-card-link:focus-visible { outline: 2px solid var(--lux-focus-ri
 
 .lux-media-card-landscape:hover .lux-media-hover-play { opacity: 1; transform: translate(-50%, -50%) scale(1); }
 
-.lux-media-art .lux-progress { position: absolute; z-index: 3; right: 10px; bottom: 9px; left: 10px; height: 3px; overflow: hidden; border-radius: 999px; background: rgba(255,255,255,.28); backdrop-filter: blur(8px); }
+.lux-media-art .lux-progress { position: absolute; z-index: 3; right: 10px; bottom: 9px; left: 10px; height: 3px; overflow: hidden; border-radius: 999px; background: rgba(255,255,255,.32); }
 
 .lux-media-art .lux-progress span { display: block; height: 100%; border-radius: inherit; background: #fff; }
 

@@ -159,6 +159,62 @@ impl WebPlaybackSessionService {
         client_ip: Option<IpAddr>,
     ) -> Result<PlaybackResourceUserState, WebPlaybackSessionError> {
         let now = unix_timestamp();
+        let epochs = self.database.auth_cache();
+        let cache_key = direct_ticket_cache_key(user_id, play_session_id);
+        if let Some(entry) = self
+            .caches
+            .direct_tickets
+            .lookup(&cache_key, Instant::now())
+        {
+            let cached = entry.value();
+            if epochs.principal_is_current(cached.snapshot) {
+                if cached.ticket.user_id != user_id || cached.ticket.expires_at != expires_at {
+                    return Err(WebPlaybackSessionError::NotFound);
+                }
+                if cached.ticket.revoked_at.is_some() {
+                    return Err(WebPlaybackSessionError::NotActive);
+                }
+                if cached.ticket.expires_at < now {
+                    self.caches.direct_tickets.remove(&cache_key);
+                    return Err(WebPlaybackSessionError::Expired);
+                }
+                if cached.ticket.created_at > now {
+                    return Err(WebPlaybackSessionError::NotFound);
+                }
+                if cached.user.is_disabled || cached.user.deleted_at.is_some() {
+                    return Err(WebPlaybackSessionError::NotFound);
+                }
+                // Always evaluate live `client_ip` against cached parsed CIDRs and remote policy.
+                if !cached.ip_rules.is_empty() {
+                    let Some(client_ip) = client_ip else {
+                        self.revoke_emby_direct_ticket_after_rule_hit(
+                            &cached.ticket,
+                            "IP_CONTEXT_MISSING",
+                        )
+                        .await?;
+                        return Err(WebPlaybackSessionError::AccessRulesUnavailable);
+                    };
+                    if ip_cidrs_match_address(&cached.ip_rules, client_ip) {
+                        self.revoke_emby_direct_ticket_after_rule_hit(&cached.ticket, "IP")
+                            .await?;
+                        return Err(WebPlaybackSessionError::NotActive);
+                    }
+                }
+                let is_remote = crate::network::RemoteAccessPolicy.is_remote_address(client_ip);
+                if is_remote && !cached.user.can_remote_access {
+                    return Err(WebPlaybackSessionError::PlaybackPolicyDenied);
+                }
+                return Ok(PlaybackResourceUserState {
+                    is_disabled: cached.user.is_disabled,
+                    is_admin: cached.user.is_admin,
+                    can_remote_access: cached.user.can_remote_access,
+                });
+            }
+        }
+
+        // Capture epoch snapshot before reading DB so concurrent revocations/rule updates cannot
+        // be overwritten by a stale cache fill.
+        let snapshot = epochs.principal_snapshot();
         if legacy_ticket {
             self.database
                 .ensure_legacy_emby_direct_playback_ticket(
@@ -169,9 +225,9 @@ impl WebPlaybackSessionService {
                 )
                 .await?;
         }
-        let Some(ticket) = self
+        let Some(StoredEmbyDirectPlaybackTicketWithUser { ticket, user }) = self
             .database
-            .find_emby_direct_playback_ticket(user_id, play_session_id)
+            .find_emby_direct_playback_ticket_with_user(user_id, play_session_id)
             .await?
         else {
             return Err(WebPlaybackSessionError::NotFound);
@@ -188,30 +244,44 @@ impl WebPlaybackSessionService {
         if ticket.created_at > now {
             return Err(WebPlaybackSessionError::NotFound);
         }
-        let Some(user) = self.database.find_user_by_id(user_id).await? else {
+        let Some(user) = user else {
             return Err(WebPlaybackSessionError::NotFound);
         };
         if user.is_disabled || user.deleted_at.is_some() {
             return Err(WebPlaybackSessionError::NotFound);
         }
-        self.enforce_emby_direct_ticket_access_rules(&ticket, client_ip)
-            .await?;
-        let is_remote = crate::network::RemoteAccessPolicy.is_remote_address(client_ip);
-        if is_remote && !user.can_remote_access {
-            return Err(WebPlaybackSessionError::PlaybackPolicyDenied);
-        }
-        Ok(PlaybackResourceUserState {
+        let user_state = PlaybackResourceUserState {
             is_disabled: user.is_disabled,
             is_admin: user.is_admin,
             can_remote_access: user.can_remote_access,
-        })
+        };
+        let ip_rules = self
+            .enforce_emby_direct_ticket_access_rules(&ticket, client_ip)
+            .await?;
+        if epochs.principal_is_current(snapshot) {
+            self.caches.direct_tickets.store(
+                cache_key,
+                CachedDirectPlaybackTicketContext {
+                    snapshot,
+                    ticket,
+                    user,
+                    ip_rules,
+                },
+                Instant::now(),
+            );
+        }
+        let is_remote = crate::network::RemoteAccessPolicy.is_remote_address(client_ip);
+        if is_remote && !user_state.can_remote_access {
+            return Err(WebPlaybackSessionError::PlaybackPolicyDenied);
+        }
+        Ok(user_state)
     }
 
     async fn enforce_emby_direct_ticket_access_rules(
         &self,
         ticket: &StoredEmbyDirectPlaybackTicket,
         client_ip: Option<IpAddr>,
-    ) -> Result<(), WebPlaybackSessionError> {
+    ) -> Result<Arc<[IpCidr]>, WebPlaybackSessionError> {
         let device_id = ticket
             .authorization_device_id
             .as_deref()
@@ -246,16 +316,36 @@ impl WebPlaybackSessionService {
             }
         }
 
-        let (ip_rules, device_or_client_matched) = self
-            .database
-            .evaluate_user_access_blacklist_snapshot(
+        let epochs = self.database.auth_cache();
+        let rules_epoch = epochs.principal_snapshot().rules;
+        let rule_snapshot = if let Some(cached) = self.caches.rule_snapshots.lookup(
+            &ticket.user_id,
+            device_id.as_deref(),
+            client_name.as_deref(),
+            rules_epoch,
+        ) {
+            cached
+        } else {
+            let (ip_rules, device_or_client_matched) = self
+                .database
+                .evaluate_user_access_blacklist_snapshot(
+                    &ticket.user_id,
+                    device_id.as_deref(),
+                    client_name.as_deref(),
+                    MAX_ACTIVE_IP_BLACKLIST_RULES_PER_REQUEST as i64 + 1,
+                )
+                .await?;
+            self.caches.rule_snapshots.store_raw(
                 &ticket.user_id,
                 device_id.as_deref(),
                 client_name.as_deref(),
-                MAX_ACTIVE_IP_BLACKLIST_RULES_PER_REQUEST as i64 + 1,
+                rules_epoch,
+                epochs.principal_snapshot().rules,
+                &ip_rules,
+                device_or_client_matched,
             )
-            .await?;
-        if device_or_client_matched {
+        };
+        if rule_snapshot.device_or_client_matched {
             let reason = match (device_id.as_deref(), client_name.as_deref()) {
                 (Some(_), None) => "DEVICE",
                 (None, Some(_)) => "CLIENT",
@@ -281,35 +371,33 @@ impl WebPlaybackSessionService {
             return Err(WebPlaybackSessionError::NotActive);
         }
 
-        if ip_rules.is_empty() {
-            return Ok(());
+        let cidrs = match rule_snapshot.ip_rules() {
+            Ok(cidrs) => Arc::clone(cidrs),
+            Err(IpBlacklistEvaluationError::InvalidStoredRule) => {
+                self.revoke_emby_direct_ticket_after_rule_hit(ticket, "IP_RULE_INVALID")
+                    .await?;
+                return Err(WebPlaybackSessionError::AccessRulesUnavailable);
+            }
+            Err(IpBlacklistEvaluationError::TooManyRules) => {
+                self.revoke_emby_direct_ticket_after_rule_hit(ticket, "IP_RULE_LIMIT")
+                    .await?;
+                return Err(WebPlaybackSessionError::AccessRulesUnavailable);
+            }
+        };
+        if cidrs.is_empty() {
+            return Ok(cidrs);
         }
         let Some(client_ip) = client_ip else {
             self.revoke_emby_direct_ticket_after_rule_hit(ticket, "IP_CONTEXT_MISSING")
                 .await?;
             return Err(WebPlaybackSessionError::AccessRulesUnavailable);
         };
-        match self
-            .ip_cidr_cache
-            .matches_address(client_ip, ip_rules.iter().map(String::as_str))
-        {
-            Ok(true) => {
-                self.revoke_emby_direct_ticket_after_rule_hit(ticket, "IP")
-                    .await?;
-                Err(WebPlaybackSessionError::NotActive)
-            }
-            Ok(false) => Ok(()),
-            Err(IpBlacklistEvaluationError::InvalidStoredRule) => {
-                self.revoke_emby_direct_ticket_after_rule_hit(ticket, "IP_RULE_INVALID")
-                    .await?;
-                Err(WebPlaybackSessionError::AccessRulesUnavailable)
-            }
-            Err(IpBlacklistEvaluationError::TooManyRules) => {
-                self.revoke_emby_direct_ticket_after_rule_hit(ticket, "IP_RULE_LIMIT")
-                    .await?;
-                Err(WebPlaybackSessionError::AccessRulesUnavailable)
-            }
+        if ip_cidrs_match_address(&cidrs, client_ip) {
+            self.revoke_emby_direct_ticket_after_rule_hit(ticket, "IP")
+                .await?;
+            return Err(WebPlaybackSessionError::NotActive);
         }
+        Ok(cidrs)
     }
 
     async fn revoke_emby_direct_ticket_after_rule_hit(
@@ -317,6 +405,10 @@ impl WebPlaybackSessionService {
         ticket: &StoredEmbyDirectPlaybackTicket,
         reason: &str,
     ) -> Result<(), WebPlaybackSessionError> {
+        self.caches.direct_tickets.remove(&direct_ticket_cache_key(
+            &ticket.user_id,
+            &ticket.play_session_id,
+        ));
         let now = unix_timestamp();
         let revoked = self
             .database
@@ -438,6 +530,39 @@ impl WebPlaybackSessionService {
     ) -> Result<AuthorizedWebPlaybackResource, WebPlaybackSessionError> {
         let session_id = verified.session_id;
         let now = unix_timestamp();
+        let epochs = self.database.auth_cache();
+        if let Some(entry) = self
+            .caches
+            .resource_contexts
+            .lookup(session_id.as_bytes(), Instant::now())
+        {
+            let cached = entry.value();
+            if epochs.principal_is_current(cached.snapshot) {
+                if cached.session.expires_at < now {
+                    self.caches.resource_contexts.remove(session_id.as_bytes());
+                    let _ = self.hls.stop(session_id).await;
+                    return Err(WebPlaybackSessionError::Expired);
+                }
+                // Always evaluate live `client_ip` against cached parsed CIDRs per request.
+                if !cached.ip_rules.is_empty() {
+                    let Some(client_ip) = client_ip else {
+                        self.stop_after_access_rule_rejection(&cached.session).await;
+                        return Err(WebPlaybackSessionError::AccessRulesUnavailable);
+                    };
+                    if ip_cidrs_match_address(&cached.ip_rules, client_ip) {
+                        self.stop_after_access_rule_rejection(&cached.session).await;
+                        return Err(WebPlaybackSessionError::NotActive);
+                    }
+                }
+                return Ok(AuthorizedWebPlaybackResource {
+                    session: cached.session.clone(),
+                    policy: cached.policy,
+                    user: cached.user,
+                });
+            }
+        }
+
+        let snapshot = epochs.principal_snapshot();
         let Some((session, access, live_user)) = self
             .database
             .find_web_playback_session_with_access_context(session_id)
@@ -452,12 +577,14 @@ impl WebPlaybackSessionService {
             let _ = self.hls.stop(session_id).await;
             return Err(WebPlaybackSessionError::Expired);
         }
-        if session.play_session_id.starts_with("lux-web:")
+        let ip_rules: Arc<[IpCidr]> = if session.play_session_id.starts_with("lux-web:")
             || session.play_session_id.starts_with("lux-emby:")
         {
             self.enforce_playback_access_rules(&session, &access, client_ip)
-                .await?;
-        }
+                .await?
+        } else {
+            Arc::from([])
+        };
         let (user, policy) = match live_user {
             Some((is_disabled, is_admin, can_remote_access, stored_policy)) => (
                 Some(PlaybackResourceUserState {
@@ -482,6 +609,19 @@ impl WebPlaybackSessionService {
                 return Err(WebPlaybackSessionError::PlaybackPolicyDenied);
             }
         }
+        if user.is_none_or(|state| !state.is_disabled) && epochs.principal_is_current(snapshot) {
+            self.caches.resource_contexts.store(
+                session_id.as_bytes().to_vec(),
+                CachedWebPlaybackResourceContext {
+                    snapshot,
+                    session: session.clone(),
+                    policy,
+                    user,
+                    ip_rules,
+                },
+                Instant::now(),
+            );
+        }
         Ok(AuthorizedWebPlaybackResource {
             session,
             policy,
@@ -494,7 +634,7 @@ impl WebPlaybackSessionService {
         session: &StoredWebPlaybackSession,
         access: &StoredWebPlaybackAccessContext,
         client_ip: Option<IpAddr>,
-    ) -> Result<(), WebPlaybackSessionError> {
+    ) -> Result<Arc<[IpCidr]>, WebPlaybackSessionError> {
         let device_id = access.device_id.as_deref().map(|value| {
             normalize_user_access_blacklist_value(UserAccessBlacklistRuleType::Device, value)
                 .map_err(|_| WebPlaybackSessionError::AccessRulesUnavailable)
@@ -521,36 +661,41 @@ impl WebPlaybackSessionService {
 
         let device_id = device_id.as_deref();
         let client_name = client_name.as_deref();
-        let (ip_rules, device_or_client_matched) = self
-            .database
-            .evaluate_user_access_blacklist_snapshot(
+        let epochs = self.database.auth_cache();
+        let rules_epoch = epochs.principal_snapshot().rules;
+        let rule_snapshot = if let Some(cached) =
+            self.caches
+                .rule_snapshots
+                .lookup(&session.user_id, device_id, client_name, rules_epoch)
+        {
+            cached
+        } else {
+            let (ip_rules, device_or_client_matched) = self
+                .database
+                .evaluate_user_access_blacklist_snapshot(
+                    &session.user_id,
+                    device_id,
+                    client_name,
+                    MAX_ACTIVE_IP_BLACKLIST_RULES_PER_REQUEST as i64 + 1,
+                )
+                .await
+                .map_err(|_| WebPlaybackSessionError::AccessRulesUnavailable)?;
+            self.caches.rule_snapshots.store_raw(
                 &session.user_id,
                 device_id,
                 client_name,
-                MAX_ACTIVE_IP_BLACKLIST_RULES_PER_REQUEST as i64 + 1,
+                rules_epoch,
+                epochs.principal_snapshot().rules,
+                &ip_rules,
+                device_or_client_matched,
             )
-            .await
-            .map_err(|_| WebPlaybackSessionError::AccessRulesUnavailable)?;
-        if device_or_client_matched {
+        };
+        if rule_snapshot.device_or_client_matched {
             self.stop_after_access_rule_rejection(session).await;
             return Err(WebPlaybackSessionError::NotActive);
         }
-        if ip_rules.is_empty() {
-            return Ok(());
-        }
-        if ip_rules.len() > MAX_ACTIVE_IP_BLACKLIST_RULES_PER_REQUEST {
-            self.stop_after_access_rule_rejection(session).await;
-            return Err(WebPlaybackSessionError::AccessRulesUnavailable);
-        }
-        let Some(client_ip) = client_ip else {
-            self.stop_after_access_rule_rejection(session).await;
-            return Err(WebPlaybackSessionError::AccessRulesUnavailable);
-        };
-        let matched = match self
-            .ip_cidr_cache
-            .matches_address(client_ip, ip_rules.iter().map(String::as_str))
-        {
-            Ok(matched) => matched,
+        let cidrs = match rule_snapshot.ip_rules() {
+            Ok(cidrs) => Arc::clone(cidrs),
             Err(
                 IpBlacklistEvaluationError::InvalidStoredRule
                 | IpBlacklistEvaluationError::TooManyRules,
@@ -559,14 +704,22 @@ impl WebPlaybackSessionService {
                 return Err(WebPlaybackSessionError::AccessRulesUnavailable);
             }
         };
-        if matched {
+        if cidrs.is_empty() {
+            return Ok(cidrs);
+        }
+        let Some(client_ip) = client_ip else {
+            self.stop_after_access_rule_rejection(session).await;
+            return Err(WebPlaybackSessionError::AccessRulesUnavailable);
+        };
+        if ip_cidrs_match_address(&cidrs, client_ip) {
             self.stop_after_access_rule_rejection(session).await;
             return Err(WebPlaybackSessionError::NotActive);
         }
-        Ok(())
+        Ok(cidrs)
     }
 
     async fn stop_after_access_rule_rejection(&self, session: &StoredWebPlaybackSession) {
+        self.caches.resource_contexts.remove(session.id.as_bytes());
         if let Err(error) = self.stop(&session.id, &session.user_id).await {
             tracing::warn!(
                 session_id = %session.id,
@@ -575,4 +728,12 @@ impl WebPlaybackSessionService {
             );
         }
     }
+}
+
+fn direct_ticket_cache_key(user_id: &str, play_session_id: &str) -> Vec<u8> {
+    let mut key = Vec::with_capacity(4 + user_id.len() + play_session_id.len());
+    key.extend_from_slice(&(user_id.len() as u32).to_le_bytes());
+    key.extend_from_slice(user_id.as_bytes());
+    key.extend_from_slice(play_session_id.as_bytes());
+    key
 }

@@ -13,11 +13,13 @@
 //!   302/307 STRM `Location` signing/rewriting.
 
 use std::collections::HashSet;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::ws::{
     CloseFrame as AxumCloseFrame, Message as AxumWsMsg, WebSocket, WebSocketUpgrade,
 };
@@ -52,14 +54,15 @@ use tracing::{debug, warn};
 
 use crate::auth::{
     DEFAULT_PLAYBACK_SIGNATURE_TTL_SECS, EmbyUserAccessStatus, PlaybackAuthIdentity,
-    check_emby_user_playback_access, extract_client_ip, extract_emby_device_id, extract_emby_token,
-    extract_emby_user_id, sign_playback_url, verify_emby_token_for_upstream,
+    check_emby_user_playback_access, check_emby_user_playback_access_with_groups,
+    extract_client_ip, extract_emby_device_id, extract_emby_token, extract_emby_user_id,
+    sign_playback_url, verify_emby_token_for_upstream,
 };
 use crate::redirect302::{
     OptionalPeerIp, build_content_disposition, compute_source_key, expired_notice_stream_response,
-    extract_user_agent, fetch_emby_user_group_ids, ip_matches_trusted_proxies,
-    is_expired_notice_enabled, resolve_source_with_context,
-    resolve_source_with_context_and_priority, serve_resolved_playback, should_proxy_stream,
+    extract_user_agent, ip_matches_trusted_proxies, is_expired_notice_enabled,
+    resolve_source_with_context, resolve_source_with_context_and_priority, serve_resolved_playback,
+    should_proxy_stream,
 };
 use crate::state::{AppState, effective_emby_detail_preheat_debounce_ms};
 
@@ -1605,18 +1608,75 @@ fn parse_yaml_bool_flag(val: &serde_yaml_ng::Value) -> Option<bool> {
     None
 }
 
-fn is_no_redirect_policy_enabled(state: &AppState, target: &EmbyProxyTarget) -> bool {
-    if let Ok(env_val) = std::env::var("HEXGATE_NO_REDIRECT_POLICY") {
+fn no_redirect_policy_env_override() -> Option<bool> {
+    static ENV_OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    *ENV_OVERRIDE.get_or_init(|| {
+        let env_val = std::env::var("HEXGATE_NO_REDIRECT_POLICY").ok()?;
         let low = env_val.trim().to_ascii_lowercase();
         if matches!(low.as_str(), "true" | "1" | "on" | "yes") {
-            return true;
+            Some(true)
+        } else if matches!(low.as_str(), "false" | "0" | "off" | "no") {
+            Some(false)
+        } else {
+            None
         }
-        if matches!(low.as_str(), "false" | "0" | "off" | "no") {
-            return false;
+    })
+}
+
+fn emby_proxy_target_cache_key(target: &EmbyProxyTarget) -> String {
+    match target {
+        EmbyProxyTarget::Primary => "primary".to_owned(),
+        EmbyProxyTarget::Additional {
+            listen_port,
+            server_id,
+        } => format!("add:{server_id}:{listen_port}"),
+        EmbyProxyTarget::AdditionalByIndex(i) => format!("idx:{i}"),
+        EmbyProxyTarget::AdditionalSlot(slot) => {
+            let guard = slot.read();
+            format!("slot:{}:{}", guard.server_id, guard.listen_port)
         }
     }
-    let cfg = state.config.read();
-    if let Some(srv) = resolve_additional_server(&cfg, target)
+}
+
+fn compute_proxy_policy_digest(
+    cfg: &HexgateConfig,
+    target: &EmbyProxyTarget,
+    no_redirect_policy: bool,
+) -> u64 {
+    let mut h = DefaultHasher::new();
+    no_redirect_policy.hash(&mut h);
+    cfg.server.listen_addr.hash(&mut h);
+    cfg.server.playback_listen_addr.hash(&mut h);
+    cfg.system.host.hash(&mut h);
+    cfg.system.public_host.hash(&mut h);
+    cfg.strm.redirect_host.hash(&mut h);
+    cfg.emby.url.hash(&mut h);
+    cfg.emby
+        .extra
+        .get("standard_strm_host")
+        .and_then(|v| v.as_str())
+        .hash(&mut h);
+    if let Some(srv) = resolve_additional_server(cfg, target) {
+        srv.port.hash(&mut h);
+        srv.url.hash(&mut h);
+        srv.extra
+            .get("standard_strm_host")
+            .and_then(|v| v.as_str())
+            .hash(&mut h);
+    }
+    cfg.strm.tasks.len().hash(&mut h);
+    for task in &cfg.strm.tasks {
+        task.redirect_port.hash(&mut h);
+        cfg.effective_strm_redirect_host(task).hash(&mut h);
+    }
+    h.finish()
+}
+
+fn is_no_redirect_policy_enabled_with_cfg(cfg: &HexgateConfig, target: &EmbyProxyTarget) -> bool {
+    if let Some(env_flag) = no_redirect_policy_env_override() {
+        return env_flag;
+    }
+    if let Some(srv) = resolve_additional_server(cfg, target)
         && let Some(val) = srv.extra.get("no_redirect_policy")
         && let Some(b) = parse_yaml_bool_flag(val)
     {
@@ -1635,6 +1695,41 @@ fn is_no_redirect_policy_enabled(state: &AppState, target: &EmbyProxyTarget) -> 
         }
     }
     false
+}
+
+/// Resolve cached `(allowed_hosts, no_redirect_policy)` for `target` without reallocating or
+/// parsing env vars on every request, automatically refreshing when config changes.
+fn resolve_emby_proxy_policy(state: &AppState, target: &EmbyProxyTarget) -> (Arc<[String]>, bool) {
+    let target_key = emby_proxy_target_cache_key(target);
+    let (digest, no_redirect_policy) = {
+        let cfg = state.config.read();
+        let no_redir = is_no_redirect_policy_enabled_with_cfg(&cfg, target);
+        (
+            compute_proxy_policy_digest(&cfg, target, no_redir),
+            no_redir,
+        )
+    };
+    if let Some(entry) = state.emby_proxy_policy_cache.get(&target_key)
+        && entry.config_digest == digest
+    {
+        return (Arc::clone(&entry.allowed_hosts), entry.no_redirect_policy);
+    }
+    let allowed_hosts: Arc<[String]> = resolve_standard_strm_hosts(state, target).into();
+    state.emby_proxy_policy_cache.insert(
+        target_key,
+        crate::state::CachedEmbyProxyPolicy {
+            config_digest: digest,
+            allowed_hosts: Arc::clone(&allowed_hosts),
+            no_redirect_policy,
+        },
+    );
+    (allowed_hosts, no_redirect_policy)
+}
+
+#[allow(dead_code)]
+fn is_no_redirect_policy_enabled(state: &AppState, target: &EmbyProxyTarget) -> bool {
+    let cfg = state.config.read();
+    is_no_redirect_policy_enabled_with_cfg(&cfg, target)
 }
 
 fn is_emby_danmu_request(path: &str) -> bool {
@@ -1775,10 +1870,10 @@ async fn handle_emby_proxy(
         return handle_websocket_proxy(state, upstream, client_ip, local_shutdown_rx, req).await;
     }
 
-    let allowed_hosts = resolve_standard_strm_hosts(&state, &target);
+    let (allowed_hosts, no_redirect_policy) = resolve_emby_proxy_policy(&state, &target);
 
     // 2b. P2-01: Respect `no_redirect_policy` switch — bypass all 302/proxy intercepts cleanly
-    if is_no_redirect_policy_enabled(&state, &target) {
+    if no_redirect_policy {
         return proxy_http_transparent(
             &state,
             &upstream,
@@ -2377,7 +2472,7 @@ pub(crate) async fn resolve_expired_notice_url_for_request(
 async fn handle_playback_info_intercept(
     state: AppState,
     upstream: UpstreamTarget,
-    allowed_hosts: Vec<String>,
+    allowed_hosts: Arc<[String]>,
     item_id: String,
     client_ip: String,
     peer_ip: Option<IpAddr>,
@@ -2432,11 +2527,11 @@ async fn handle_playback_info_intercept(
         .is_some_and(|ct| ct.contains("json"));
 
     if status != StatusCode::OK || !is_json {
-        return rebuild_buffered_response(status, &resp_headers, resp_bytes.to_vec());
+        return rebuild_buffered_response(status, &resp_headers, resp_bytes);
     }
 
     let Ok(mut doc) = serde_json::from_slice::<Value>(&resp_bytes) else {
-        return rebuild_buffered_response(status, &resp_headers, resp_bytes.to_vec());
+        return rebuild_buffered_response(status, &resp_headers, resp_bytes);
     };
 
     if state.config.read().emby.media_segments.enabled {
@@ -2528,9 +2623,10 @@ async fn handle_playback_info_intercept(
     // D1-P1-5: Enforce expired/banned user blocking for ALL `IsPlayback=true` requests with
     // `MediaSources` (even when `found_source` is `None`, e.g. local-only or mixed local+cloud
     // with `MediaSourceId=local-ms`) BEFORE returning or signing any remaining cloud URLs!
-    let mut cached_access: Option<EmbyUserAccessStatus> = None;
+    let mut cached_access: Option<(EmbyUserAccessStatus, Vec<String>)> = None;
     if is_playback && doc.get("MediaSources").is_some() {
-        let access = check_emby_user_playback_access(&state, &emby_uid).await;
+        let (access, user_groups) =
+            check_emby_user_playback_access_with_groups(&state, &emby_uid).await;
         match access {
             EmbyUserAccessStatus::Banned { reason, .. }
             | EmbyUserAccessStatus::Expired { reason, .. } => {
@@ -2574,7 +2670,9 @@ async fn handle_playback_info_intercept(
                     {
                         resp_headers.insert(CONTENT_DISPOSITION, cd);
                     }
-                    let out = serde_json::to_vec(&doc).unwrap_or_else(|_| resp_bytes.to_vec());
+                    let out = serde_json::to_vec(&doc)
+                        .map(Bytes::from)
+                        .unwrap_or(resp_bytes);
                     return rebuild_buffered_response(status, &resp_headers, out);
                 }
                 return (
@@ -2584,15 +2682,15 @@ async fn handle_playback_info_intercept(
                     .into_response();
             }
             other => {
-                cached_access = Some(other);
+                cached_access = Some((other, user_groups));
             }
         }
     }
 
     if let Some(cloud_src) = found_source {
-        let access = match cached_access {
+        let (access, user_groups) = match cached_access {
             Some(a) => a,
-            None => check_emby_user_playback_access(&state, &emby_uid).await,
+            None => check_emby_user_playback_access_with_groups(&state, &emby_uid).await,
         };
         if let EmbyUserAccessStatus::Allowed {
             user_id,
@@ -2600,7 +2698,6 @@ async fn handle_playback_info_intercept(
             group_id,
         } = access
         {
-            let user_groups = fetch_emby_user_group_ids(&state, &user_id).await;
             let route_ctx = PlaybackRouteContext {
                 emby_user_id: user_id,
                 emby_user_name: user_name,
@@ -2730,7 +2827,9 @@ async fn handle_playback_info_intercept(
         is_playback,
     );
 
-    let out = serde_json::to_vec(&doc).unwrap_or_else(|_| resp_bytes.to_vec());
+    let out = serde_json::to_vec(&doc)
+        .map(Bytes::from)
+        .unwrap_or(resp_bytes);
     rebuild_buffered_response(status, &resp_headers, out)
 }
 
@@ -2808,23 +2907,21 @@ fn schedule_detail_preheat(
                     }
                 },
             };
-            let access = check_emby_user_playback_access(&st, &uid).await;
+            let (access, user_groups) =
+                check_emby_user_playback_access_with_groups(&st, &uid).await;
             let route_ctx = match access {
                 EmbyUserAccessStatus::Allowed {
                     user_id,
                     user_name,
                     group_id,
-                } => {
-                    let user_groups = fetch_emby_user_group_ids(&st, &user_id).await;
-                    PlaybackRouteContext {
-                        emby_user_id: user_id,
-                        emby_user_name: user_name,
-                        emby_group_id: group_id,
-                        client_ip: ip,
-                        user_agent: ua,
-                    }
-                    .with_groups(&user_groups)
+                } => PlaybackRouteContext {
+                    emby_user_id: user_id,
+                    emby_user_name: user_name,
+                    emby_group_id: group_id,
+                    client_ip: ip,
+                    user_agent: ua,
                 }
+                .with_groups(&user_groups),
                 _ => return,
             };
             if let ParsedCloudSource::PickCode { storage, pick_code } = &src
@@ -2862,7 +2959,7 @@ fn schedule_detail_preheat(
 async fn handle_media_stream_intercept(
     state: AppState,
     upstream: UpstreamTarget,
-    allowed_hosts: Vec<String>,
+    allowed_hosts: Arc<[String]>,
     item_id: String,
     client_ip: String,
     peer_ip: Option<IpAddr>,
@@ -3596,7 +3693,7 @@ async fn handle_media_segments_intercept(
                 if st == StatusCode::UNAUTHORIZED || st == StatusCode::FORBIDDEN {
                     let rh = resp.headers().clone();
                     let body = resp.bytes().await.unwrap_or_default();
-                    return rebuild_buffered_response(st, &rh, body.to_vec());
+                    return rebuild_buffered_response(st, &rh, body);
                 }
                 if st.is_success() {
                     resp.json::<Value>()
@@ -3709,17 +3806,17 @@ async fn handle_item_chapters_intercept(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|ct| ct.contains("json"));
     if status != StatusCode::OK || !is_json {
-        return rebuild_buffered_response(status, &resp_headers, resp_bytes.to_vec());
+        return rebuild_buffered_response(status, &resp_headers, resp_bytes);
     }
 
     let Ok(mut doc) = serde_json::from_slice::<Value>(&resp_bytes) else {
-        return rebuild_buffered_response(status, &resp_headers, resp_bytes.to_vec());
+        return rebuild_buffered_response(status, &resp_headers, resp_bytes);
     };
 
     let mut injected = false;
     if let Some(item_id) = single_item_id {
         if !doc.is_object() {
-            return rebuild_buffered_response(status, &resp_headers, resp_bytes.to_vec());
+            return rebuild_buffered_response(status, &resp_headers, resp_bytes);
         }
         let mut meta = SegmentItemMeta {
             item_id: item_id.to_owned(),
@@ -3842,9 +3939,11 @@ async fn handle_item_chapters_intercept(
     let out = if injected {
         resp_headers.remove(ETAG);
         resp_headers.remove(LAST_MODIFIED);
-        serde_json::to_vec(&doc).unwrap_or_else(|_| resp_bytes.to_vec())
+        serde_json::to_vec(&doc)
+            .map(Bytes::from)
+            .unwrap_or(resp_bytes)
     } else {
-        resp_bytes.to_vec()
+        resp_bytes
     };
     let mut response = rebuild_buffered_response(status, &resp_headers, out);
     if injected {
@@ -3862,8 +3961,9 @@ async fn handle_item_chapters_intercept(
 fn rebuild_buffered_response(
     status: StatusCode,
     upstream_headers: &HeaderMap,
-    body: Vec<u8>,
+    body: impl Into<Bytes>,
 ) -> Response {
+    let body: Bytes = body.into();
     let mut builder = Response::builder().status(status);
     if let Some(hdrs) = builder.headers_mut() {
         for (k, v) in upstream_headers {
@@ -4105,7 +4205,9 @@ async fn rewrite_upstream_strm_redirect(
     };
 
     // 1. Enforce Emby user expiry & ban checks
-    match check_emby_user_playback_access(state, &emby_uid).await {
+    let (access_status, user_groups) =
+        check_emby_user_playback_access_with_groups(state, &emby_uid).await;
+    match access_status {
         EmbyUserAccessStatus::Expired { .. } | EmbyUserAccessStatus::Banned { .. } => {
             if is_expired_notice_enabled(state) {
                 let (notice_url, notice_file_name) = resolve_expired_notice_url_for_request(
@@ -4161,7 +4263,6 @@ async fn rewrite_upstream_strm_redirect(
                     method.as_str(),
                     range_header,
                 );
-            let user_groups = fetch_emby_user_group_ids(state, &user_id).await;
             let route_ctx = PlaybackRouteContext {
                 emby_user_id: user_id,
                 emby_user_name: user_name,

@@ -1525,6 +1525,7 @@ async fn a_transient_revalidation_failure_keeps_the_connection()
             assert_eq!(frame["channel"], "user");
             rounds += 1;
         }
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
     assert!(
         rounds >= 3,

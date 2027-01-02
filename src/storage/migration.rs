@@ -442,6 +442,12 @@ pub(super) async fn migrate_sqlite_catalog_constraints(
                  id
              )
              WHERE removed_at IS NULL",
+            "CREATE INDEX idx_media_items_episode_premiere
+             ON media_items(library_id, premiere_date, season_number, episode_number, id)
+             WHERE item_type = 'EPISODE'
+               AND removed_at IS NULL
+               AND merged_into_item_id IS NULL
+               AND premiere_date IS NOT NULL",
             "CREATE TRIGGER media_items_search_ai AFTER INSERT ON media_items BEGIN
                 INSERT INTO search_outbox (kind, item_id) VALUES ('search', NEW.id);
             END",

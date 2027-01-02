@@ -24,6 +24,9 @@ import type {
 import type { MediaItem } from "../../lib/api/types";
 import { posterUrlWithFallback } from "../../lib/media/display";
 
+const HexBridgeProvider = lazy(() =>
+  import("../hex/HexBridgeProvider").then(({ HexBridgeProvider }) => ({ default: HexBridgeProvider })),
+);
 const PrepareSubscriptionDialog = lazy(() => import("@/pages/subscriptions/PrepareSubscriptionDialog"));
 const MediaResourceSearchDrawer = lazy(() => import("@/pages/subscriptions/MediaResourceSearchDrawer"));
 
@@ -210,12 +213,18 @@ export function SearchDiscoverSection({
 
   // Resource search drawer state
   const [resourceDrawerMedia, setResourceDrawerMedia] = useState<DiscoverCard | null>(null);
+  const [hexBridgeMounted, setHexBridgeMounted] = useState(false);
 
   useEffect(() => {
     setShowAll(false);
   }, [query]);
 
   const activeResourceMedia = externalResourceMedia ?? resourceDrawerMedia;
+  useEffect(() => {
+    if (prepareOpen || Boolean(activeResourceMedia)) {
+      setHexBridgeMounted(true);
+    }
+  }, [activeResourceMedia, prepareOpen]);
   const closeResourceDrawer = useCallback(() => {
     setResourceDrawerMedia(null);
     onCloseExternalResourceMedia?.();
@@ -555,30 +564,32 @@ export function SearchDiscoverSection({
       </section>
       ) : null}
 
-      {prepareOpen ? (
+      {hexBridgeMounted ? (
         <Suspense fallback={null}>
-          <PrepareSubscriptionDialog
-            open={prepareOpen}
-            onOpenChange={setPrepareOpen}
-            preparing={preparing}
-            prepareData={prepareData}
-            rules={metaState.rules}
-            storages={metaState.storages}
-            availableSources={metaState.availableSources}
-            globalSourceOrder={metaState.globalSourceOrder}
-            submitting={createSubmitting}
-            onSubmit={handleSubmitSubscription}
-          />
-        </Suspense>
-      ) : null}
+          <HexBridgeProvider>
+            {prepareOpen ? (
+              <PrepareSubscriptionDialog
+                open={prepareOpen}
+                onOpenChange={setPrepareOpen}
+                preparing={preparing}
+                prepareData={prepareData}
+                rules={metaState.rules}
+                storages={metaState.storages}
+                availableSources={metaState.availableSources}
+                globalSourceOrder={metaState.globalSourceOrder}
+                submitting={createSubmitting}
+                onSubmit={handleSubmitSubscription}
+              />
+            ) : null}
 
-      {activeResourceMedia ? (
-        <Suspense fallback={null}>
-          <MediaResourceSearchDrawer
-            media={activeResourceMedia}
-            open={Boolean(activeResourceMedia)}
-            onClose={closeResourceDrawer}
-          />
+            {activeResourceMedia ? (
+              <MediaResourceSearchDrawer
+                media={activeResourceMedia}
+                open={Boolean(activeResourceMedia)}
+                onClose={closeResourceDrawer}
+              />
+            ) : null}
+          </HexBridgeProvider>
         </Suspense>
       ) : null}
     </>

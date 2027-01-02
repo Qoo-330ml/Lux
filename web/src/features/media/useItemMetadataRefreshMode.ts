@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { api } from "../../lib/api/client";
 import { queryKeys } from "../../lib/api/query-keys";
 import type { MediaItem, MetadataRefreshMode } from "../../lib/api/types";
+import { useCurrentUser } from "../../lib/auth/current-user-context";
 
 const ADMIN_STRATEGY_STALE_TIME = 5 * 60 * 1000;
 const ITEM_TYPES_WITHOUT_REFRESH = new Set(["VIDEO", "FOLDER"]);
@@ -11,25 +12,18 @@ const ITEM_TYPES_WITHOUT_REFRESH = new Set(["VIDEO", "FOLDER"]);
  * override, then the global media strategy, then FILL_MISSING.
  *
  * The two strategy reads are admin endpoints, so they only run for a server
- * manager and only when the caller can actually show the refresh action. They
- * reuse the admin query keys, which means every card on a page shares one
- * request instead of starting its own. While a read needed for the resolution is
- * pending or failed the mode is undefined; callers must keep the neutral label
- * and the old FILL_MISSING request instead of claiming a mode they have not
- * resolved.
+ * manager and only when the caller activates the refresh menu. They reuse the
+ * admin query keys, which means every card shares one cached request instead
+ * of starting its own. While a read needed for the resolution is pending or
+ * failed the mode is undefined; callers must keep the neutral label and the
+ * old FILL_MISSING request instead of claiming a mode they have not resolved.
  */
 export function useItemMetadataRefreshMode(
   item: Pick<MediaItem, "libraryId" | "itemType">,
   enabled = true,
 ): MetadataRefreshMode | undefined {
-  // Reuse the session already cached by the app shell; never start a /auth/me
-  // request from a card, and never touch the admin endpoints for a non-admin.
-  const session = useQuery({
-    queryKey: queryKeys.me,
-    queryFn: () => api.me(),
-    enabled: false,
-  });
-  const canManageServer = session.data?.user?.canManageServer === true;
+  const currentUser = useCurrentUser();
+  const canManageServer = currentUser?.canManageServer === true;
   const queryEnabled = enabled
     && canManageServer
     && !ITEM_TYPES_WITHOUT_REFRESH.has(item.itemType ?? "");

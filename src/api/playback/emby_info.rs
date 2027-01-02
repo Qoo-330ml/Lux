@@ -18,10 +18,11 @@ pub(in super::super) async fn emby_playback_info(
     let query = emby_stream_query_from_raw(raw_query);
     let standard_api_key =
         standard_emby_playback_api_key(&headers, query.api_key.as_deref(), &state).await;
-    let user = match require_emby_user(&headers, &state, query.api_key.as_deref()).await {
-        Ok(user) => user,
-        Err(status) => return status.into_response(),
-    };
+    let (user, client_ip) =
+        match require_emby_user_with_ip(&headers, &state, query.api_key.as_deref()).await {
+            Ok(resolved) => resolved,
+            Err(status) => return status.into_response(),
+        };
     let catalog = state.catalog();
     let principal = AccessPrincipal::new(user.id, user.is_admin);
     if let Some(virtual_id) =
@@ -118,23 +119,18 @@ pub(in super::super) async fn emby_playback_info(
         && primary_source.source_kind.eq_ignore_ascii_case("STRM_URL")
         && let Some(external_url) = primary_source.external_url.as_deref()
     {
-        let client_ip = request_client_ip(&headers, &state).await;
+        let client_ip_str = client_ip.map(|ip| ip.to_string());
         crate::application::hexgate_bridges::schedule_detail_preheat_for_strm(
             hexgate,
             &source_item.id,
             external_url,
             &user.id.to_string(),
-            client_ip.as_deref().unwrap_or(""),
+            client_ip_str.as_deref().unwrap_or(""),
             client_user_agent(&headers).unwrap_or(""),
         );
     }
     let query_media_source_requested = query.media_source_id.is_some();
     let admission_service = state.web_playback();
-    if let Err(response) =
-        check_web_playback_admission(&headers, admission_service, &user.id.to_string()).await
-    {
-        return *response;
-    }
     let runtime_ticks = sources.first().and_then(|(source_item, source)| {
         super::emby_catalog::emby_source_runtime_ticks(source_item, source)
     });
@@ -172,40 +168,13 @@ pub(in super::super) async fn emby_playback_info(
             "negotiated Emby playback source"
         );
     }
-    let strm_resolver_available = if sources
+    let needs_strm_resolver = sources
         .iter()
-        .any(|(_, source)| emby_source_needs_strm_resolver(source))
-    {
-        {
-            let plugins = state.plugins();
-            match plugins.has_available_strm_resolver().await {
-                Ok(available) => available,
-                Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-            }
-        }
-    } else {
-        false
-    };
+        .any(|(_, source)| emby_source_needs_strm_resolver(source));
     let transcode_user_id = user.id.to_string();
-    let transcode_start_time_ticks = if transcode_requested {
-        let Some((source_item, _)) = sources.first() else {
-            return StatusCode::NOT_FOUND.into_response();
-        };
-        match emby_transcoding_start_time_ticks(
-            &state,
-            &transcode_user_id,
-            &source_item.id,
-            request.start_time_ticks,
-            runtime_ticks,
-        )
-        .await
-        {
-            Ok(value) => value,
-            Err(status) => return status.into_response(),
-        }
-    } else {
-        None
-    };
+    let transcode_source_item_id = sources
+        .first()
+        .map(|(source_item, _)| source_item.id.as_str());
     let transcode_container = if transcode_requested {
         let Some((_, source)) = sources.first() else {
             return StatusCode::NOT_FOUND.into_response();
@@ -217,21 +186,67 @@ pub(in super::super) async fn emby_playback_info(
     } else {
         None
     };
-    let authorization_context = if transcode_requested {
-        match emby_playback_authorization_context(
-            &headers,
-            query.api_key.as_deref(),
-            query.client.as_deref(),
-            &state,
-            &device_id,
-        )
-        .await
-        {
-            Ok(context) => context,
-            Err(status) => return status.into_response(),
-        }
-    } else {
-        (None, None)
+
+    let (
+        (),
+        strm_resolver_available,
+        transcoding_enabled,
+        transcode_start_time_ticks,
+        authorization_context,
+    ) = match tokio::try_join!(
+        async {
+            check_web_playback_admission(&headers, admission_service, &transcode_user_id)
+                .await
+                .map_err(|response| *response)
+        },
+        async {
+            if needs_strm_resolver {
+                state
+                    .plugins()
+                    .has_available_strm_resolver()
+                    .await
+                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())
+            } else {
+                Ok(false)
+            }
+        },
+        async { Ok::<_, Response>(admission_service.transcoding_settings().await.enabled) },
+        async {
+            if transcode_requested {
+                let Some(source_item_id) = transcode_source_item_id else {
+                    return Err(StatusCode::NOT_FOUND.into_response());
+                };
+                emby_transcoding_start_time_ticks(
+                    &state,
+                    &transcode_user_id,
+                    source_item_id,
+                    request.start_time_ticks,
+                    runtime_ticks,
+                )
+                .await
+                .map_err(IntoResponse::into_response)
+            } else {
+                Ok(None)
+            }
+        },
+        async {
+            if transcode_requested {
+                emby_playback_authorization_context(
+                    &headers,
+                    query.api_key.as_deref(),
+                    query.client.as_deref(),
+                    &state,
+                    &device_id,
+                )
+                .await
+                .map_err(IntoResponse::into_response)
+            } else {
+                Ok((None, None))
+            }
+        },
+    ) {
+        Ok(resolved) => resolved,
+        Err(response) => return response,
     };
     let transcode_session = if transcode_requested {
         let Some((source_item, source)) = sources.first() else {
@@ -267,12 +282,6 @@ pub(in super::super) async fn emby_playback_info(
         .unwrap_or_else(|| Uuid::now_v7().to_string());
     let direct_ticket_expires_at =
         current_unix_timestamp().saturating_add(EMBY_DIRECT_STREAM_TTL_SECONDS);
-    // When an administrator disables server transcoding, Emby clients are told direct play is the
-    // only option instead of receiving a transcoding capability the server would refuse.
-    let transcoding_enabled = {
-        let service = state.web_playback();
-        service.transcoding_settings().await.enabled
-    };
     let mut direct_ticket_issued = false;
     let media_sources = sources
         .into_iter()

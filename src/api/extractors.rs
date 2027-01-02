@@ -93,6 +93,24 @@ impl FromRequestParts<ReadyAppState> for WebUser {
     }
 }
 
+/// Extractor resolving an authenticated Lux user together with its resolved access IP and session
+/// metadata without a second `request_access_ip` pass.
+pub(crate) struct WebAuth(pub(crate) users::AuthenticatedWebRequest);
+
+impl FromRequestParts<ReadyAppState> for WebAuth {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &ReadyAppState,
+    ) -> Result<Self, Self::Rejection> {
+        users::require_web_request(&parts.headers, state)
+            .await
+            .map(Self)
+            .map_err(|response| *response)
+    }
+}
+
 /// Extractor resolving an authenticated Lux user and validating CSRF in a single pass.
 pub(crate) struct WebCsrfUser(pub(crate) UserRecord);
 

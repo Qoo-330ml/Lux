@@ -358,6 +358,23 @@ impl UserStore {
             .collect()
     }
 
+    pub(crate) async fn list_users_paginated(
+        &self,
+        search: Option<&str>,
+        offset: i64,
+        limit: i64,
+    ) -> Result<(Vec<UserRecord>, i64), UserStoreError> {
+        let (stored, total) = self
+            .database
+            .list_users_paginated(search, offset, limit)
+            .await?;
+        let users = stored
+            .into_iter()
+            .map(user_record)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((users, total))
+    }
+
     pub(crate) async fn list_admin_users(
         &self,
         status: AdminUserStatusFilter,
@@ -1307,6 +1324,37 @@ mod tests {
                 .fetch_one(database.pool())
                 .await?;
         assert!(revoked.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn list_users_paginated_filters_and_pages_records()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let database = Database::connect(&Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: directory.path().join("config"),
+        })
+        .await?;
+        let users = UserStore::new(database.clone())?;
+        users
+            .create_user("alice", "Alice A", "password-1", true)
+            .await?;
+        users
+            .create_user("alicia", "Alicia B", "password-2", false)
+            .await?;
+        users
+            .create_user("bob", "Bob C", "password-3", false)
+            .await?;
+
+        let (matched, total) = users.list_users_paginated(Some("ali"), 0, 10).await?;
+        assert_eq!(total, 2);
+        assert_eq!(matched.len(), 2);
+
+        let (page, all_total) = users.list_users_paginated(None, 1, 1).await?;
+        assert_eq!(all_total, 3);
+        assert_eq!(page.len(), 1);
+        database.close().await;
         Ok(())
     }
 }

@@ -999,6 +999,11 @@
       "name": "playlists",
       "sqlite": 269,
       "postgres": 273
+    },
+    {
+      "name": "perf_audit_indexes",
+      "sqlite": 270,
+      "postgres": 274
     }
   ],
   "sqlite_only": [
@@ -1371,7 +1376,7 @@
     }
   ],
   "ordering": {
-    "shared_names": 200,
+    "shared_names": 201,
     "rank_mismatches": 84,
     "note": "Migration histories evolved with different SQLite-only/PostgreSQL-only interleaving, so the shared names are not in the same relative order. New migrations must keep a pair adjacent in both directories, which keeps this count from growing."
   }

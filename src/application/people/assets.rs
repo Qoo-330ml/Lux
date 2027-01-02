@@ -40,6 +40,7 @@ struct ProfileImageCacheState {
     entries: HashMap<ProfileImageCacheKey, CachedProfileImageEntry>,
     lru_order: BTreeMap<u64, ProfileImageCacheKey>,
     provider_keys_by_person: HashMap<String, HashSet<Option<String>>>,
+    keys_by_dir: HashMap<PathBuf, HashSet<ProfileImageCacheKey>>,
     name_keys: HashSet<String>,
     next_seq: u64,
 }
@@ -74,6 +75,14 @@ impl ProfileImageCache {
     fn remove_key(state: &mut ProfileImageCacheState, key: &ProfileImageCacheKey) {
         if let Some(removed) = state.entries.remove(key) {
             state.lru_order.remove(&removed.access_seq);
+            if let Some(parent) = removed.image.as_ref().and_then(|image| image.path.parent())
+                && let Some(keys) = state.keys_by_dir.get_mut(parent)
+            {
+                keys.remove(key);
+                if keys.is_empty() {
+                    state.keys_by_dir.remove(parent);
+                }
+            }
             match key {
                 ProfileImageCacheKey::Provider {
                     provider,
@@ -127,24 +136,7 @@ impl ProfileImageCache {
             let Some((_, oldest_key)) = state.lru_order.pop_first() else {
                 break;
             };
-            if state.entries.remove(&oldest_key).is_some() {
-                match &oldest_key {
-                    ProfileImageCacheKey::Provider {
-                        provider,
-                        person_id,
-                    } => {
-                        if let Some(providers) = state.provider_keys_by_person.get_mut(person_id) {
-                            providers.remove(provider);
-                            if providers.is_empty() {
-                                state.provider_keys_by_person.remove(person_id);
-                            }
-                        }
-                    }
-                    ProfileImageCacheKey::Name(name) => {
-                        state.name_keys.remove(name);
-                    }
-                }
-            }
+            Self::remove_key(&mut state, &oldest_key);
         }
         state.next_seq = state.next_seq.wrapping_add(1);
         let seq = state.next_seq;
@@ -163,6 +155,13 @@ impl ProfileImageCache {
                 state.name_keys.insert(name.clone());
             }
         }
+        if let Some(parent) = image.as_ref().and_then(|img| img.path.parent()) {
+            state
+                .keys_by_dir
+                .entry(parent.to_path_buf())
+                .or_default()
+                .insert(key.clone());
+        }
         state.lru_order.insert(seq, key.clone());
         state.entries.insert(
             key,
@@ -175,6 +174,15 @@ impl ProfileImageCache {
     }
 
     pub(super) fn invalidate_person_and_dir(&self, person_ids: &[&str], dir: Option<&Path>) {
+        self.invalidate_person_and_dir_with_names(person_ids, dir, &[]);
+    }
+
+    pub(super) fn invalidate_person_and_dir_with_names(
+        &self,
+        person_ids: &[&str],
+        dir: Option<&Path>,
+        names: &[&str],
+    ) {
         let mut state = self.lock_state();
         for person_id in person_ids {
             if let Some(providers) = state.provider_keys_by_person.remove(*person_id) {
@@ -183,33 +191,41 @@ impl ProfileImageCache {
                         provider,
                         person_id: (*person_id).to_owned(),
                     };
-                    if let Some(removed) = state.entries.remove(&key) {
-                        state.lru_order.remove(&removed.access_seq);
-                    }
+                    Self::remove_key(&mut state, &key);
                 }
             }
         }
         if let Some(dir) = dir {
-            let matching_keys = state
-                .entries
-                .iter()
-                .filter(|(_, entry)| {
-                    entry
-                        .image
-                        .as_ref()
-                        .is_some_and(|image| image.path.starts_with(dir))
-                })
-                .map(|(key, _)| key.clone())
+            if let Some(keys) = state.keys_by_dir.remove(dir) {
+                for key in keys {
+                    Self::remove_key(&mut state, &key);
+                }
+            }
+            // If `dir` is an ancestor directory containing subdirs (rare), check indexed dir keys.
+            let nested_dirs = state
+                .keys_by_dir
+                .keys()
+                .filter(|cached_dir| cached_dir.starts_with(dir))
+                .cloned()
                 .collect::<Vec<_>>();
-            for key in matching_keys {
-                Self::remove_key(&mut state, &key);
+            for nested_dir in nested_dirs {
+                if let Some(keys) = state.keys_by_dir.remove(&nested_dir) {
+                    for key in keys {
+                        Self::remove_key(&mut state, &key);
+                    }
+                }
             }
         }
-        let names = std::mem::take(&mut state.name_keys);
-        for name in names {
-            let key = ProfileImageCacheKey::Name(name);
-            if let Some(removed) = state.entries.remove(&key) {
-                state.lru_order.remove(&removed.access_seq);
+        if !names.is_empty() {
+            for name in names {
+                let key = ProfileImageCacheKey::for_name(name);
+                Self::remove_key(&mut state, &key);
+            }
+        } else {
+            let names = std::mem::take(&mut state.name_keys);
+            for name in names {
+                let key = ProfileImageCacheKey::Name(name);
+                Self::remove_key(&mut state, &key);
             }
         }
     }
@@ -219,6 +235,7 @@ impl ProfileImageCache {
         state.entries.clear();
         state.lru_order.clear();
         state.provider_keys_by_person.clear();
+        state.keys_by_dir.clear();
         state.name_keys.clear();
     }
 
@@ -473,6 +490,16 @@ impl PeopleService {
     ) {
         self.profile_image_cache
             .invalidate_person_and_dir(person_ids, dir);
+    }
+
+    pub(super) fn invalidate_profile_image_cache_for_names(
+        &self,
+        person_ids: &[&str],
+        dir: Option<&Path>,
+        names: &[&str],
+    ) {
+        self.profile_image_cache
+            .invalidate_person_and_dir_with_names(person_ids, dir, names);
     }
 
     pub(super) fn invalidate_profile_image_cache_all(&self) {
@@ -841,6 +868,7 @@ impl PeopleService {
         self.config_dir.join(LEGACY_PEOPLE_DIR)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) async fn ensure_profile_image(
         &self,
         person_id: &str,
@@ -849,6 +877,25 @@ impl PeopleService {
         person_dir: &Path,
         prefer_local: bool,
     ) -> Result<Option<String>, PeopleError> {
+        self.ensure_profile_image_with_status(
+            person_id,
+            provider,
+            image_url,
+            person_dir,
+            prefer_local,
+        )
+        .await
+        .map(|(file, _)| file)
+    }
+
+    pub(super) async fn ensure_profile_image_with_status(
+        &self,
+        person_id: &str,
+        provider: &str,
+        image_url: Option<&str>,
+        person_dir: &Path,
+        prefer_local: bool,
+    ) -> Result<(Option<String>, bool), PeopleError> {
         if prefer_local {
             for extension in PROFILE_EXTENSIONS {
                 let path = person_dir.join(format!("{PERSON_IMAGE}.{extension}"));
@@ -856,7 +903,7 @@ impl PeopleService {
                     .await?
                     .is_some_and(|metadata| metadata.is_file())
                 {
-                    return Ok(Some(format!("{PERSON_IMAGE}.{extension}")));
+                    return Ok((Some(format!("{PERSON_IMAGE}.{extension}")), false));
                 }
             }
         }
@@ -865,10 +912,11 @@ impl PeopleService {
             .indexed_profile_image_for_provider(provider, person_id)
             .await?
         {
-            return self
+            let target_file = self
                 .materialize_profile_asset(&image.path, person_dir)
-                .await
-                .map(Some);
+                .await?;
+            let changed = image.path.parent() != Some(person_dir);
+            return Ok((Some(target_file), changed));
         }
 
         if !prefer_local {
@@ -878,7 +926,7 @@ impl PeopleService {
                     .await?
                     .is_some_and(|metadata| metadata.is_file())
                 {
-                    return Ok(Some(format!("{PERSON_IMAGE}.{extension}")));
+                    return Ok((Some(format!("{PERSON_IMAGE}.{extension}")), false));
                 }
             }
         }
@@ -891,7 +939,7 @@ impl PeopleService {
                     .await?
                     .is_some_and(|metadata| metadata.is_file())
                 {
-                    return Ok(Some(format!("legacy/{person_id}.{extension}")));
+                    return Ok((Some(format!("legacy/{person_id}.{extension}")), false));
                 }
             }
         }
@@ -901,7 +949,7 @@ impl PeopleService {
         // downloading the same profile again. The shared bytes are
         // materialized as `folder.<ext>` in this person directory.
         let Some(image_url) = image_url else {
-            return Ok(None);
+            return Ok((None, false));
         };
 
         let url =
@@ -980,9 +1028,11 @@ impl PeopleService {
             ));
         }
         let image_path = person_dir.join(format!("{PERSON_IMAGE}.{extension}"));
-        write_atomically_if_changed(&image_path, &bytes).await?;
-        self.invalidate_profile_image_cache_for(&[person_id], Some(person_dir));
-        Ok(Some(format!("{PERSON_IMAGE}.{extension}")))
+        let changed = write_atomically_if_changed(&image_path, &bytes).await?;
+        if changed {
+            self.invalidate_profile_image_cache_for(&[person_id], Some(person_dir));
+        }
+        Ok((Some(format!("{PERSON_IMAGE}.{extension}")), changed))
     }
 
     pub(super) async fn materialize_profile_asset(
@@ -1153,5 +1203,53 @@ mod tests {
         }
 
         Ok(())
+    }
+
+    #[test]
+    fn profile_image_cache_targeted_invalidation_preserves_unrelated_name_entries() {
+        let cache = ProfileImageCache::new(64, Duration::from_secs(60));
+        let dir_a = PathBuf::from("/tmp/people/A/Alice");
+        let dir_b = PathBuf::from("/tmp/people/B/Bob");
+        cache.insert(
+            ProfileImageCacheKey::for_name("Alice"),
+            Some(PersonImage {
+                path: dir_a.join("folder.jpg"),
+                content_type: "image/jpeg",
+                content_length: 128,
+            }),
+        );
+        cache.insert(
+            ProfileImageCacheKey::for_name("Bob"),
+            Some(PersonImage {
+                path: dir_b.join("folder.jpg"),
+                content_type: "image/jpeg",
+                content_length: 128,
+            }),
+        );
+        cache.insert(
+            ProfileImageCacheKey::for_provider(Some("tmdb"), "101"),
+            Some(PersonImage {
+                path: dir_a.join("folder.jpg"),
+                content_type: "image/jpeg",
+                content_length: 128,
+            }),
+        );
+
+        cache.invalidate_person_and_dir_with_names(&["101"], Some(&dir_a), &["Alice"]);
+
+        assert!(
+            cache
+                .get(&ProfileImageCacheKey::for_name("Alice"))
+                .is_none()
+        );
+        assert!(
+            cache
+                .get(&ProfileImageCacheKey::for_provider(Some("tmdb"), "101"))
+                .is_none()
+        );
+        assert!(
+            cache.get(&ProfileImageCacheKey::for_name("Bob")).is_some(),
+            "unrelated cached actor name entries must remain hot"
+        );
     }
 }

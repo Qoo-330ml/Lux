@@ -15,6 +15,36 @@ impl PluginService {
         service
     }
 
+    /// Async initializer that discovers the plugin catalog and proxy bypass list on Tokio's
+    /// blocking pool instead of running synchronous filesystem IO on core worker threads.
+    pub async fn init(database: Database, config_dir: PathBuf) -> Result<Self, PluginServiceError> {
+        Self::init_with_proxy(database, config_dir, None).await
+    }
+
+    /// Async initializer with an optional outbound network proxy URL.
+    pub async fn init_with_proxy(
+        database: Database,
+        config_dir: PathBuf,
+        proxy_url: Option<String>,
+    ) -> Result<Self, PluginServiceError> {
+        let initial_catalog = discover_plugin_catalog(config_dir.join("plugins"), None).await?;
+        let bypass_dir = config_dir.clone();
+        let proxy_bypass = tokio::task::spawn_blocking(move || {
+            crate::application::settings::read_plugin_proxy_bypass(&bypass_dir)
+        })
+        .await
+        .map_err(|error| PluginServiceError::ConfigIo(io::Error::other(error.to_string())))?;
+        let service = Self::build_with_catalog(
+            database,
+            config_dir,
+            proxy_url,
+            initial_catalog,
+            proxy_bypass,
+        );
+        service.start_login_background_refresh_worker();
+        Ok(service)
+    }
+
     #[cfg(test)]
     pub(crate) fn new_without_login_background_worker_for_test(
         database: Database,
@@ -52,10 +82,27 @@ impl PluginService {
         config_dir: PathBuf,
         proxy_url: Option<String>,
     ) -> Self {
-        let metadata_dir = crate::application::metadata_paths::metadata_root(&config_dir);
-        let bundled_plugins_dir = default_bundled_plugins_dir();
         let mut initial_catalog = PluginCatalog::discover(&config_dir.join("plugins"));
         initial_catalog.merge_builtin_plugins(builtin::builtin_plugins());
+        let proxy_bypass = crate::application::settings::read_plugin_proxy_bypass(&config_dir);
+        Self::build_with_catalog(
+            database,
+            config_dir,
+            proxy_url,
+            initial_catalog,
+            proxy_bypass,
+        )
+    }
+
+    fn build_with_catalog(
+        database: Database,
+        config_dir: PathBuf,
+        proxy_url: Option<String>,
+        initial_catalog: PluginCatalog,
+        proxy_bypass: Vec<String>,
+    ) -> Self {
+        let metadata_dir = crate::application::metadata_paths::metadata_root(&config_dir);
+        let bundled_plugins_dir = default_bundled_plugins_dir();
         let catalog = Arc::new(RwLock::new(Arc::new(initial_catalog)));
         let runtime_cache = Arc::new(RwLock::new(PluginRuntimeCache::default()));
         let task_tracker = Arc::new(host_api::PluginTaskTracker::default());
@@ -66,7 +113,6 @@ impl PluginService {
             runtime_cache.clone(),
         ));
         host_api_handler.set_metadata_dir(metadata_dir.clone());
-        let proxy_bypass = crate::application::settings::read_plugin_proxy_bypass(&config_dir);
         let supervisor = PluginSupervisor::new_with_shared_catalog(catalog.clone())
             .with_config_dir(config_dir.clone())
             .with_network_proxy_url(proxy_url.clone())
@@ -98,6 +144,8 @@ impl PluginService {
             supervisor,
             builtin_logs: Arc::new(builtin::BuiltinPluginLogBuffer::default()),
             store,
+            store_index_cache: Arc::new(RwLock::new(None)),
+            store_index_fetch_lock: Arc::new(Mutex::new(())),
             icon_cache: Arc::new(Mutex::new(HashMap::new())),
             provider_cache: ProviderResponseCache::new(Some(
                 config_dir.join("metadata/provider-responses.json"),
@@ -161,11 +209,26 @@ impl PluginService {
             }
         }
 
-        let store_entry = self
-            .store_index()
-            .await
+        // Check the TTL-bounded remote icon cache before fetching/inspecting the store index.
+        let cache_key = canonical_id.clone();
+        {
+            let guard = self.icon_cache.lock().await;
+            let cached = guard.get(&cache_key).or_else(|| {
+                (requested_id != cache_key)
+                    .then(|| guard.get(requested_id))
+                    .flatten()
+            });
+            if let Some(cached) = cached
+                && cached.loaded_at.elapsed() < PLUGIN_ICON_CACHE_TTL
+            {
+                return Ok(Some(cached.asset.clone()));
+            }
+        }
+
+        let store_index = self.store_index().await;
+        let store_entry = store_index
             .plugins
-            .into_iter()
+            .iter()
             .filter(|entry| !entry.is_hexgate_vfs())
             .find(|entry| {
                 entry.id == canonical_id
@@ -175,10 +238,9 @@ impl PluginService {
                         .iter()
                         .any(|alias| alias.eq_ignore_ascii_case(requested_id))
             });
-        let Some(remote_url) = store_entry.and_then(|entry| entry.icon_url) else {
+        let Some(remote_url) = store_entry.and_then(|entry| entry.icon_url.clone()) else {
             return Ok(None);
         };
-        let cache_key = canonical_id.clone();
         {
             let guard = self.icon_cache.lock().await;
             if let Some(cached) = guard.get(&cache_key)
@@ -629,7 +691,14 @@ impl PluginService {
             .invalidate_config(plugin_id);
     }
 
-    pub(super) async fn invalidate_all_runtime_caches(&self) {
+    pub(super) async fn invalidate_login_background_cache(&self, plugin_id: Option<&str>) {
+        self.runtime_cache
+            .write()
+            .await
+            .invalidate_login_background(plugin_id);
+    }
+
+    pub(crate) async fn invalidate_all_runtime_caches(&self) {
         self.runtime_cache.write().await.invalidate_all();
     }
 
@@ -716,6 +785,54 @@ impl PluginService {
             observed_generation,
         );
         Ok(shared)
+    }
+
+    pub(super) async fn cached_granted_host_apis(
+        &self,
+        plugin_ids: &[String],
+    ) -> Result<HashMap<String, Arc<[String]>>, PluginServiceError> {
+        if plugin_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut result = HashMap::with_capacity(plugin_ids.len());
+        let mut missing = Vec::new();
+        let observed_generation = {
+            let cache = self.runtime_cache.read().await;
+            for plugin_id in plugin_ids {
+                match cache.get_granted_host_api(plugin_id) {
+                    Ok(grants) => {
+                        result.insert(plugin_id.clone(), grants);
+                    }
+                    Err(_) => {
+                        if !missing.contains(plugin_id) {
+                            missing.push(plugin_id.clone());
+                        }
+                    }
+                }
+            }
+            cache.grants_generation
+        };
+        if missing.is_empty() {
+            return Ok(result);
+        }
+        let mut fetched = self
+            .database
+            .list_plugin_granted_host_api_by_ids(&missing)
+            .await?;
+        let mut shared_fetched: Vec<(String, Arc<[String]>)> = Vec::with_capacity(missing.len());
+        for plugin_id in missing {
+            let grants = fetched.remove(&plugin_id).unwrap_or_default();
+            let shared: Arc<[String]> = Arc::from(grants);
+            result.insert(plugin_id.clone(), Arc::clone(&shared));
+            shared_fetched.push((plugin_id, shared));
+        }
+        let mut cache = self.runtime_cache.write().await;
+        if cache.grants_generation == observed_generation {
+            for (plugin_id, shared) in shared_fetched {
+                cache.insert_granted_host_api(plugin_id, shared, observed_generation);
+            }
+        }
+        Ok(result)
     }
 
     /// Returns `true` if at least one installed and enabled v2 plugin subscribes to `event_type`.

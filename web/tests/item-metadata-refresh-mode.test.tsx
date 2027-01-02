@@ -321,7 +321,7 @@ describe("item metadata refresh menu", () => {
       .toBe("元数据刷新任务已提交，可在管理任务中查看进度。");
   });
 
-  it("deduplicates the admin queries across a page of cards", async () => {
+  it("defers admin queries until a menu opens and deduplicates them across cards", async () => {
     const libraries = vi.spyOn(api, "adminLibraries").mockResolvedValue({ libraries: [adminLibrary("FULL_REFRESH")] } as never);
     const settingsQuery = vi.spyOn(api, "adminSettings").mockResolvedValue(settings("FILL_MISSING"));
 
@@ -331,6 +331,21 @@ describe("item metadata refresh menu", () => {
       </MemoryRouter>,
       true,
     );
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    // Closed cards must not eagerly trigger admin queries on Home/Browse.
+    expect(libraries).toHaveBeenCalledTimes(0);
+    expect(settingsQuery).toHaveBeenCalledTimes(0);
+
+    await openFirstMenu();
+    await vi.waitFor(() => expect(refreshAction()?.textContent?.trim()).toBe("全量刷新元数据"));
+
+    // Opening another card's menu reuses the cached admin strategy without extra requests.
+    await act(async () => {
+      container?.querySelectorAll<HTMLButtonElement>(".lux-media-actions-trigger")[1]?.click();
+    });
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });

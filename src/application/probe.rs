@@ -872,6 +872,17 @@ impl MediaProbeService {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn import_media_info_for_resolved_source(
+        &self,
+        source_id: &str,
+        result: &MediaProbeResult,
+        chapters: &[crate::storage::MediaInfoChapterUpdate],
+    ) -> Result<(), ProbeServiceError> {
+        save_media_probe_result(&self.database, source_id, result, &[], chapters, true).await?;
+        Ok(())
+    }
+
     pub(crate) async fn import_media_info_for_absolute_path(
         &self,
         absolute_path: &str,
@@ -883,16 +894,8 @@ impl MediaProbeService {
             .find_strm_source_by_absolute_path(absolute_path)
             .await?
             .ok_or_else(|| ProbeServiceError::Worker("STRM source was not indexed".to_owned()))?;
-        save_media_probe_result(
-            &self.database,
-            &source.source_id,
-            result,
-            &[],
-            chapters,
-            true,
-        )
-        .await?;
-        Ok(())
+        self.import_media_info_for_resolved_source(&source.source_id, result, chapters)
+            .await
     }
 
     pub async fn probe_movie_library(

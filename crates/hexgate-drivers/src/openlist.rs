@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::RwLock;
 use std::time::Duration;
@@ -584,18 +584,15 @@ impl StorageDriver for OpenListDriver {
         } else {
             normalize_cloud_path(dir_id)
         };
-        let mut queue = VecDeque::from([start]);
-        let mut out = Vec::new();
-        while let Some(dir) = queue.pop_front() {
-            for entry in self.list_dir(&dir).await? {
-                if entry.is_dir {
-                    queue.push_back(entry.path);
-                } else {
-                    out.push(entry);
-                }
-            }
-        }
-        Ok(out)
+        crate::util::walk_flat_tree_concurrent(
+            start.clone(),
+            start,
+            crate::util::FLAT_TREE_CONCURRENCY_LAN,
+            crate::util::FLAT_TREE_DEFAULT_MAX_DEPTH,
+            |dir, _| async move { self.list_dir(&dir).await },
+            |entry| Some(entry.path.clone()),
+        )
+        .await
     }
 
     async fn resolve_download(&self, pick_code: &str, _user_agent: &str) -> Result<DownloadInfo> {

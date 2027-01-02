@@ -322,9 +322,66 @@ impl Database {
         )
         .bind(root_path)
         .bind(relative_path)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.read_pool())
         .await
         .map_err(self.sqlx_err())
+    }
+
+    /// Batched variant of [`Self::find_item_by_source_locator`] for people-index rebuilds.
+    ///
+    /// Resolves `(canonical_path, relative_path)` pairs in bounded chunks on `self.read_pool()`,
+    /// selecting the same highest-priority source (`is_default DESC, ms.id ASC`) per locator.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn list_items_by_source_locators_batch(
+        &self,
+        locators: &[(String, String)],
+    ) -> Result<HashMap<(String, String), StoredItemSourceLocator>, StorageError> {
+        let mut results: HashMap<(String, String), StoredItemSourceLocator> =
+            HashMap::with_capacity(locators.len());
+        if locators.is_empty() {
+            return Ok(results);
+        }
+        let mut unique_locators: Vec<(&str, &str)> = locators
+            .iter()
+            .map(|(root, rel)| (root.as_str(), rel.as_str()))
+            .collect();
+        unique_locators.sort_unstable();
+        unique_locators.dedup();
+
+        for chunk in unique_locators.chunks(200) {
+            let values_clause = std::iter::repeat_n("(?, ?)", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "WITH wanted(canonical_path, relative_path) AS (VALUES {values_clause})
+                 SELECT lr.canonical_path, fe.relative_path,
+                        fe.fingerprint, fe.size, fe.modified_at, fe.device, fe.inode,
+                        mi.title, mi.production_year
+                 FROM wanted w
+                 JOIN library_roots lr ON lr.canonical_path = w.canonical_path
+                 JOIN filesystem_entries fe
+                   ON fe.library_root_id = lr.id
+                  AND fe.relative_path = w.relative_path
+                  AND fe.is_missing = 0
+                 JOIN media_sources ms ON ms.filesystem_entry_id = fe.id
+                 JOIN media_items mi ON mi.id = ms.item_id AND mi.removed_at IS NULL
+                 ORDER BY lr.canonical_path, fe.relative_path, ms.is_default DESC, ms.id ASC"
+            );
+            let mut statement =
+                self.query_as_dynamic::<StoredItemSourceLocator>(sqlx::AssertSqlSafe(sql));
+            for (root_path, relative_path) in chunk {
+                statement = statement.bind(*root_path).bind(*relative_path);
+            }
+            let rows = statement
+                .fetch_all(self.read_pool())
+                .await
+                .map_err(self.sqlx_err())?;
+            for row in rows {
+                let key = (row.root_path.clone(), row.relative_path.clone());
+                results.entry(key).or_insert(row);
+            }
+        }
+        Ok(results)
     }
 
     pub(crate) async fn find_items_by_source_fingerprint(

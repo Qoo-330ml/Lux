@@ -6689,6 +6689,7 @@ async fn web_login_and_sessions_enforce_device_client_blacklists()
     .bind(admin.id.to_string())
     .execute(database.pool())
     .await?;
+    database.invalidate_auth_rule_cache();
     let denied_by_client = client
         .get(format!("{base_url}/api/v1/auth/me"))
         .header(COOKIE, &other_device_cookie)

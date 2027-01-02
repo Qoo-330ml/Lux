@@ -21,12 +21,18 @@ import type { CookieType, EmbyUserAccount, EmbyUserGroup } from "./account/types
 import { isSlotActive } from "./account/cookieUtils"
 import { useAccountCookies } from "./account/useAccountCookies"
 import { AccountPoolToolbar, type StoragePoolTab } from "./account/AccountPoolToolbar"
-import { Account115Workspace, type GuestFilter } from "./account/Account115Workspace"
-import QrScanModal, { type QrScanModalHandle } from "./account/QrScanModal"
-import CredentialsDialog, { type CredentialsDialogHandle } from "./account/CredentialsDialog"
-import TransferRouteSimulatorDrawer from "./account/TransferRouteSimulatorDrawer"
-import StoragePoolSection, { type StoragePoolMeta, type StoragePoolSectionHandle } from "./account/StoragePoolSection"
+import type { GuestFilter } from "./account/Account115Workspace"
+import type { QrScanModalHandle } from "./account/QrScanModal"
+import type { CredentialsDialogHandle } from "./account/CredentialsDialog"
+import type { StoragePoolMeta, StoragePoolSectionHandle } from "./account/StoragePoolSection"
 
+const Account115Workspace = lazy(() =>
+  import("./account/Account115Workspace").then(m => ({ default: m.Account115Workspace })),
+)
+const StoragePoolSection = lazy(() => import("./account/StoragePoolSection"))
+const QrScanModal = lazy(() => import("./account/QrScanModal"))
+const CredentialsDialog = lazy(() => import("./account/CredentialsDialog"))
+const TransferRouteSimulatorDrawer = lazy(() => import("./account/TransferRouteSimulatorDrawer"))
 const FileManagerPage = lazy(() => import("@/pages/FileManager"))
 
 function parsePoolTab(raw: string | null | undefined): StoragePoolTab {
@@ -50,6 +56,28 @@ export default function AccountPage({
   const qrScanRef = useRef<QrScanModalHandle>(null)
   const credentialsRef = useRef<CredentialsDialogHandle>(null)
   const storagePoolRef = useRef<StoragePoolSectionHandle>(null)
+  const [qrModalMounted, setQrModalMounted] = useState(false)
+  const [credentialsMounted, setCredentialsMounted] = useState(false)
+  const pendingQrOpenRef = useRef<Parameters<QrScanModalHandle["open"]>[0] | null>(null)
+  const pendingCredentialsOpenRef = useRef<Parameters<CredentialsDialogHandle["open"]>[0] | null>(null)
+
+  const bindQrScanRef = useCallback((handle: QrScanModalHandle | null) => {
+    qrScanRef.current = handle
+    if (handle && pendingQrOpenRef.current) {
+      const pending = pendingQrOpenRef.current
+      pendingQrOpenRef.current = null
+      handle.open(pending)
+    }
+  }, [])
+
+  const bindCredentialsRef = useCallback((handle: CredentialsDialogHandle | null) => {
+    credentialsRef.current = handle
+    if (handle && pendingCredentialsOpenRef.current) {
+      const pending = pendingCredentialsOpenRef.current
+      pendingCredentialsOpenRef.current = null
+      handle.open(pending)
+    }
+  }, [])
 
   const [searchParams, setSearchParams] = useSearchParams()
   const [embyUsers, setEmbyUsers] = useState<EmbyUserAccount[]>([])
@@ -223,15 +251,33 @@ export default function AccountPage({
   }, [])
 
   const openQrReplace = useCallback((type: CookieType, index: number, usedApps?: string[], title?: string) => {
-    qrScanRef.current?.open({ type, index, usedApps, title })
+    const args = { type, index, usedApps, title }
+    if (qrScanRef.current) {
+      qrScanRef.current.open(args)
+    } else {
+      pendingQrOpenRef.current = args
+      setQrModalMounted(true)
+    }
   }, [])
 
   const openQrAppend = useCallback((type: CookieType, usedApps?: string[], title?: string, templateEntry?: CookieEntry) => {
-    qrScanRef.current?.open({ type, index: null, usedApps, title, templateEntry })
+    const args = { type, index: null, usedApps, title, templateEntry }
+    if (qrScanRef.current) {
+      qrScanRef.current.open(args)
+    } else {
+      pendingQrOpenRef.current = args
+      setQrModalMounted(true)
+    }
   }, [])
 
   const openCredentials = useCallback((type: CookieType, index: number, expandedIndex?: number) => {
-    credentialsRef.current?.open({ type, index, expandedIndex })
+    const args = { type, index, expandedIndex }
+    if (credentialsRef.current) {
+      credentialsRef.current.open(args)
+    } else {
+      pendingCredentialsOpenRef.current = args
+      setCredentialsMounted(true)
+    }
     const list = config.cookies[type]
     const activeIdx = type === "main_cookies"
       ? list.findIndex(isSlotActive)
@@ -335,56 +381,72 @@ export default function AccountPage({
         />
 
         {effectivePoolTab === "115" ? (
-          <Account115Workspace
-            cookies={config.cookies}
-            cookieAccountInfos={cookieAccountInfos}
-            loadingCookieInfo={loadingCookieInfo}
-            embyUsers={embyUsers}
-            embyGroups={embyGroups}
-            guestGroups={guestGroups}
-            guestFilter={guestFilter}
-            guestIssueCount={guestIssueCount}
-            isGuestGroupIssue={isGuestGroupIssue}
-            poolSummary={poolSummary}
-            mainInfo={mainInfo}
-            mainLoading={mainLoading}
-            signingInAll={signingInAll}
-            signInResult={signInResult}
-            onGuestFilterChange={setGuestFilter}
-            onUpdateConfig={updateConfig}
-            onRenameMainPrimary={name => updateCookie("main_cookies", 0, "name", name)}
-            onRefreshMainInfo={() => {
-              const idx = config.cookies.main_cookies.findIndex(isSlotActive)
-              void fetchCookieAccountInfo("main_cookies", idx >= 0 ? idx : 0, true)
-            }}
-            onMainAddAndScan={handleMainAddAndScan}
-            onAddMainCookie={() => addCookie("main_cookies")}
-            onAddGuestCookie={() => addCookie("guest_cookies")}
-            onOpenCredentials={openCredentials}
-            onRenameGuestGroup={renameGuestGroup}
-            onSetGuestPoolMode={setGuestGroupPoolMode}
-            onAddGuestPublicPoolGroup={addGuestPublicPoolGroup}
-            onRemoveGuestPublicPoolGroup={removeGuestPublicPoolGroup}
-            onRefreshGuestInfo={idx => void fetchCookieAccountInfo("guest_cookies", idx, true)}
-            onGuestQrScanReplace={idx => openQrReplace("guest_cookies", idx, [], "扫码添加访客小号 Cookie")}
-            onRemoveGuestGroup={removeGuestGroup}
-            onAddEmbyUserBinding={addEmbyUserBinding}
-            onRemoveEmbyUserBinding={removeEmbyUserBinding}
-            onAddEmbyGroupBinding={addGuestBoundGroup}
-            onRemoveEmbyGroupBinding={removeGuestBoundGroup}
-            onSignInAll={() => void handleSignInAll()}
-            onOpenAccountFiles={target => openAccountFiles(target, "115")}
-          />
+          <Suspense
+            fallback={
+              <div className="animate-pulse space-y-4">
+                <div className="h-[340px] rounded-2xl border border-border bg-card" />
+              </div>
+            }
+          >
+            <Account115Workspace
+              cookies={config.cookies}
+              cookieAccountInfos={cookieAccountInfos}
+              loadingCookieInfo={loadingCookieInfo}
+              embyUsers={embyUsers}
+              embyGroups={embyGroups}
+              guestGroups={guestGroups}
+              guestFilter={guestFilter}
+              guestIssueCount={guestIssueCount}
+              isGuestGroupIssue={isGuestGroupIssue}
+              poolSummary={poolSummary}
+              mainInfo={mainInfo}
+              mainLoading={mainLoading}
+              signingInAll={signingInAll}
+              signInResult={signInResult}
+              onGuestFilterChange={setGuestFilter}
+              onUpdateConfig={updateConfig}
+              onRenameMainPrimary={name => updateCookie("main_cookies", 0, "name", name)}
+              onRefreshMainInfo={() => {
+                const idx = config.cookies.main_cookies.findIndex(isSlotActive)
+                void fetchCookieAccountInfo("main_cookies", idx >= 0 ? idx : 0, true)
+              }}
+              onMainAddAndScan={handleMainAddAndScan}
+              onAddMainCookie={() => addCookie("main_cookies")}
+              onAddGuestCookie={() => addCookie("guest_cookies")}
+              onOpenCredentials={openCredentials}
+              onRenameGuestGroup={renameGuestGroup}
+              onSetGuestPoolMode={setGuestGroupPoolMode}
+              onAddGuestPublicPoolGroup={addGuestPublicPoolGroup}
+              onRemoveGuestPublicPoolGroup={removeGuestPublicPoolGroup}
+              onRefreshGuestInfo={idx => void fetchCookieAccountInfo("guest_cookies", idx, true)}
+              onGuestQrScanReplace={idx => openQrReplace("guest_cookies", idx, [], "扫码添加访客小号 Cookie")}
+              onRemoveGuestGroup={removeGuestGroup}
+              onAddEmbyUserBinding={addEmbyUserBinding}
+              onRemoveEmbyUserBinding={removeEmbyUserBinding}
+              onAddEmbyGroupBinding={addGuestBoundGroup}
+              onRemoveEmbyGroupBinding={removeGuestBoundGroup}
+              onSignInAll={() => void handleSignInAll()}
+              onOpenAccountFiles={target => openAccountFiles(target, "115")}
+            />
+          </Suspense>
         ) : effectivePoolTab === "storages" ? (
-          <StoragePoolSection
-            ref={storagePoolRef}
-            instances={storagePluginInstances}
-            embyUsers={embyUsers}
-            onChange={updatePluginInstances}
-            onNotify={showMsg}
-            onMetaChange={setStorageMeta}
-            onOpenInstanceFiles={target => openAccountFiles(target, "storages")}
-          />
+          <Suspense
+            fallback={
+              <div className="animate-pulse space-y-4">
+                <div className="h-[340px] rounded-2xl border border-border bg-card" />
+              </div>
+            }
+          >
+            <StoragePoolSection
+              ref={storagePoolRef}
+              instances={storagePluginInstances}
+              embyUsers={embyUsers}
+              onChange={updatePluginInstances}
+              onNotify={showMsg}
+              onMetaChange={setStorageMeta}
+              onOpenInstanceFiles={target => openAccountFiles(target, "storages")}
+            />
+          </Suspense>
         ) : (
           <Suspense
             fallback={
@@ -403,31 +465,43 @@ export default function AccountPage({
           </Suspense>
         )}
 
-        <QrScanModal ref={qrScanRef} onCookieReady={handleCookieReady} />
-        <TransferRouteSimulatorDrawer
-          open={simulatorOpen}
-          onClose={() => setSimulatorOpen(false)}
-          cookies={config.cookies}
-          guestGroups={guestGroups}
-          cookieAccountInfos={cookieAccountInfos}
-          embyUsers={embyUsers}
-          embyGroups={embyGroups}
-        />
-        <CredentialsDialog
-          ref={credentialsRef}
-          cookies={config.cookies}
-          cookieAccountInfos={cookieAccountInfos}
-          loadingCookieInfo={loadingCookieInfo}
-          onFetchInfo={fetchCookieAccountInfo}
-          onUpdateCookie={updateCookie}
-          onAddCookie={addCookie}
-          onRemoveCookie={removeCookie}
-          onScanReplace={openQrReplace}
-          onScanAppend={openQrAppend}
-          onGuestCleanupToggle={toggleGuestGroupCleanup}
-          onGuestCleanupLowChange={updateGuestGroupCleanupLow}
-          onGuestCleanupHighChange={updateGuestGroupCleanupHigh}
-        />
+        {qrModalMounted && (
+          <Suspense fallback={null}>
+            <QrScanModal ref={bindQrScanRef} onCookieReady={handleCookieReady} />
+          </Suspense>
+        )}
+        {simulatorOpen && (
+          <Suspense fallback={null}>
+            <TransferRouteSimulatorDrawer
+              open={simulatorOpen}
+              onClose={() => setSimulatorOpen(false)}
+              cookies={config.cookies}
+              guestGroups={guestGroups}
+              cookieAccountInfos={cookieAccountInfos}
+              embyUsers={embyUsers}
+              embyGroups={embyGroups}
+            />
+          </Suspense>
+        )}
+        {credentialsMounted && (
+          <Suspense fallback={null}>
+            <CredentialsDialog
+              ref={bindCredentialsRef}
+              cookies={config.cookies}
+              cookieAccountInfos={cookieAccountInfos}
+              loadingCookieInfo={loadingCookieInfo}
+              onFetchInfo={fetchCookieAccountInfo}
+              onUpdateCookie={updateCookie}
+              onAddCookie={addCookie}
+              onRemoveCookie={removeCookie}
+              onScanReplace={openQrReplace}
+              onScanAppend={openQrAppend}
+              onGuestCleanupToggle={toggleGuestGroupCleanup}
+              onGuestCleanupLowChange={updateGuestGroupCleanupLow}
+              onGuestCleanupHighChange={updateGuestGroupCleanupHigh}
+            />
+          </Suspense>
+        )}
       </div>
     </TooltipProvider>
   )

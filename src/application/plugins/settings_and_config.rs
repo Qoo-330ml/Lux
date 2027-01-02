@@ -651,21 +651,53 @@ impl PluginService {
         &self,
         plugin_id: &str,
     ) -> Result<Arc<Map<String, Value>>, PluginServiceError> {
-        let stamp = config_file_stamp(&self.config_dir, plugin_id).await?;
-        if stamp.primary.is_none() && stamp.legacy.is_none() {
-            return Ok(Arc::new(Map::new()));
-        }
-        let observed_generation = if stamp.primary.is_some() {
+        let (stale_entry, observed_generation) = {
             let cache = self.runtime_cache.read().await;
             if let Some(cached) = cache.config_values.get(plugin_id)
-                && cached.stamp == stamp
+                && cached.config_generation == cache.config_generation
             {
-                return Ok(Arc::clone(&cached.values));
+                if cached.stamp.primary.is_some()
+                    && cached.loaded_at.elapsed() < PLUGIN_CONFIG_STAT_TTL
+                {
+                    return Ok(Arc::clone(&cached.values));
+                }
+                (
+                    Some((cached.stamp, Arc::clone(&cached.values))),
+                    cache.config_generation,
+                )
+            } else {
+                (None, cache.config_generation)
             }
-            Some(cache.config_generation)
-        } else {
-            None
         };
+        let stamp = config_file_stamp(&self.config_dir, plugin_id).await?;
+        if let Some((cached_stamp, cached_values)) = stale_entry
+            && cached_stamp == stamp
+        {
+            let mut cache = self.runtime_cache.write().await;
+            if cache.config_generation == observed_generation
+                && let Some(entry) = cache.config_values.get_mut(plugin_id)
+                && entry.stamp == stamp
+            {
+                entry.loaded_at = Instant::now();
+            }
+            return Ok(cached_values);
+        }
+        if stamp.primary.is_none() && stamp.legacy.is_none() {
+            let empty = Arc::new(Map::new());
+            let mut cache = self.runtime_cache.write().await;
+            if cache.config_generation == observed_generation {
+                cache.config_values.insert(
+                    plugin_id.to_owned(),
+                    CachedPluginConfig {
+                        loaded_at: Instant::now(),
+                        config_generation: observed_generation,
+                        stamp,
+                        values: Arc::clone(&empty),
+                    },
+                );
+            }
+            return Ok(empty);
+        }
         let path = plugin_config_path(&self.config_dir, plugin_id);
         let (contents, should_migrate) = match fs::read_to_string(&path).await {
             Ok(contents) => (Some(contents), false),
@@ -697,12 +729,14 @@ impl PluginService {
             return Ok(Arc::new(values));
         }
         let shared = Arc::new(values);
-        if let Some(observed_generation) = observed_generation {
+        if stamp.primary.is_some() {
             let mut cache = self.runtime_cache.write().await;
             if cache.config_generation == observed_generation {
                 cache.config_values.insert(
                     plugin_id.to_owned(),
                     CachedPluginConfig {
+                        loaded_at: Instant::now(),
+                        config_generation: observed_generation,
                         stamp,
                         values: Arc::clone(&shared),
                     },

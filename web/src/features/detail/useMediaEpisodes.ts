@@ -7,6 +7,7 @@ import { playbackPositionTicks } from "../../lib/media/display";
 import { useRealtimeConnectionState } from "../../lib/realtime/connection-context";
 
 const MAX_RESUME_SCAN_REQUESTS = 10;
+const EMPTY_MEDIA_ITEMS: MediaItem[] = [];
 
 function isPlayableEpisode(episode: MediaItem) {
   return episode.itemType === "EPISODE" && (episode.mediaSources?.length ?? 0) > 0;
@@ -70,7 +71,7 @@ export function useMediaEpisodes(item: MediaItem) {
     refetchInterval,
     refetchIntervalInBackground: false,
   });
-  const seasonItems = seasons.data?.items ?? [];
+  const seasonItems = seasons.data?.items ?? EMPTY_MEDIA_ITEMS;
   const activeSeason = seasonItems.find((season) => season.id === selectedSeasonId) ?? seasonItems[0];
   const activeSeasonId = activeSeason?.id;
   const singleSeason = seasonItems.length === 1 ? seasonItems[0] : undefined;
@@ -102,8 +103,14 @@ export function useMediaEpisodes(item: MediaItem) {
     refetchInterval,
     refetchIntervalInBackground: false,
   });
-  const episodePages = Array.isArray(episodes.data?.pages) ? episodes.data.pages : [];
-  const episodeItems = episodePages.flatMap((page) => page.items ?? []);
+  const episodePages = episodes.data?.pages;
+  const episodePageCount = Array.isArray(episodePages) ? episodePages.length : 0;
+  const episodeItems = useMemo(
+    () => (Array.isArray(episodePages) && episodePages.length > 0
+      ? episodePages.flatMap((page) => page.items ?? EMPTY_MEDIA_ITEMS)
+      : EMPTY_MEDIA_ITEMS),
+    [episodePages],
+  );
   const episodeQueryEnabled = Boolean(episodeSeriesId && episodeSeasonId && (isSeries || isSeason || isEpisode));
   const pending = (isSeries && seasons.isPending) || (episodes.isPending && episodeQueryEnabled);
 
@@ -135,7 +142,7 @@ export function useMediaEpisodes(item: MediaItem) {
       ...queryKeys.children(episodeSeriesId ?? item.id, "EPISODE", isSeries ? "all" : episodeSeasonId),
       "resume-lookup",
       activeSeasonId ?? "none",
-      episodePages.length,
+      episodePageCount,
       seasonOrderKey,
     ] as const,
     enabled: needsResumeScan,
@@ -173,7 +180,7 @@ export function useMediaEpisodes(item: MediaItem) {
       };
 
       if (episodes.hasNextPage && episodeSeasonId) {
-        const foundInCurrentSeason = await scanSeason(episodeSeasonId, episodePages.length + 1);
+        const foundInCurrentSeason = await scanSeason(episodeSeasonId, episodePageCount + 1);
         if (foundInCurrentSeason) return { episode: foundInCurrentSeason };
       }
 
@@ -199,7 +206,7 @@ export function useMediaEpisodes(item: MediaItem) {
     ?? resumeLookup.data?.episode
     ?? (nextPlayablePending ? undefined : localFirstPlayable);
 
-  return {
+  return useMemo(() => ({
     seasons,
     seasonItems,
     activeSeason,
@@ -211,5 +218,16 @@ export function useMediaEpisodes(item: MediaItem) {
     pending,
     nextPlayableEpisode,
     nextPlayablePending,
-  };
+  }), [
+    seasons,
+    seasonItems,
+    activeSeason,
+    activeSeasonId,
+    singleSeason,
+    episodes,
+    episodeItems,
+    pending,
+    nextPlayableEpisode,
+    nextPlayablePending,
+  ]);
 }

@@ -31,7 +31,10 @@ import {
 import {
   cachedHeroTint,
   heroDotDiameterPx,
+  resolveHeroTintPalette,
+  rgbToHex,
   sampleImageElementTint,
+  useDocumentTheme,
   type HeroTintBlend,
   type LuxRgb,
 } from "./hero-tint";
@@ -91,6 +94,7 @@ export const HeroCarousel = memo(function HeroCarousel({
   const [settledCopyId, setSettledCopyId] = useState<string | null>(null);
   const documentHidden = useDocumentHidden();
   const reducedMotion = usePrefersReducedMotion();
+  const theme = useDocumentTheme();
   const slideKey = useMemo(() => items.map((item) => item.id).join("|"), [items]);
   const [slideKeyState, setSlideKeyState] = useState(slideKey);
   // Adjust the index during render when the slide list changes: React re-renders before
@@ -226,6 +230,14 @@ export const HeroCarousel = memo(function HeroCarousel({
     }
     setIncomingTint(cachedHeroTint(incomingImage));
   }, [incomingImage]);
+
+  useEffect(() => {
+    const heroEl = heroRef.current;
+    if (!heroEl) return;
+    const palette = resolveHeroTintPalette(activeTint, theme);
+    heroEl.style.setProperty("--lux-hero-tint-top", rgbToHex(palette.top));
+    heroEl.style.setProperty("--lux-hero-tint-glow", rgbToHex(palette.glow));
+  }, [activeTint, theme]);
 
   useEffect(() => {
     if (!dragSeam) {

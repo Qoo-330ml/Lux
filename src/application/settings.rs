@@ -1,7 +1,9 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
+    sync::{Mutex as StdMutex, OnceLock},
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
@@ -1338,19 +1340,73 @@ fn read_secret(path: impl AsRef<Path>) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+const NETWORK_PROXY_CACHE_TTL: Duration = Duration::from_secs(5);
+const MAX_NETWORK_PROXY_CACHE_ENTRIES: usize = 32;
+
+#[derive(Clone)]
+struct CachedNetworkProxyUrl {
+    value: Option<String>,
+    loaded_at: Instant,
+}
+
+fn network_proxy_url_cache() -> &'static StdMutex<HashMap<PathBuf, CachedNetworkProxyUrl>> {
+    static CACHE: OnceLock<StdMutex<HashMap<PathBuf, CachedNetworkProxyUrl>>> = OnceLock::new();
+    CACHE.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn invalidate_network_proxy_url_cache(path: &Path) {
+    let mut cache = network_proxy_url_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.remove(path);
+}
+
 pub async fn read_network_proxy_url_async(config_dir: &Path) -> Option<String> {
-    fs::read_to_string(config_dir.join(NETWORK_PROXY_URL_FILE))
+    let path = config_dir.join(NETWORK_PROXY_URL_FILE);
+    {
+        let cache = network_proxy_url_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = cache.get(&path)
+            && entry.loaded_at.elapsed() < NETWORK_PROXY_CACHE_TTL
+        {
+            return entry.value.clone();
+        }
+    }
+    let value = fs::read_to_string(&path)
         .await
         .ok()
         .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
+        .filter(|value| !value.is_empty());
+    {
+        let mut cache = network_proxy_url_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.len() >= MAX_NETWORK_PROXY_CACHE_ENTRIES && !cache.contains_key(&path) {
+            cache.retain(|_, entry| entry.loaded_at.elapsed() < NETWORK_PROXY_CACHE_TTL);
+            if cache.len() >= MAX_NETWORK_PROXY_CACHE_ENTRIES {
+                cache.clear();
+            }
+        }
+        cache.insert(
+            path,
+            CachedNetworkProxyUrl {
+                value: value.clone(),
+                loaded_at: Instant::now(),
+            },
+        );
+    }
+    value
 }
 
 pub async fn write_network_proxy_url(
     config_dir: &Path,
     proxy_url: Option<&str>,
 ) -> std::io::Result<()> {
-    write_secret_file(config_dir, NETWORK_PROXY_URL_FILE, proxy_url).await
+    let path = config_dir.join(NETWORK_PROXY_URL_FILE);
+    let result = write_secret_file(config_dir, NETWORK_PROXY_URL_FILE, proxy_url).await;
+    invalidate_network_proxy_url_cache(&path);
+    result
 }
 
 async fn write_secret_file(

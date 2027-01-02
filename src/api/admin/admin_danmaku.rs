@@ -123,8 +123,8 @@ fn manual_search_rate_key(headers: &HeaderMap) -> String {
     if let Some(api_key) = lux_api_key_from_headers(headers) {
         return format!("api-key:{api_key}");
     }
-    header_str(headers, "x-lux-peer-ip")
-        .map(str::to_owned)
+    current_request_peer_ip_lossy(headers)
+        .map(|ip| ip.to_string())
         .unwrap_or_else(|| "admin".to_owned())
 }
 

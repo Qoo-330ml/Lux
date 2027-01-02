@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     io,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
@@ -255,11 +255,48 @@ struct EnabledDestinationsCache {
     snapshot: Option<Arc<CachedEnabledDestinations>>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct SecretFileStamp {
+    path: PathBuf,
+    modified: Option<SystemTime>,
+    size: u64,
+    exists: bool,
+}
+
+impl SecretFileStamp {
+    async fn inspect(path: &Path) -> Result<Self, WebhookError> {
+        match fs::metadata(path).await {
+            Ok(meta) => Ok(Self {
+                path: path.to_path_buf(),
+                modified: meta.modified().ok(),
+                size: meta.len(),
+                exists: true,
+            }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self {
+                path: path.to_path_buf(),
+                modified: None,
+                size: 0,
+                exists: false,
+            }),
+            Err(error) => Err(WebhookError::Io(error)),
+        }
+    }
+}
+
+struct CachedSecretFile<T> {
+    stamp: SecretFileStamp,
+    data: Arc<T>,
+}
+
+type CachedSecretMap<T> = Arc<StdMutex<Option<CachedSecretFile<BTreeMap<String, T>>>>>;
+
 #[derive(Clone)]
 pub struct WebhookService {
     database: Database,
     config_dir: PathBuf,
     secret_lock: Arc<Mutex<()>>,
+    secrets_cache: CachedSecretMap<String>,
+    wecom_callback_cache: CachedSecretMap<StoredWecomCallbackConfig>,
     server_id: String,
     plugins: Option<PluginService>,
     hexgate: Arc<std::sync::RwLock<Option<crate::application::hexgate::EmbeddedHexgateHandle>>>,
@@ -300,6 +337,8 @@ impl WebhookService {
             database,
             config_dir,
             secret_lock: Arc::new(Mutex::new(())),
+            secrets_cache: Arc::new(StdMutex::new(None)),
+            wecom_callback_cache: Arc::new(StdMutex::new(None)),
             server_id,
             plugins: None,
             hexgate: Arc::new(std::sync::RwLock::new(None)),
@@ -920,48 +959,49 @@ impl WebhookService {
         let mut any_inserted = false;
         for ((payload_format, external), destination_ids) in destination_groups {
             let event_id = uuid::Uuid::now_v7().to_string();
-            let payload = if external {
-                let with_emby = external_event_payload(
+            let payload_json = if external {
+                let mut with_emby = external_event_payload(
                     &self.server_id,
                     &event_id,
                     event_type,
                     occurred_at,
                     data.clone(),
                 )?;
-                let encoded_len = serde_json::to_vec(&with_emby)
-                    .map(|bytes| bytes.len())
-                    .unwrap_or(usize::MAX);
-                if encoded_len > MAX_EVENT_PAYLOAD_BYTES {
-                    build_event_payload_for_format(
-                        &self.server_id,
-                        &event_id,
-                        event_type,
-                        occurred_at,
-                        WebhookPayloadFormat::Lux,
-                        data.clone(),
-                    )?
+                let encoded = serde_json::to_string(&with_emby)
+                    .map_err(|error| WebhookError::Serialization(error.to_string()))?;
+                if encoded.len() > MAX_EVENT_PAYLOAD_BYTES {
+                    if let Value::Object(object) = &mut with_emby {
+                        object.remove("emby");
+                    }
+                    let trimmed = serde_json::to_string(&with_emby)
+                        .map_err(|error| WebhookError::Serialization(error.to_string()))?;
+                    if trimmed.len() > MAX_EVENT_PAYLOAD_BYTES {
+                        return Err(WebhookError::Invalid(
+                            "event payload is too large".to_owned(),
+                        ));
+                    }
+                    trimmed
                 } else {
-                    with_emby
+                    encoded
                 }
             } else {
-                build_event_payload_for_format(
+                let payload = build_event_payload_for_format(
                     &self.server_id,
                     &event_id,
                     event_type,
                     occurred_at,
                     payload_format,
                     data.clone(),
-                )?
+                )?;
+                let encoded = serde_json::to_string(&payload)
+                    .map_err(|error| WebhookError::Serialization(error.to_string()))?;
+                if encoded.len() > MAX_EVENT_PAYLOAD_BYTES {
+                    return Err(WebhookError::Invalid(
+                        "event payload is too large".to_owned(),
+                    ));
+                }
+                encoded
             };
-            let payload_json = serde_json::to_vec(&payload)
-                .map_err(|error| WebhookError::Serialization(error.to_string()))?;
-            if payload_json.len() > MAX_EVENT_PAYLOAD_BYTES {
-                return Err(WebhookError::Invalid(
-                    "event payload is too large".to_owned(),
-                ));
-            }
-            let payload_json = String::from_utf8(payload_json)
-                .map_err(|error| WebhookError::Serialization(error.to_string()))?;
             let event_dedupe_key = match (payload_format, external) {
                 (_, true) => format!("{dedupe_key}:PLUGIN"),
                 (WebhookPayloadFormat::Lux, false) => dedupe_key.to_owned(),
@@ -1015,7 +1055,7 @@ impl WebhookService {
             .find_notification_destination(id)
             .await?
             .ok_or(WebhookError::NotFound)?;
-        let secret = self.read_secrets().await?.remove(id);
+        let secret = self.read_secrets().await?.get(id).cloned();
         let is_builtin = destination.provider_plugin_id == BUILTIN_WEBHOOK_PROVIDER_ID;
         let requires_secret = is_builtin
             || self
@@ -1149,6 +1189,7 @@ impl WebhookService {
                 }
             };
             write_secret_map(&self.secret_path(), &secrets).await?;
+            self.invalidate_secrets_cache();
             (written, actual_previous.or(previous_secret))
         };
         match write.await {
@@ -1169,14 +1210,56 @@ impl WebhookService {
                         }
                     }
                     let _ = write_secret_map(&self.secret_path(), &secrets).await;
+                    self.invalidate_secrets_cache();
                 }
                 Err(error)
             }
         }
     }
 
-    async fn read_secrets(&self) -> Result<BTreeMap<String, String>, WebhookError> {
-        read_secret_map(&self.secret_path()).await
+    fn invalidate_secrets_cache(&self) {
+        let mut guard = self
+            .secrets_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = None;
+    }
+
+    fn invalidate_wecom_callback_cache(&self) {
+        let mut guard = self
+            .wecom_callback_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = None;
+    }
+
+    async fn read_secrets(&self) -> Result<Arc<BTreeMap<String, String>>, WebhookError> {
+        let path = self.secret_path();
+        let stamp = SecretFileStamp::inspect(&path).await?;
+        {
+            let guard = self
+                .secrets_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(cached) = guard.as_ref()
+                && cached.stamp == stamp
+            {
+                return Ok(Arc::clone(&cached.data));
+            }
+        }
+        let secrets = Arc::new(read_secret_map(&path).await?);
+        let post_stamp = SecretFileStamp::inspect(&path).await.unwrap_or(stamp);
+        {
+            let mut guard = self
+                .secrets_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = Some(CachedSecretFile {
+                stamp: post_stamp,
+                data: Arc::clone(&secrets),
+            });
+        }
+        Ok(secrets)
     }
 
     async fn set_secret(&self, id: &str, secret: Option<&str>) -> Result<(), WebhookError> {
@@ -1190,7 +1273,9 @@ impl WebhookService {
                 secrets.remove(id);
             }
         }
-        write_secret_map(&self.secret_path(), &secrets).await
+        let result = write_secret_map(&self.secret_path(), &secrets).await;
+        self.invalidate_secrets_cache();
+        result
     }
 
     fn secret_path(&self) -> PathBuf {
@@ -1203,8 +1288,33 @@ impl WebhookService {
 
     async fn read_wecom_callback_map(
         &self,
-    ) -> Result<BTreeMap<String, StoredWecomCallbackConfig>, WebhookError> {
-        read_wecom_callback_map_file(&self.wecom_callback_secret_path()).await
+    ) -> Result<Arc<BTreeMap<String, StoredWecomCallbackConfig>>, WebhookError> {
+        let path = self.wecom_callback_secret_path();
+        let stamp = SecretFileStamp::inspect(&path).await?;
+        {
+            let guard = self
+                .wecom_callback_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(cached) = guard.as_ref()
+                && cached.stamp == stamp
+            {
+                return Ok(Arc::clone(&cached.data));
+            }
+        }
+        let entries = Arc::new(read_wecom_callback_map_file(&path).await?);
+        let post_stamp = SecretFileStamp::inspect(&path).await.unwrap_or(stamp);
+        {
+            let mut guard = self
+                .wecom_callback_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = Some(CachedSecretFile {
+                stamp: post_stamp,
+                data: Arc::clone(&entries),
+            });
+        }
+        Ok(entries)
     }
 
     async fn remove_wecom_callback_config(&self, id: &str) -> Result<(), WebhookError> {
@@ -1213,6 +1323,7 @@ impl WebhookService {
         let mut entries = read_wecom_callback_map_file(&path).await?;
         if entries.remove(id).is_some() {
             write_wecom_callback_map_file(&path, &entries).await?;
+            self.invalidate_wecom_callback_cache();
         }
         Ok(())
     }
@@ -1239,7 +1350,8 @@ impl WebhookService {
         let stored = if supported {
             self.read_wecom_callback_map()
                 .await?
-                .remove(destination_id)
+                .get(destination_id)
+                .cloned()
                 .unwrap_or_default()
         } else {
             StoredWecomCallbackConfig::default()
@@ -1340,6 +1452,7 @@ impl WebhookService {
             }
             entries.insert(destination_id.to_owned(), next.clone());
             write_wecom_callback_map_file(&path, &entries).await?;
+            self.invalidate_wecom_callback_cache();
             next
         };
 

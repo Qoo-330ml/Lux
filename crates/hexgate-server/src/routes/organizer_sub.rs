@@ -9736,6 +9736,8 @@ async fn hydrate_subscription_summaries(
 struct ListSubsQuery {
     #[serde(default)]
     status: String,
+    #[serde(default)]
+    limit: Option<usize>,
 }
 
 async fn list_subscriptions(
@@ -9748,7 +9750,7 @@ async fn list_subscriptions(
         Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
     let status_filter = q.status.trim().to_ascii_lowercase();
-    let filtered: Vec<SubscriptionRow> = rows
+    let mut filtered: Vec<SubscriptionRow> = rows
         .into_iter()
         .filter(|row| {
             status_filter.is_empty()
@@ -9756,6 +9758,9 @@ async fn list_subscriptions(
                 || row.status.eq_ignore_ascii_case(&status_filter)
         })
         .collect();
+    if let Some(limit) = q.limit.filter(|&limit| limit > 0) {
+        filtered.truncate(limit);
+    }
     let searching_ids = state.searching_subscription_ids();
     let items = hydrate_subscription_summaries(&state, &filtered, &searching_ids).await;
     api_ok(json!({

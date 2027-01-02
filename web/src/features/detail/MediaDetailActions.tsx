@@ -7,7 +7,6 @@ import { api } from "../../lib/api/client";
 import { queryKeys, queryRefreshIntervals } from "../../lib/api/query-keys";
 import type { MediaItem, MediaSource, MetadataRefreshMode } from "../../lib/api/types";
 import { MediaActionMenu } from "../media/MediaActionMenu";
-import { useItemMetadataRefreshMode } from "../media/useItemMetadataRefreshMode";
 import { MediaEditorBoundary } from "../media/MediaEditorBoundary";
 import { useMediaSource } from "./MediaSourcePanel";
 import { MediaEpisodePlayButton } from "./MediaEpisodesSection";
@@ -47,8 +46,7 @@ type ActionContextValue = {
   setNotice: (notice?: string) => void;
   setEditor: (editor: EditorKind) => void;
   openDelete: () => void;
-  refreshMetadata: () => void;
-  metadataRefreshMode?: MetadataRefreshMode;
+  refreshMetadata: (mode?: MetadataRefreshMode) => void;
   scanLibrary: () => void;
   setMetadataLock: (locked: boolean) => void;
   confirmMetadata: () => void;
@@ -100,7 +98,6 @@ export function MediaDetailActions({ item, pendingReview, children }: {
   });
   const activeMergeCount = (mergeRecords.data?.records ?? []).filter((record) => record.undoneAt == null).length;
   const showMergeSourcesAction = canManageMerges && (activeMergeCount > 0 || mergeRecords.isError);
-  const metadataRefreshMode = useItemMetadataRefreshMode(item, canManageMedia);
   const [editor, setEditor] = useState<EditorKind>();
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [error, setError] = useState<string>();
@@ -128,11 +125,11 @@ export function MediaDetailActions({ item, pendingReview, children }: {
     }
   }
 
-  async function refreshMetadata() {
+  async function refreshMetadata(mode?: MetadataRefreshMode) {
     setError(undefined);
     setNotice(undefined);
     try {
-      await api.startItemMetadataRefresh(item.id, metadataRefreshMode ?? "FILL_MISSING");
+      await api.startItemMetadataRefresh(item.id, mode ?? "FILL_MISSING");
       setNotice("元数据刷新任务已提交，可在管理任务中查看进度。");
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "元数据刷新任务提交失败，请重试。");
@@ -258,8 +255,7 @@ export function MediaDetailActions({ item, pendingReview, children }: {
     setNotice,
     setEditor,
     openDelete: () => setDeleteOpen(true),
-    refreshMetadata: () => void handlersRef.current.refreshMetadata(),
-    metadataRefreshMode,
+    refreshMetadata: (mode?: MetadataRefreshMode) => void handlersRef.current.refreshMetadata(mode),
     scanLibrary: () => void handlersRef.current.scanLibrary(),
     setMetadataLock: (locked) => void handlersRef.current.setMetadataLock(locked),
     confirmMetadata: () => void handlersRef.current.confirmMetadata(),
@@ -281,7 +277,6 @@ export function MediaDetailActions({ item, pendingReview, children }: {
     confirmingMetadata,
     error,
     notice,
-    metadataRefreshMode,
     showMergeSourcesAction,
     activeMergeCount,
   ]);
@@ -421,7 +416,6 @@ export const MediaDetailActionMenu = memo(function MediaDetailActionMenu({ class
     onDelete={canManageMedia ? actions.openDelete : undefined}
     onIdentify={canManageMedia ? () => actions.setEditor("identify") : undefined}
     onRefreshMetadata={canManageMedia ? actions.refreshMetadata : undefined}
-    refreshMode={actions.metadataRefreshMode}
     onScanFolder={canManageMedia ? actions.scanLibrary : undefined}
     onLockMetadata={canManageMedia ? () => actions.setMetadataLock(true) : undefined}
     onUnlockMetadata={canManageMedia ? () => actions.setMetadataLock(false) : undefined}

@@ -3132,6 +3132,69 @@ impl Pan115Client {
         sha1_hex: &str,
         mut reader: Option<&mut R>,
     ) -> Result<UploadInitResult> {
+        self.rapid_upload_init_inner(
+            file_size,
+            file_name,
+            dir_id,
+            sha1_hex,
+            reader.is_some(),
+            |sign_check| {
+                let res = match reader.as_deref_mut() {
+                    Some(r) => digest::compute_range_sha1(r, &sign_check),
+                    None => Err(HexError::Other("missing rapid upload reader".into())),
+                };
+                async move { res }
+            },
+        )
+        .await
+    }
+
+    /// Execute 115 v4.0 ECDH-encrypted rapid upload (`initupload.php`) for a local file path,
+    /// offloading `File::open` + `digest::compute_range_sha1` onto `tokio::task::spawn_blocking`
+    /// so status=7 range challenges never stall Tokio core workers.
+    pub async fn rapid_upload_init_for_path(
+        &self,
+        file_size: u64,
+        file_name: &str,
+        dir_id: &str,
+        sha1_hex: &str,
+        local_path: &Path,
+    ) -> Result<UploadInitResult> {
+        let path_owned = local_path.to_path_buf();
+        self.rapid_upload_init_inner(
+            file_size,
+            file_name,
+            dir_id,
+            sha1_hex,
+            true,
+            move |sign_check| {
+                let p = path_owned.clone();
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        let mut file = std::fs::File::open(&p)?;
+                        digest::compute_range_sha1(&mut file, &sign_check)
+                    })
+                    .await
+                    .map_err(|e| HexError::Other(format!("range sha1 task join error: {e}")))?
+                }
+            },
+        )
+        .await
+    }
+
+    async fn rapid_upload_init_inner<F, Fut>(
+        &self,
+        file_size: u64,
+        file_name: &str,
+        dir_id: &str,
+        sha1_hex: &str,
+        has_challenge_source: bool,
+        mut compute_challenge: F,
+    ) -> Result<UploadInitResult>
+    where
+        F: FnMut(String) -> Fut,
+        Fut: std::future::Future<Output = Result<String>>,
+    {
         let (user_id, user_key, size_limit) = self.ensure_upload_meta().await?;
         if size_limit > 0 && file_size > size_limit {
             return Err(HexError::InvalidInput(format!(
@@ -3225,7 +3288,7 @@ impl Pan115Client {
             }
 
             if init_status == 7 {
-                let Some(ref mut r) = reader else {
+                if !has_challenge_source {
                     return Ok(UploadInitResult {
                         status: 7,
                         pick_code: String::new(),
@@ -3233,7 +3296,7 @@ impl Pan115Client {
                         sign_check: resp_sign_check,
                         oss_params: None,
                     });
-                };
+                }
                 if attempt == 5 {
                     return Err(HexError::Upstream {
                         code: 7,
@@ -3241,7 +3304,7 @@ impl Pan115Client {
                     });
                 }
                 sign_key = resp_sign_key;
-                sign_val = digest::compute_range_sha1(*r, &resp_sign_check)?;
+                sign_val = compute_challenge(resp_sign_check).await?;
                 continue;
             }
 
@@ -3301,15 +3364,8 @@ impl Pan115Client {
         .await
         .map_err(|e| HexError::Other(format!("digest task join error: {e}")))??;
 
-        let mut file = std::fs::File::open(local_path)?;
         let init = self
-            .rapid_upload_init(
-                dig.size,
-                remote_name,
-                dir_id,
-                &dig.quick_id,
-                Some(&mut file),
-            )
+            .rapid_upload_init_for_path(dig.size, remote_name, dir_id, &dig.quick_id, local_path)
             .await?;
 
         if init.status == 2 {
@@ -3365,6 +3421,10 @@ impl Pan115Client {
                 )
                 .await?
         } else {
+            let path_for_open = local_path.to_path_buf();
+            let mut file = tokio::task::spawn_blocking(move || std::fs::File::open(&path_for_open))
+                .await
+                .map_err(|e| HexError::Other(format!("file open task join error: {e}")))??;
             let client_ref = self.clone();
             uploader
                 .upload_file_multipart_with_recovery(

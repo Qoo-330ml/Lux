@@ -906,13 +906,7 @@ impl InstantTransferManager {
                     sha1: source_file.sha1.clone(),
                     updated_at: now_ts,
                 };
-                if let Err(err) = ledger.record_and_save(rec) {
-                    tracing::warn!(
-                        guest = %guest.name,
-                        error = %err,
-                        "failed to persist guest_files.json ledger entry"
-                    );
-                }
+                ledger.record_and_save_async(rec);
             }
         }
 
@@ -1318,6 +1312,7 @@ mod tests {
             .unwrap();
         assert_eq!(res.account_name, "guest_ok");
 
+        ledger.flush().await.unwrap();
         let persisted = GuestFileLedger::load(&ledger_path).unwrap();
         let items =
             persisted.list_for_account(&["uid:7777"], &[format!("/{DEFAULT_INSTANT_TARGET_DIR}")]);

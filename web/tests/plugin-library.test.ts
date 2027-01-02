@@ -170,6 +170,16 @@ describe("AdminPluginsPage plugin cards", () => {
     vi.restoreAllMocks();
   });
 
+  async function waitForConfigDialog() {
+    let dialog: HTMLElement | null = null;
+    await vi.waitFor(() => {
+      dialog = document.querySelector<HTMLElement>('[role="dialog"]');
+      expect(dialog).not.toBeNull();
+      expect(dialog?.textContent).not.toContain("正在加载配置");
+    });
+    return dialog;
+  }
+
   async function renderPage() {
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     await act(async () => {
@@ -355,7 +365,7 @@ describe("AdminPluginsPage plugin cards", () => {
     });
 
     expect(container.querySelector('[role="dialog"]')).toBeNull();
-    const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
+    const dialog = await waitForConfigDialog();
     expect(dialog).toBeTruthy();
     expect(dialog?.getAttribute("aria-modal")).toBe("true");
     expect(dialog?.textContent).toContain("TMDb API Key");
@@ -414,7 +424,7 @@ describe("AdminPluginsPage plugin cards", () => {
       container.querySelector<HTMLButtonElement>('[aria-label="配置 弹幕匹配"]')?.click();
     });
 
-    const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
+    const dialog = await waitForConfigDialog();
     expect(dialog?.querySelector<HTMLInputElement>('[id$="-provider-base-url"]')).toBeTruthy();
     expect(dialog?.textContent).toContain("只对选中的媒体库执行弹幕匹配");
     expect(dialog?.textContent).toContain("尝试简繁标题");
@@ -466,7 +476,7 @@ describe("AdminPluginsPage plugin cards", () => {
       container.querySelector<HTMLButtonElement>('[aria-label="配置 Emby 迁移助手"]')?.click();
     });
 
-    const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
+    const dialog = await waitForConfigDialog();
     expect(dialog?.querySelector<HTMLInputElement>('[id$="-base-url"]')?.value).toBe("http://emby.local:8096");
     expect(dialog?.querySelector<HTMLInputElement>('[id$="-api-key"]')?.type).toBe("password");
     expect(dialog?.textContent).toContain("允许连接局域网地址");
@@ -502,7 +512,7 @@ describe("AdminPluginsPage plugin cards", () => {
       container.querySelector<HTMLButtonElement>('[aria-label="配置 通用配置插件"]')?.click();
     });
 
-    const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
+    const dialog = await waitForConfigDialog();
     expect(dialog?.textContent).toContain("服务地址");
     expect(dialog?.querySelector<HTMLInputElement>('[id$="-endpoint"]')?.value).toBe("https://api.example.test/v1");
     expect(dialog?.querySelector<HTMLInputElement>('input[type="password"]')?.value).toBe("");
@@ -546,7 +556,7 @@ describe("AdminPluginsPage plugin cards", () => {
     await act(async () => {
       container.querySelector<HTMLButtonElement>('[aria-label="配置 密钥配置插件"]')?.click();
     });
-    let dialog = document.querySelector<HTMLElement>('[role="dialog"]');
+    let dialog = await waitForConfigDialog();
     await act(async () => {
       dialog?.querySelector<HTMLButtonElement>('button[type="submit"]')?.click();
     });
@@ -602,7 +612,7 @@ describe("AdminPluginsPage plugin cards", () => {
     await act(async () => {
       container.querySelector<HTMLButtonElement>('[aria-label="配置 网关配置插件"]')?.click();
     });
-    const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
+    const dialog = await waitForConfigDialog();
     const gate = dialog?.querySelector<HTMLInputElement>('input[type="checkbox"]');
     const select = dialog?.querySelector<HTMLButtonElement>("[role='combobox']");
     expect(gate?.checked).toBe(true);
@@ -734,7 +744,7 @@ describe("AdminPluginsPage plugin cards", () => {
       container.querySelector<HTMLButtonElement>('[aria-label="配置 TMDb 元数据插件"]')?.click();
     });
 
-    const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
+    const dialog = await waitForConfigDialog();
     const selects = Array.from(dialog?.querySelectorAll<HTMLButtonElement>("[role='combobox']") ?? []);
     expect(selects[0]?.textContent).toContain("简体中文");
     expect(selects[1]?.textContent).toContain("繁體中文");
@@ -792,7 +802,7 @@ describe("AdminPluginsPage plugin cards", () => {
     await act(async () => {
       container.querySelector<HTMLButtonElement>('[aria-label="配置 TMDb 元数据插件"]')?.click();
     });
-    const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
+    const dialog = await waitForConfigDialog();
     await act(async () => {
       dialog?.querySelector<HTMLButtonElement>('button[type="submit"]')?.click();
     });
@@ -832,7 +842,7 @@ describe("AdminPluginsPage plugin cards", () => {
       container.querySelector<HTMLButtonElement>('[aria-label="配置 TMDb 日榜横幅背景"]')?.click();
     });
 
-    const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
+    const dialog = await waitForConfigDialog();
     expect(dialog?.textContent).toContain("我已核对 TMDb 非商业使用许可");
     expect(dialog?.textContent).toContain("请确认当前部署符合许可。");
     expect(dialog?.querySelector<HTMLButtonElement>("[role='combobox']")?.textContent).toContain("请选择");
@@ -898,7 +908,7 @@ describe("AdminPluginsPage plugin cards", () => {
       container.querySelector<HTMLButtonElement>('[aria-label="配置 统一登录背景"]')?.click();
     });
 
-    const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
+    const dialog = await waitForConfigDialog();
     expect(dialog?.textContent).toContain("必应个人用途确认");
     expect(dialog?.textContent).toContain("TMDb 非商业许可确认");
     expect(dialog?.textContent).toContain("自定义图片公开展示权确认");
@@ -937,7 +947,7 @@ describe("AdminPluginsPage plugin cards", () => {
     await act(async () => {
       container.querySelector<HTMLButtonElement>('[aria-label="配置 统一登录背景"]')?.click();
     });
-    const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
+    const dialog = await waitForConfigDialog();
     const consents = dialog?.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
     expect(consents?.[0]?.checked).toBe(false);
     expect(consents?.[1]?.checked).toBe(false);
@@ -976,7 +986,7 @@ describe("AdminPluginsPage plugin cards", () => {
     await act(async () => {
       container.querySelector<HTMLButtonElement>('[aria-label="配置 统一登录背景"]')?.click();
     });
-    const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
+    const dialog = await waitForConfigDialog();
     const input = dialog?.querySelector<HTMLInputElement>('input[type="file"]');
     const file = new File(["png-bytes"], "background.png", { type: "image/png" });
     if (!input) throw new Error("image field should render a file picker");
@@ -1010,7 +1020,7 @@ describe("AdminPluginsPage plugin cards", () => {
     await act(async () => {
       container.querySelector<HTMLButtonElement>('[aria-label="配置 统一登录背景"]')?.click();
     });
-    const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
+    const dialog = await waitForConfigDialog();
     const input = dialog?.querySelector<HTMLInputElement>('input[type="file"]');
     const file = new File(["new-image"], "replacement.webp", { type: "image/webp" });
     if (!input) throw new Error("image field should render a file picker");
@@ -1041,7 +1051,7 @@ describe("AdminPluginsPage plugin cards", () => {
     await act(async () => {
       container.querySelector<HTMLButtonElement>('[aria-label="配置 统一登录背景"]')?.click();
     });
-    const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
+    const dialog = await waitForConfigDialog();
     const input = dialog?.querySelector<HTMLInputElement>('input[type="file"]');
     const oversized = new File([new Uint8Array(5 * 1024 * 1024 + 1)], "too-large.png", { type: "image/png" });
     if (!input) throw new Error("image field should render a file picker");
@@ -1451,8 +1461,11 @@ describe("AdminPluginsPage plugin cards", () => {
       container.querySelector<HTMLButtonElement>('button[role="switch"]')?.click();
     });
 
-    const dialog = document.querySelector<HTMLElement>('[role="alertdialog"]');
-    expect(dialog).not.toBeNull();
+    let dialog: HTMLElement | null = null;
+    await vi.waitFor(() => {
+      dialog = document.querySelector<HTMLElement>('[role="alertdialog"]');
+      expect(dialog).not.toBeNull();
+    });
     await act(async () => {
       dialog?.querySelector<HTMLInputElement>('input[type="checkbox"]')?.click();
     });

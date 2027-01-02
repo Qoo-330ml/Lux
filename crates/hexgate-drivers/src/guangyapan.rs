@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -1422,21 +1422,15 @@ impl StorageDriver for GuangyaDriver {
     ) -> Result<Vec<VfsFile>> {
         let start_id = self.normalize_dir_id(dir_id).await?;
         let start_path = normalize_cloud_path(root_path);
-        let mut queue = VecDeque::from([(start_id, start_path)]);
-        let mut out = Vec::new();
-        while let Some((cid, cpath)) = queue.pop_front() {
-            for mut entry in self.list_all_raw(&cid, &cpath).await? {
-                if entry.path.is_empty() {
-                    entry.path = normalize_cloud_path(&format!("{cpath}/{}", entry.name));
-                }
-                if entry.is_dir {
-                    queue.push_back((entry.id, entry.path));
-                } else {
-                    out.push(entry);
-                }
-            }
-        }
-        Ok(out)
+        crate::util::walk_flat_tree_concurrent(
+            start_id,
+            start_path,
+            crate::util::FLAT_TREE_CONCURRENCY_CLOUD,
+            crate::util::FLAT_TREE_DEFAULT_MAX_DEPTH,
+            |cid, cpath| async move { self.list_all_raw(&cid, &cpath).await },
+            |entry| Some(entry.id.clone()),
+        )
+        .await
     }
 
     async fn resolve_download(&self, pick_code: &str, _user_agent: &str) -> Result<DownloadInfo> {

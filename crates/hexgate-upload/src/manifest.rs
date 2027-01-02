@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::Utc;
@@ -216,6 +216,7 @@ struct ManifestState {
     data: UploadManifest,
     dirty: bool,
     dirty_count: usize,
+    generation: u64,
     last_saved_at: Instant,
 }
 
@@ -224,6 +225,7 @@ struct ManifestState {
 pub struct UploadManifestStore {
     manifest_path: PathBuf,
     state: Mutex<ManifestState>,
+    disk_write_lock: Arc<Mutex<()>>,
 }
 
 impl UploadManifestStore {
@@ -236,8 +238,10 @@ impl UploadManifestStore {
                 data,
                 dirty: false,
                 dirty_count: 0,
+                generation: 0,
                 last_saved_at: Instant::now(),
             }),
+            disk_write_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -392,6 +396,7 @@ impl UploadManifestStore {
         guard.data.entries.insert(key, entry);
         guard.dirty = true;
         guard.dirty_count += 1;
+        guard.generation = guard.generation.wrapping_add(1);
     }
 
     /// Record a completed or skipped file in the manifest.
@@ -459,58 +464,126 @@ impl UploadManifestStore {
         guard.data.entries.insert(key, next);
         guard.dirty = true;
         guard.dirty_count += 1;
+        guard.generation = guard.generation.wrapping_add(1);
+    }
+
+    fn snapshot_if_dirty(&self) -> Option<(HashMap<String, UploadManifestEntry>, u64)> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.dirty {
+            return None;
+        }
+        Some((guard.data.entries.clone(), guard.generation))
+    }
+
+    fn apply_saved_manifest(&self, merged: UploadManifest, saved_gen: u64) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // Preserve any newer in-memory entries written while the disk flush was running.
+        for (k, entry) in merged.entries {
+            let replace = match guard.data.entries.get(&k) {
+                None => true,
+                Some(existing) => entry.updated_at > existing.updated_at,
+            };
+            if replace {
+                guard.data.entries.insert(k, entry);
+            }
+        }
+        guard.data.version = 1;
+        guard.last_saved_at = Instant::now();
+        if guard.generation == saved_gen {
+            guard.dirty = false;
+            guard.dirty_count = 0;
+        }
+    }
+
+    fn should_flush(&self) -> bool {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.dirty
+            && (guard.dirty_count >= MANIFEST_FLUSH_BATCH_SIZE
+                || guard.last_saved_at.elapsed() >= MANIFEST_FLUSH_INTERVAL)
     }
 
     /// Flush manifest to disk if batch threshold (20 entries) or time interval (15s) elapsed.
     pub fn maybe_flush(&self) {
-        let should_flush = {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.dirty
-                && (guard.dirty_count >= MANIFEST_FLUSH_BATCH_SIZE
-                    || guard.last_saved_at.elapsed() >= MANIFEST_FLUSH_INTERVAL)
-        };
-        if should_flush {
+        if self.should_flush() {
             self.save_atomic();
         }
     }
 
+    /// Async version of [`Self::maybe_flush`] that offloads JSON serde + disk I/O to
+    /// `tokio::task::spawn_blocking` without holding `self.state` across I/O.
+    pub async fn maybe_flush_async(&self) {
+        if self.should_flush() {
+            self.save_atomic_async().await;
+        }
+    }
+
     /// Merge with any on-disk entries and persist `.hexgate-upload-cache.json` atomically via
-    /// sibling `.tmp` + `rename`.
+    /// sibling `.tmp` + `rename` without holding `self.state` across disk I/O.
     pub fn save_atomic(&self) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !guard.dirty {
-            return;
-        }
-
-        let mut merged = read_manifest_from_disk(&self.manifest_path).unwrap_or_default();
-        for (k, entry) in &guard.data.entries {
-            let replace = match merged.entries.get(k) {
-                None => true,
-                Some(existing) => entry.updated_at >= existing.updated_at,
-            };
-            if replace {
-                merged.entries.insert(k.clone(), entry.clone());
-            }
-        }
-        merged.version = 1;
-
-        let Ok(bytes) = serde_json::to_vec(&merged) else {
+        let Some((snapshot, saved_gen)) = self.snapshot_if_dirty() else {
             return;
         };
-        match write_manifest_atomic(&self.manifest_path, &bytes) {
-            Ok(()) => {
-                guard.data = merged;
-                guard.dirty = false;
-                guard.dirty_count = 0;
-                guard.last_saved_at = Instant::now();
-            }
+        if let Some(merged) =
+            persist_manifest_snapshot(&self.manifest_path, &self.disk_write_lock, snapshot)
+        {
+            self.apply_saved_manifest(merged, saved_gen);
+        }
+    }
+
+    /// Async version of [`Self::save_atomic`] that offloads disk read/merge/JSON serde/atomic
+    /// rename to `tokio::task::spawn_blocking` without holding `self.state` across I/O.
+    pub async fn save_atomic_async(&self) {
+        let Some((snapshot, saved_gen)) = self.snapshot_if_dirty() else {
+            return;
+        };
+        let path = self.manifest_path.clone();
+        let disk_lock = Arc::clone(&self.disk_write_lock);
+        match tokio::task::spawn_blocking(move || {
+            persist_manifest_snapshot(&path, &disk_lock, snapshot)
+        })
+        .await
+        {
+            Ok(Some(merged)) => self.apply_saved_manifest(merged, saved_gen),
+            Ok(None) => {}
             Err(e) => {
                 warn!(
                     path = %self.manifest_path.display(),
                     error = %e,
-                    "failed to atomically persist upload manifest"
+                    "upload manifest blocking save task failed"
                 );
             }
+        }
+    }
+}
+
+fn persist_manifest_snapshot(
+    manifest_path: &Path,
+    disk_write_lock: &Mutex<()>,
+    snapshot: HashMap<String, UploadManifestEntry>,
+) -> Option<UploadManifest> {
+    let _disk_guard = disk_write_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut merged = read_manifest_from_disk(manifest_path).unwrap_or_default();
+    for (k, entry) in snapshot {
+        let replace = match merged.entries.get(&k) {
+            None => true,
+            Some(existing) => entry.updated_at >= existing.updated_at,
+        };
+        if replace {
+            merged.entries.insert(k, entry);
+        }
+    }
+    merged.version = 1;
+
+    let bytes = serde_json::to_vec(&merged).ok()?;
+    match write_manifest_atomic(manifest_path, &bytes) {
+        Ok(()) => Some(merged),
+        Err(e) => {
+            warn!(
+                path = %manifest_path.display(),
+                error = %e,
+                "failed to atomically persist upload manifest"
+            );
+            None
         }
     }
 }

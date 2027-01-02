@@ -158,6 +158,8 @@ pub(super) struct ManifestFilePreparationContext {
     pub(super) scanner: LibraryScanner,
     pub(super) root: StoredLibraryRoot,
     pub(super) root_path: PathBuf,
+    pub(super) root_handle: Option<Arc<ManifestRootHandle>>,
+    pub(super) preloaded_strm_target: Option<StrmTarget>,
     pub(super) expected_root_device: Option<i64>,
     pub(super) expected_root_inode: Option<i64>,
     pub(super) movie_folder_provider_ids_cache: Option<Arc<OnceLock<BTreeMap<String, String>>>>,
@@ -570,26 +572,6 @@ fn open_allowed_linked_directory_with_canonical_root(
     target_os = "macos",
     target_os = "ios"
 ))]
-pub(super) fn open_manifest_directory_identity(
-    root_path: &Path,
-    relative_directory: &str,
-    policy: &SymlinkPolicy,
-) -> Result<(std::fs::File, NewScanManifestEntry, NewScanManifestEntry), ScannerError> {
-    let root_handle = ManifestRootHandle::open_with_policy(root_path, policy.clone())?;
-    let (directory, directory_observation) = root_handle.open_directory(relative_directory)?;
-    Ok((
-        directory,
-        root_handle.root_observation,
-        directory_observation,
-    ))
-}
-
-#[cfg(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "macos",
-    target_os = "ios"
-))]
 impl ManifestDirectoryReader {
     #[cfg(test)]
     pub(super) fn open(root_path: &Path, relative_directory: &str) -> Result<Self, ScannerError> {
@@ -842,6 +824,9 @@ impl Drop for ManifestDirectoryReader {
     }
 }
 
+const MANIFEST_STRM_READ_BATCH_SIZE: usize = 64;
+const MANIFEST_REMOVAL_STAT_BATCH_SIZE: usize = 256;
+
 pub(super) async fn stat_manifest_relative_file(
     root_path: PathBuf,
     relative_path: String,
@@ -862,6 +847,80 @@ pub(super) async fn stat_manifest_relative_file(
         path: display_path,
         source: std::io::Error::other(source.to_string()),
     })?
+}
+
+pub(super) async fn stat_manifest_relative_file_with_root(
+    root_handle: Arc<ManifestRootHandle>,
+    relative_path: String,
+    expected_root_device: Option<i64>,
+    expected_root_inode: Option<i64>,
+) -> Result<Option<NewScanManifestEntry>, ScannerError> {
+    let display_path = root_handle.root_path.clone();
+    run_process_background_blocking(BackgroundWorkStage::ManifestPreparation, move || {
+        stat_manifest_relative_file_from_root_sync(
+            &root_handle,
+            &relative_path,
+            expected_root_device,
+            expected_root_inode,
+        )
+    })
+    .await
+    .map_err(|source| ScannerError::Io {
+        path: display_path,
+        source: std::io::Error::other(source.to_string()),
+    })?
+}
+
+pub(super) async fn stat_manifest_relative_files_batch(
+    root_path: PathBuf,
+    expected_root_device: Option<i64>,
+    expected_root_inode: Option<i64>,
+    relative_paths: Vec<String>,
+) -> Result<Vec<Result<Option<NewScanManifestEntry>, ScannerError>>, ScannerError> {
+    if relative_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let open_path = root_path.clone();
+    let root_handle =
+        run_process_background_blocking(BackgroundWorkStage::ManifestPreparation, move || {
+            let handle = ManifestRootHandle::open(&open_path)?;
+            if !manifest_root_identity_matches(
+                expected_root_device,
+                expected_root_inode,
+                &handle.root_observation,
+            ) {
+                return Err(ScannerError::RootIdentityChanged(open_path));
+            }
+            Ok(Arc::new(handle))
+        })
+        .await
+        .map_err(|source| ScannerError::Io {
+            path: root_path.clone(),
+            source: std::io::Error::other(source.to_string()),
+        })??;
+
+    let mut all_results = Vec::with_capacity(relative_paths.len());
+    for chunk in relative_paths.chunks(MANIFEST_REMOVAL_STAT_BATCH_SIZE) {
+        let chunk_paths = chunk.to_vec();
+        let handle = Arc::clone(&root_handle);
+        let display_path = root_path.clone();
+        let chunk_results =
+            run_process_background_blocking(BackgroundWorkStage::ManifestPreparation, move || {
+                stat_manifest_relative_files_from_root_sync(
+                    &handle,
+                    expected_root_device,
+                    expected_root_inode,
+                    &chunk_paths,
+                )
+            })
+            .await
+            .map_err(|source| ScannerError::Io {
+                path: display_path,
+                source: std::io::Error::other(source.to_string()),
+            })??;
+        all_results.extend(chunk_results);
+    }
+    Ok(all_results)
 }
 
 pub(super) async fn read_manifest_strm_target(
@@ -886,6 +945,81 @@ pub(super) async fn read_manifest_strm_target(
         path: display_path.clone(),
         source: std::io::Error::other(source.to_string()),
     })?
+}
+
+pub(super) async fn read_manifest_strm_target_with_root(
+    root_handle: Arc<ManifestRootHandle>,
+    relative_path: String,
+    expected_root_device: Option<i64>,
+    expected_root_inode: Option<i64>,
+    expected_observation: NewScanManifestEntry,
+) -> Result<StrmTarget, ScannerError> {
+    let display_path = root_handle.root_path.join(&relative_path);
+    run_process_background_blocking(BackgroundWorkStage::ManifestPreparation, move || {
+        read_manifest_strm_target_from_root_sync(
+            &root_handle,
+            &relative_path,
+            expected_root_device,
+            expected_root_inode,
+            &expected_observation,
+        )
+    })
+    .await
+    .map_err(|source| ScannerError::Io {
+        path: display_path,
+        source: std::io::Error::other(source.to_string()),
+    })?
+}
+
+pub(super) async fn read_manifest_strm_targets_batch(
+    root_path: PathBuf,
+    root_handle: Option<Arc<ManifestRootHandle>>,
+    relative_directory: String,
+    expected_root_device: Option<i64>,
+    expected_root_inode: Option<i64>,
+    observations: Vec<NewScanManifestEntry>,
+) -> Result<Vec<Result<StrmTarget, ScannerError>>, ScannerError> {
+    if observations.is_empty() {
+        return Ok(Vec::new());
+    }
+    let root_handle = match root_handle {
+        Some(handle) => handle,
+        None => {
+            let open_path = root_path.clone();
+            run_process_background_blocking(BackgroundWorkStage::ManifestPreparation, move || {
+                ManifestRootHandle::open(&open_path).map(Arc::new)
+            })
+            .await
+            .map_err(|source| ScannerError::Io {
+                path: root_path.clone(),
+                source: std::io::Error::other(source.to_string()),
+            })??
+        }
+    };
+    let mut results = Vec::with_capacity(observations.len());
+    for chunk in observations.chunks(MANIFEST_STRM_READ_BATCH_SIZE) {
+        let chunk_observations = chunk.to_vec();
+        let handle = Arc::clone(&root_handle);
+        let dir = relative_directory.clone();
+        let display_path = root_path.clone();
+        let chunk_results =
+            run_process_background_blocking(BackgroundWorkStage::ManifestPreparation, move || {
+                read_manifest_strm_targets_from_root_sync(
+                    &handle,
+                    &dir,
+                    expected_root_device,
+                    expected_root_inode,
+                    &chunk_observations,
+                )
+            })
+            .await
+            .map_err(|source| ScannerError::Io {
+                path: display_path,
+                source: std::io::Error::other(source.to_string()),
+            })??;
+        results.extend(chunk_results);
+    }
+    Ok(results)
 }
 
 pub(super) async fn stat_manifest_root(
@@ -946,38 +1080,27 @@ pub(super) fn stat_manifest_relative_file_sync(
     expected_root_device: Option<i64>,
     expected_root_inode: Option<i64>,
 ) -> Result<Option<NewScanManifestEntry>, ScannerError> {
-    let relative = Path::new(relative_path);
-    if relative.is_absolute()
-        || relative
-            .components()
-            .any(|component| !matches!(component, Component::Normal(_)))
-    {
-        return Err(ScannerError::InvalidRelativePath(relative_path.to_owned()));
-    }
-    let Some(file_name) = relative.file_name() else {
-        return Err(ScannerError::InvalidRelativePath(relative_path.to_owned()));
-    };
-    let parent = relative.parent().and_then(Path::to_str).unwrap_or_default();
     let root_handle = ManifestRootHandle::open(root_path)?;
-    if !manifest_root_identity_matches(
+    stat_manifest_relative_file_from_root_sync(
+        &root_handle,
+        relative_path,
         expected_root_device,
         expected_root_inode,
-        &root_handle.root_observation,
-    ) {
-        return Err(ScannerError::RootIdentityChanged(root_path.to_owned()));
-    }
-    let (directory, _) = match root_handle.open_directory(parent) {
-        Ok(opened) => opened,
-        Err(ScannerError::Io { source, .. })
-            if matches!(
-                source.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
-            return Ok(None);
-        }
-        Err(error) => return Err(error),
-    };
+    )
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
+fn stat_manifest_entry_in_directory_sync(
+    root_handle: &ManifestRootHandle,
+    directory: &std::fs::File,
+    relative_path: &str,
+    file_name: &std::ffi::OsStr,
+) -> Result<Option<NewScanManifestEntry>, ScannerError> {
     let file_name = std::ffi::CString::new(file_name.as_bytes())
         .map_err(|_| ScannerError::InvalidRelativePath(relative_path.to_owned()))?;
     let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
@@ -996,7 +1119,7 @@ pub(super) fn stat_manifest_relative_file_sync(
             return Ok(None);
         }
         return Err(ScannerError::Io {
-            path: root_path.join(relative_path),
+            path: root_handle.root_path.join(relative_path),
             source,
         });
     }
@@ -1008,7 +1131,7 @@ pub(super) fn stat_manifest_relative_file_sync(
             match followed_symlink_observation(
                 &root_handle.policy,
                 &root_handle.canonical_root,
-                &root_path.join(relative_path),
+                &root_handle.root_path.join(relative_path),
                 relative_path,
                 false,
                 true,
@@ -1025,9 +1148,205 @@ pub(super) fn stat_manifest_relative_file_sync(
         relative_path.to_owned(),
         "FILE",
         &stat,
-        &root_path.join(relative_path),
+        &root_handle.root_path.join(relative_path),
     )
     .map(Some)
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
+pub(super) fn stat_manifest_relative_file_from_root_sync(
+    root_handle: &ManifestRootHandle,
+    relative_path: &str,
+    expected_root_device: Option<i64>,
+    expected_root_inode: Option<i64>,
+) -> Result<Option<NewScanManifestEntry>, ScannerError> {
+    let relative = Path::new(relative_path);
+    if relative.is_absolute()
+        || relative
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return Err(ScannerError::InvalidRelativePath(relative_path.to_owned()));
+    }
+    let Some(file_name) = relative.file_name() else {
+        return Err(ScannerError::InvalidRelativePath(relative_path.to_owned()));
+    };
+    let parent = relative.parent().and_then(Path::to_str).unwrap_or_default();
+    if !manifest_root_identity_matches(
+        expected_root_device,
+        expected_root_inode,
+        &root_handle.root_observation,
+    ) {
+        return Err(ScannerError::RootIdentityChanged(
+            root_handle.root_path.clone(),
+        ));
+    }
+    let (directory, _) = match root_handle.open_directory(parent) {
+        Ok(opened) => opened,
+        Err(ScannerError::Io { source, .. })
+            if matches!(
+                source.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    stat_manifest_entry_in_directory_sync(root_handle, &directory, relative_path, file_name)
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
+fn stat_manifest_relative_files_from_root_sync(
+    root_handle: &ManifestRootHandle,
+    expected_root_device: Option<i64>,
+    expected_root_inode: Option<i64>,
+    relative_paths: &[String],
+) -> Result<Vec<Result<Option<NewScanManifestEntry>, ScannerError>>, ScannerError> {
+    if !manifest_root_identity_matches(
+        expected_root_device,
+        expected_root_inode,
+        &root_handle.root_observation,
+    ) {
+        return Err(ScannerError::RootIdentityChanged(
+            root_handle.root_path.clone(),
+        ));
+    }
+    let mut results: Vec<Option<Result<Option<NewScanManifestEntry>, ScannerError>>> =
+        (0..relative_paths.len()).map(|_| None).collect();
+    let mut by_parent: BTreeMap<String, Vec<(usize, &str, &std::ffi::OsStr)>> = BTreeMap::new();
+    for (index, relative_path) in relative_paths.iter().enumerate() {
+        let relative = Path::new(relative_path);
+        if relative.is_absolute()
+            || relative
+                .components()
+                .any(|component| !matches!(component, Component::Normal(_)))
+        {
+            results[index] = Some(Err(ScannerError::InvalidRelativePath(
+                relative_path.clone(),
+            )));
+            continue;
+        }
+        let Some(file_name) = relative.file_name() else {
+            results[index] = Some(Err(ScannerError::InvalidRelativePath(
+                relative_path.clone(),
+            )));
+            continue;
+        };
+        let parent = relative.parent().and_then(Path::to_str).unwrap_or_default();
+        by_parent.entry(parent.to_owned()).or_default().push((
+            index,
+            relative_path.as_str(),
+            file_name,
+        ));
+    }
+    for (parent, entries) in by_parent {
+        let opened = match root_handle.open_directory(&parent) {
+            Ok((directory, _)) => Ok(Some(directory)),
+            Err(ScannerError::Io { source, .. })
+                if matches!(
+                    source.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        };
+        match opened {
+            Ok(Some(directory)) => {
+                for (index, relative_path, file_name) in entries {
+                    results[index] = Some(stat_manifest_entry_in_directory_sync(
+                        root_handle,
+                        &directory,
+                        relative_path,
+                        file_name,
+                    ));
+                }
+            }
+            Ok(None) => {
+                for (index, _, _) in entries {
+                    results[index] = Some(Ok(None));
+                }
+            }
+            Err(ScannerError::RootIdentityChanged(path)) => {
+                return Err(ScannerError::RootIdentityChanged(path));
+            }
+            Err(error) => {
+                let error_message = error.to_string();
+                let is_io = matches!(error, ScannerError::Io { .. });
+                for (index, relative_path, _) in entries {
+                    results[index] = Some(if is_io {
+                        Err(ScannerError::Io {
+                            path: root_handle.root_path.join(relative_path),
+                            source: std::io::Error::other(error_message.clone()),
+                        })
+                    } else {
+                        Err(ScannerError::InvalidRelativePath(relative_path.to_owned()))
+                    });
+                }
+            }
+        }
+    }
+    Ok(results
+        .into_iter()
+        .map(|entry| entry.unwrap_or(Ok(None)))
+        .collect())
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+)))]
+pub(super) fn stat_manifest_relative_file_from_root_sync(
+    root_handle: &ManifestRootHandle,
+    relative_path: &str,
+    expected_root_device: Option<i64>,
+    expected_root_inode: Option<i64>,
+) -> Result<Option<NewScanManifestEntry>, ScannerError> {
+    stat_manifest_relative_file_sync(
+        &root_handle.root_path,
+        relative_path,
+        expected_root_device,
+        expected_root_inode,
+    )
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+)))]
+fn stat_manifest_relative_files_from_root_sync(
+    root_handle: &ManifestRootHandle,
+    expected_root_device: Option<i64>,
+    expected_root_inode: Option<i64>,
+    relative_paths: &[String],
+) -> Result<Vec<Result<Option<NewScanManifestEntry>, ScannerError>>, ScannerError> {
+    Ok(relative_paths
+        .iter()
+        .map(|relative_path| {
+            stat_manifest_relative_file_sync(
+                &root_handle.root_path,
+                relative_path,
+                expected_root_device,
+                expected_root_inode,
+            )
+        })
+        .collect())
 }
 
 #[cfg(not(any(
@@ -2053,24 +2372,30 @@ pub(super) fn read_manifest_strm_target_with_policy_sync(
     expected_observation: &NewScanManifestEntry,
     policy: &SymlinkPolicy,
 ) -> Result<StrmTarget, ScannerError> {
-    let relative = Path::new(relative_path);
-    if relative.is_absolute()
-        || relative
-            .components()
-            .any(|component| !matches!(component, Component::Normal(_)))
-    {
-        return Err(ScannerError::InvalidRelativePath(relative_path.to_owned()));
-    }
-    let Some(file_name) = relative.file_name() else {
-        return Err(ScannerError::InvalidRelativePath(relative_path.to_owned()));
-    };
-    let parent = relative.parent().and_then(Path::to_str).unwrap_or_default();
-    let (directory, root_observation, _) =
-        open_manifest_directory_identity(root_path, parent, policy)?;
-    if !manifest_root_identity_matches(expected_root_device, expected_root_inode, &root_observation)
-    {
-        return Err(ScannerError::RootIdentityChanged(root_path.to_owned()));
-    }
+    let root_handle = ManifestRootHandle::open_with_policy(root_path, policy.clone())?;
+    read_manifest_strm_target_from_root_sync(
+        &root_handle,
+        relative_path,
+        expected_root_device,
+        expected_root_inode,
+        expected_observation,
+    )
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
+fn read_manifest_strm_target_from_directory_sync(
+    root_handle: &ManifestRootHandle,
+    directory: &std::fs::File,
+    relative_path: &str,
+    file_name: &std::ffi::OsStr,
+    expected_observation: &NewScanManifestEntry,
+) -> Result<StrmTarget, ScannerError> {
+    let root_path = &root_handle.root_path;
     let file_name = std::ffi::CString::new(file_name.as_bytes())
         .map_err(|_| ScannerError::InvalidRelativePath(relative_path.to_owned()))?;
     // O_NOFOLLOW closes the stat/read symlink race for regular files; O_NONBLOCK prevents a
@@ -2091,17 +2416,15 @@ pub(super) fn read_manifest_strm_target_with_policy_sync(
         // redirect; target confinement and the stat identity check below still
         // guard against symlink swaps or root escapes.
         if matches!(source.raw_os_error(), Some(libc::ELOOP | libc::EMLINK)) {
-            let canonical_root =
-                std::fs::canonicalize(root_path).map_err(|err| ScannerError::Io {
-                    path: root_path.to_owned(),
-                    source: err,
-                })?;
             let canonical_target =
                 std::fs::canonicalize(&link_path).map_err(|err| ScannerError::Io {
                     path: link_path.clone(),
                     source: err,
                 })?;
-            if !policy.allows_target(&canonical_root, &canonical_target) {
+            if !root_handle
+                .policy
+                .allows_target(&root_handle.canonical_root, &canonical_target)
+            {
                 tracing::warn!(
                     path = %link_path.display(),
                     target = %canonical_target.display(),
@@ -2186,6 +2509,153 @@ pub(super) fn read_manifest_strm_target_with_policy_sync(
         });
     }
     Ok(classify_strm_target(&contents))
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
+pub(super) fn read_manifest_strm_target_from_root_sync(
+    root_handle: &ManifestRootHandle,
+    relative_path: &str,
+    expected_root_device: Option<i64>,
+    expected_root_inode: Option<i64>,
+    expected_observation: &NewScanManifestEntry,
+) -> Result<StrmTarget, ScannerError> {
+    let relative = Path::new(relative_path);
+    if relative.is_absolute()
+        || relative
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return Err(ScannerError::InvalidRelativePath(relative_path.to_owned()));
+    }
+    let Some(file_name) = relative.file_name() else {
+        return Err(ScannerError::InvalidRelativePath(relative_path.to_owned()));
+    };
+    let parent = relative.parent().and_then(Path::to_str).unwrap_or_default();
+    if !manifest_root_identity_matches(
+        expected_root_device,
+        expected_root_inode,
+        &root_handle.root_observation,
+    ) {
+        return Err(ScannerError::RootIdentityChanged(
+            root_handle.root_path.clone(),
+        ));
+    }
+    let (directory, _) = root_handle.open_directory(parent)?;
+    read_manifest_strm_target_from_directory_sync(
+        root_handle,
+        &directory,
+        relative_path,
+        file_name,
+        expected_observation,
+    )
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
+fn read_manifest_strm_targets_from_root_sync(
+    root_handle: &ManifestRootHandle,
+    relative_directory: &str,
+    expected_root_device: Option<i64>,
+    expected_root_inode: Option<i64>,
+    observations: &[NewScanManifestEntry],
+) -> Result<Vec<Result<StrmTarget, ScannerError>>, ScannerError> {
+    if !manifest_root_identity_matches(
+        expected_root_device,
+        expected_root_inode,
+        &root_handle.root_observation,
+    ) {
+        return Err(ScannerError::RootIdentityChanged(
+            root_handle.root_path.clone(),
+        ));
+    }
+    let (directory, _) = root_handle.open_directory(relative_directory)?;
+    let mut results = Vec::with_capacity(observations.len());
+    for observation in observations {
+        let relative = Path::new(&observation.relative_path);
+        if relative.is_absolute()
+            || relative
+                .components()
+                .any(|component| !matches!(component, Component::Normal(_)))
+        {
+            results.push(Err(ScannerError::InvalidRelativePath(
+                observation.relative_path.clone(),
+            )));
+            continue;
+        }
+        let Some(file_name) = relative.file_name() else {
+            results.push(Err(ScannerError::InvalidRelativePath(
+                observation.relative_path.clone(),
+            )));
+            continue;
+        };
+        let parent = relative.parent().and_then(Path::to_str).unwrap_or_default();
+        if parent == relative_directory {
+            results.push(read_manifest_strm_target_from_directory_sync(
+                root_handle,
+                &directory,
+                &observation.relative_path,
+                file_name,
+                observation,
+            ));
+        } else {
+            results.push(read_manifest_strm_target_from_root_sync(
+                root_handle,
+                &observation.relative_path,
+                expected_root_device,
+                expected_root_inode,
+                observation,
+            ));
+        }
+    }
+    Ok(results)
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+)))]
+pub(super) fn read_manifest_strm_target_from_root_sync(
+    _root_handle: &ManifestRootHandle,
+    relative_path: &str,
+    _expected_root_device: Option<i64>,
+    _expected_root_inode: Option<i64>,
+    _expected_observation: &NewScanManifestEntry,
+) -> Result<StrmTarget, ScannerError> {
+    Err(ScannerError::InvalidRelativePath(relative_path.to_owned()))
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+)))]
+fn read_manifest_strm_targets_from_root_sync(
+    _root_handle: &ManifestRootHandle,
+    _relative_directory: &str,
+    _expected_root_device: Option<i64>,
+    _expected_root_inode: Option<i64>,
+    observations: &[NewScanManifestEntry],
+) -> Result<Vec<Result<StrmTarget, ScannerError>>, ScannerError> {
+    Ok(observations
+        .iter()
+        .map(|observation| {
+            Err(ScannerError::InvalidRelativePath(
+                observation.relative_path.clone(),
+            ))
+        })
+        .collect())
 }
 
 #[cfg(not(any(
@@ -2349,6 +2819,8 @@ pub(super) async fn prepare_manifest_observation_with_sibling_lookup(
         scanner,
         root,
         root_path,
+        root_handle,
+        preloaded_strm_target,
         expected_root_device,
         expected_root_inode,
         movie_folder_provider_ids_cache,
@@ -2398,20 +2870,38 @@ pub(super) async fn prepare_manifest_observation_with_sibling_lookup(
             return ManifestDeltaPreparation::Unstable { delta_id };
         };
         let manifest_strm_target = if is_strm_file(&path) {
-            match read_manifest_strm_target(
-                root_path.clone(),
-                observed.relative_path.clone(),
-                expected_root_device,
-                expected_root_inode,
-                observed.clone(),
-            )
-            .await
-            {
-                Ok(target) => Some(target),
-                Err(ScannerError::RootIdentityChanged(_)) => {
-                    return ManifestDeltaPreparation::RootIdentityChanged { delta_id };
+            if let Some(target) = preloaded_strm_target {
+                Some(target)
+            } else {
+                let target_result = match root_handle.as_ref() {
+                    Some(handle) => {
+                        read_manifest_strm_target_with_root(
+                            Arc::clone(handle),
+                            observed.relative_path.clone(),
+                            expected_root_device,
+                            expected_root_inode,
+                            observed.clone(),
+                        )
+                        .await
+                    }
+                    None => {
+                        read_manifest_strm_target(
+                            root_path.clone(),
+                            observed.relative_path.clone(),
+                            expected_root_device,
+                            expected_root_inode,
+                            observed.clone(),
+                        )
+                        .await
+                    }
+                };
+                match target_result {
+                    Ok(target) => Some(target),
+                    Err(ScannerError::RootIdentityChanged(_)) => {
+                        return ManifestDeltaPreparation::RootIdentityChanged { delta_id };
+                    }
+                    Err(_) => return ManifestDeltaPreparation::Unstable { delta_id },
                 }
-                Err(_) => return ManifestDeltaPreparation::Unstable { delta_id },
             }
         } else {
             None
@@ -2463,14 +2953,27 @@ pub(super) async fn prepare_manifest_observation_with_sibling_lookup(
             sidecar_entry,
         };
     }
-    match stat_manifest_relative_file(
-        root_path,
-        observed.relative_path.clone(),
-        expected_root_device,
-        expected_root_inode,
-    )
-    .await
-    {
+    let verified = match root_handle {
+        Some(handle) => {
+            stat_manifest_relative_file_with_root(
+                handle,
+                observed.relative_path.clone(),
+                expected_root_device,
+                expected_root_inode,
+            )
+            .await
+        }
+        None => {
+            stat_manifest_relative_file(
+                root_path,
+                observed.relative_path.clone(),
+                expected_root_device,
+                expected_root_inode,
+            )
+            .await
+        }
+    };
+    match verified {
         Ok(Some(current)) if manifest_file_observation_matches(&observed, &current) => {
             let sidecar_entry = (is_sidecar && is_add).then(|| NewScanManifestSidecarEntry {
                 filesystem_entry_id: FilesystemEntryId::new().to_string(),
@@ -3073,6 +3576,93 @@ mod tests {
             )
             .is_err(),
             "symlinked STRM outside allowed roots must be rejected"
+        );
+        Ok(())
+    }
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    ))]
+    #[tokio::test]
+    async fn batched_strm_read_and_removal_stat_reuse_root_handle()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let root = std::fs::canonicalize(temp.path())?;
+        let subdir = root.join("Shelf");
+        std::fs::create_dir_all(&subdir)?;
+        let strm_a = subdir.join("Alpha.2024.strm");
+        let strm_b = subdir.join("Beta.2024.strm");
+        std::fs::write(&strm_a, "https://example.invalid/alpha.mkv\n")?;
+        std::fs::write(&strm_b, "https://example.invalid/beta.mkv\n")?;
+
+        let root_handle = Arc::new(ManifestRootHandle::open(&root)?);
+        let obs_a = manifest_entry_observation(
+            "Shelf/Alpha.2024.strm".to_owned(),
+            "FILE",
+            &std::fs::metadata(&strm_a)?,
+            &strm_a,
+        )?;
+        let obs_b = manifest_entry_observation(
+            "Shelf/Beta.2024.strm".to_owned(),
+            "FILE",
+            &std::fs::metadata(&strm_b)?,
+            &strm_b,
+        )?;
+
+        let targets = read_manifest_strm_targets_batch(
+            root.clone(),
+            Some(Arc::clone(&root_handle)),
+            "Shelf".to_owned(),
+            root_handle.root_observation.device,
+            root_handle.root_observation.inode,
+            vec![obs_a, obs_b],
+        )
+        .await?;
+        assert_eq!(targets.len(), 2);
+        assert_eq!(
+            targets[0].as_ref().ok().and_then(|t| t.value.as_deref()),
+            Some("https://example.invalid/alpha.mkv")
+        );
+        assert_eq!(
+            targets[1].as_ref().ok().and_then(|t| t.value.as_deref()),
+            Some("https://example.invalid/beta.mkv")
+        );
+
+        let stat_results = stat_manifest_relative_files_batch(
+            root,
+            root_handle.root_observation.device,
+            root_handle.root_observation.inode,
+            vec![
+                "Shelf/Alpha.2024.strm".to_owned(),
+                "Shelf/Missing.2024.strm".to_owned(),
+                "MissingDir/Ghost.2024.strm".to_owned(),
+            ],
+        )
+        .await?;
+        assert_eq!(stat_results.len(), 3);
+        assert!(
+            stat_results[0]
+                .as_ref()
+                .ok()
+                .and_then(Option::as_ref)
+                .is_some()
+        );
+        assert!(
+            stat_results[1]
+                .as_ref()
+                .ok()
+                .and_then(Option::as_ref)
+                .is_none()
+        );
+        assert!(
+            stat_results[2]
+                .as_ref()
+                .ok()
+                .and_then(Option::as_ref)
+                .is_none()
         );
         Ok(())
     }

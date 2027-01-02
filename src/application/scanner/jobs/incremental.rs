@@ -393,6 +393,7 @@ impl ScanJobService {
 
         let mut new_movie_paths = Vec::new();
         let mut new_episode_paths = Vec::new();
+        let mut new_episode_candidates: Vec<(PathBuf, String)> = Vec::new();
         let mut deferred_movie_variants: Vec<(PathBuf, String, String)> = Vec::new();
         let mut regular_media_files = Vec::new();
         let mut sidecar_files = Vec::new();
@@ -421,19 +422,7 @@ impl ScanJobService {
                     }
                 }
                 "SERIES" => {
-                    let requires_regular_scan = self
-                        .scanner
-                        .file_has_moved_entry(&job.library_id, root, root_path, &file)
-                        .await?
-                        || self
-                            .scanner
-                            .episode_path_has_legacy_identity(root, root_path, &file)
-                            .await?;
-                    if requires_regular_scan {
-                        regular_media_files.push(file);
-                    } else {
-                        new_episode_paths.push(file);
-                    }
+                    new_episode_candidates.push((file, relative_path));
                 }
                 "HOMEVIDEOS" => regular_media_files.push(file),
                 "MIXED" => {
@@ -453,24 +442,34 @@ impl ScanJobService {
                             }
                         }
                         MixedClassification::Episode => {
-                            let requires_regular_scan = self
-                                .scanner
-                                .file_has_moved_entry(&job.library_id, root, root_path, &file)
-                                .await?
-                                || self
-                                    .scanner
-                                    .episode_path_has_legacy_identity(root, root_path, &file)
-                                    .await?;
-                            if requires_regular_scan {
-                                regular_media_files.push(file);
-                            } else {
-                                new_episode_paths.push(file);
-                            }
+                            new_episode_candidates.push((file, relative_path));
                         }
                         MixedClassification::Unresolved => regular_media_files.push(file),
                     }
                 }
                 _ => return Err(ScannerError::LibraryNotFound),
+            }
+        }
+        if !new_episode_candidates.is_empty() {
+            let batch_items = new_episode_candidates
+                .iter()
+                .map(|(file, _)| (root, root_path, file.as_path()))
+                .collect::<Vec<_>>();
+            let moved_entries = self
+                .scanner
+                .files_with_moved_entries_batch(&job.library_id, &batch_items)
+                .await?;
+            let legacy_identities = self
+                .scanner
+                .episode_paths_with_legacy_identities_batch(&batch_items)
+                .await?;
+            for (file, relative_path) in new_episode_candidates {
+                let key = (root.id.clone(), relative_path);
+                if moved_entries.contains(&key) || legacy_identities.contains(&key) {
+                    regular_media_files.push(file);
+                } else {
+                    new_episode_paths.push(file);
+                }
             }
         }
 

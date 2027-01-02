@@ -30,7 +30,7 @@ use dashmap::DashMap;
 use hexgate_core::budget::RequestPriority;
 use hexgate_core::trusted_proxy::{is_ip_trusted, parse_trusted_proxy_prefixes};
 use hexgate_core::{StreamRequest, StreamResolution};
-use hexgate_db::{ApiRequestLogEntry, BINDING_GENERATION_GLOBAL_SCOPE, PlaybackStatEvent};
+use hexgate_db::{ApiRequestLogEntry, PlaybackStatEvent};
 use hexgate_p115::PlaybackRouteContext;
 use parking_lot::Mutex;
 use reqwest::Url;
@@ -787,11 +787,20 @@ pub(crate) fn compute_source_key(storage: &str, path: &str, pick_code: Option<&s
     }
 }
 
-/// Fetch ALL Emby group IDs for `emby_user_id` from `emby_user_group_members` (Audit 3.5).
+/// Fetch ALL Emby group IDs for `emby_user_id` from `emby_user_group_members` (Audit 3.5),
+/// serving hits from `state.emby_user_access_cache` when fresh to avoid duplicate SQLite reads.
 pub(crate) async fn fetch_emby_user_group_ids(state: &AppState, emby_user_id: &str) -> Vec<String> {
     let uid = emby_user_id.trim();
     if uid.is_empty() {
         return Vec::new();
+    }
+    let cache_key = uid.to_ascii_lowercase();
+    if let Some(entry) = state.emby_user_access_cache.get(&cache_key) {
+        if entry.cached_at.elapsed() < crate::state::EMBY_USER_ACCESS_CACHE_TTL {
+            return entry.group_ids.clone();
+        }
+        drop(entry);
+        state.emby_user_access_cache.remove(&cache_key);
     }
     sqlx::query_scalar::<_, String>(
         "SELECT group_id FROM emby_user_group_members WHERE user_id = ? ORDER BY id ASC",
@@ -1193,12 +1202,18 @@ pub(crate) async fn resolve_source_with_context_and_priority(
         route_ctx.user_agent.clone()
     };
 
-    // Audit 3.5: Merge ALL Emby user groups from SQLite `emby_user_group_members` into route_ctx
-    let db_group_ids = fetch_emby_user_group_ids(state, &route_ctx.emby_user_id).await;
-    let effective_ctx = if db_group_ids.is_empty() {
+    // Audit 3.5 + H-2: Skip re-querying `emby_user_group_members` when `route_ctx` already has
+    // populated groups from the caller; otherwise load from cache / SQLite once.
+    let existing_groups = route_ctx.group_ids();
+    let effective_ctx = if !existing_groups.is_empty() || route_ctx.emby_user_id.trim().is_empty() {
         route_ctx.clone()
     } else {
-        route_ctx.with_groups(&db_group_ids)
+        let db_group_ids = fetch_emby_user_group_ids(state, &route_ctx.emby_user_id).await;
+        if db_group_ids.is_empty() {
+            route_ctx.clone()
+        } else {
+            route_ctx.with_groups(&db_group_ids)
+        }
     };
     let all_groups = effective_ctx.group_ids();
 
@@ -1207,14 +1222,10 @@ pub(crate) async fn resolve_source_with_context_and_priority(
         || storage.eq_ignore_ascii_case("115open")
         || storage.eq_ignore_ascii_case("dual115");
 
-    // P0 #15: Use real SQLite binding generation high-water mark instead of hardcoded `0`.
+    // P0 #15 + H-2: Read cached atomic binding generation (updated on reconcile) instead of
+    // querying SQLite on every 302 request.
     let binding_gen = if is_115 && !path.is_empty() {
-        state
-            .store
-            .get_binding_generation(BINDING_GENERATION_GLOBAL_SCOPE)
-            .await
-            .unwrap_or(1)
-            .max(1)
+        state.cached_binding_generation().await
     } else {
         1
     };
@@ -1229,9 +1240,8 @@ pub(crate) async fn resolve_source_with_context_and_priority(
     };
     if resolved_pc.is_none() && is_115 && !path.is_empty() {
         let normalized = hexgate_core::normalize_cloud_path(path);
-        if let Ok(Some(pc)) = state
-            .store
-            .get_pickcode_by_path(&normalized, binding_gen)
+        if let Some(pc) = state
+            .get_pickcode_by_path_cached(&normalized, binding_gen)
             .await
         {
             resolved_pc = Some(pc);
@@ -1300,6 +1310,11 @@ pub(crate) async fn resolve_source_with_context_and_priority(
                             .filter(|s| !s.is_empty())
                             .unwrap_or(res.pick_code.as_str());
                         if !fresh_pc.is_empty() {
+                            state.put_path_pickcode_cache(
+                                normalized.clone(),
+                                fresh_pc.to_owned(),
+                                binding_gen,
+                            );
                             let _ = state
                                 .store
                                 .upsert_path_pickcodes_batch(
@@ -1350,6 +1365,11 @@ pub(crate) async fn resolve_source_with_context_and_priority(
                     .filter(|s| !s.is_empty())
                     .unwrap_or(res.pick_code.as_str());
                 if !pc_to_cache.is_empty() {
+                    state.put_path_pickcode_cache(
+                        normalized.clone(),
+                        pc_to_cache.to_owned(),
+                        binding_gen,
+                    );
                     let _ = state
                         .store
                         .upsert_path_pickcodes_batch(
@@ -2362,7 +2382,9 @@ pub async fn resolve_embedded_strm_response_with_context(
         };
 
         if blocked_reason.is_none() && !ctx.user_id.trim().is_empty() {
-            match crate::auth::check_emby_user_playback_access(state, &ctx.user_id).await {
+            let (access_status, access_groups) =
+                crate::auth::check_emby_user_playback_access_with_groups(state, &ctx.user_id).await;
+            match access_status {
                 crate::auth::EmbyUserAccessStatus::Allowed {
                     user_name,
                     group_id,
@@ -2371,7 +2393,9 @@ pub async fn resolve_embedded_strm_response_with_context(
                     if !user_name.trim().is_empty() {
                         resolved_user_name = user_name;
                     }
-                    if !group_id.trim().is_empty() {
+                    if !access_groups.is_empty() {
+                        resolved_group_id = access_groups.join(",");
+                    } else if !group_id.trim().is_empty() {
                         resolved_group_id = group_id;
                     }
                 }

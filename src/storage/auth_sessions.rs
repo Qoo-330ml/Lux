@@ -117,7 +117,7 @@ impl Database {
             ) THEN 1 ELSE 0 END",
         )
         .bind(token_hash)
-        .fetch_one(&self.pool)
+        .fetch_one(self.read_pool())
         .await
         .map(|value: i64| value != 0)
         .map_err(self.sqlx_err())
@@ -189,7 +189,7 @@ impl Database {
                AND ws.expires_at > unixepoch()",
         )
         .bind(session_token_hash)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.read_pool())
         .await
         .map(|row| row.map(StoredWebSession::from))
         .map_err(self.sqlx_err())
@@ -261,7 +261,7 @@ impl Database {
         )
         .bind(current_session_token_hash)
         .bind(user_id)
-        .fetch_all(&self.pool)
+        .fetch_all(self.read_pool())
         .await
         .map(|rows| {
             rows.into_iter()
@@ -286,7 +286,7 @@ impl Database {
                  WHERE user_id = ? AND revoked_at IS NULL AND expires_at > unixepoch()",
             )
             .bind(user_id)
-            .fetch_one(&self.pool)
+            .fetch_one(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
         let sessions = self
@@ -302,7 +302,7 @@ impl Database {
             .bind(user_id)
             .bind(page_size)
             .bind(offset)
-            .fetch_all(&self.pool)
+            .fetch_all(self.read_pool())
             .await
             .map(|rows| {
                 rows.into_iter()
@@ -355,7 +355,7 @@ impl Database {
         .bind(user_id)
         .bind(session_id)
         .bind(session_token_hash)
-        .fetch_one(&self.pool)
+        .fetch_one(self.read_pool())
         .await
         .map(|value: i64| value != 0)
         .map_err(self.sqlx_err())

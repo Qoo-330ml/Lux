@@ -1,10 +1,14 @@
 use std::collections::BTreeMap;
 use std::future::Future;
+#[cfg(not(unix))]
 use std::io::{Read, Seek, SeekFrom};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use bytes::Bytes;
 use chrono::Utc;
+use futures_util::stream::{self, StreamExt};
 use hexgate_core::vfs::VfsFile;
 use hexgate_core::{HexError, Result};
 use hmac::{Hmac, Mac};
@@ -16,6 +20,29 @@ use reqwest::header::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha1::Sha1;
+
+const OSS_MULTIPART_CONCURRENCY: usize = 3;
+
+#[cfg(unix)]
+fn read_file_chunk_at(file: &std::fs::File, offset: u64, size: usize) -> std::io::Result<Vec<u8>> {
+    use std::os::unix::fs::FileExt;
+    let mut buf = vec![0u8; size];
+    file.read_exact_at(&mut buf, offset)?;
+    Ok(buf)
+}
+
+#[cfg(not(unix))]
+fn read_file_chunk_at(
+    file: &parking_lot::Mutex<std::fs::File>,
+    offset: u64,
+    size: usize,
+) -> std::io::Result<Vec<u8>> {
+    let mut guard = file.lock();
+    guard.seek(SeekFrom::Start(offset))?;
+    let mut buf = vec![0u8; size];
+    guard.read_exact(&mut buf)?;
+    Ok(buf)
+}
 
 type HmacSha1 = Hmac<Sha1>;
 
@@ -800,8 +827,9 @@ impl OssUploader {
         params: &OssUploadParams,
         upload_id: &str,
         part_number: usize,
-        chunk_data: Vec<u8>,
+        chunk_data: impl Into<Bytes>,
     ) -> Result<String> {
+        let chunk_data: Bytes = chunk_data.into();
         let md5_b64 = STANDARD.encode(Md5::digest(&chunk_data));
         let date = rfc1123_now();
 
@@ -1042,104 +1070,142 @@ impl OssUploader {
         Ok(res.raw_body)
     }
 
-    /// Sequential multipart upload returning structured `OssUploadResult` (including HTTP 203 metadata).
+    /// Pipelined multipart upload returning structured `OssUploadResult` (including HTTP 203 metadata).
+    /// Uploads up to 3 parts concurrently via `buffer_unordered(3)` with zero-copy `Bytes` retries
+    /// and shared STS credential refresh.
     pub async fn upload_file_multipart_checked<F, Fut>(
         &self,
         initial_creds: OssCredentials,
         params: &OssUploadParams,
         file: &mut std::fs::File,
         file_size: u64,
-        mut refresh_creds: F,
+        refresh_creds: F,
     ) -> Result<OssUploadResult>
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<OssCredentials>>,
     {
         let chunks = plan_multipart_chunks(file_size, OSS_DEFAULT_PART_SIZE)?;
-        let mut creds = initial_creds;
-        let mut token_at = Instant::now();
-        let upload_id = self.initiate_multipart(&creds, params).await?;
-        let mut completed = Vec::with_capacity(chunks.len());
+        let upload_id = self.initiate_multipart(&initial_creds, params).await?;
+        let creds_state = Arc::new(tokio::sync::RwLock::new((initial_creds, Instant::now())));
+        let refresh_lock = tokio::sync::Mutex::new(refresh_creds);
 
-        for chunk in chunks {
-            if token_at.elapsed() >= Duration::from_secs(45 * 60) {
-                match refresh_creds().await {
-                    Ok(next) => {
-                        creds = next;
-                        token_at = Instant::now();
-                    }
-                    Err(e) => {
-                        self.abort_multipart(&creds, params, &upload_id).await;
-                        return Err(e);
-                    }
-                }
-            }
-            let read_res: Result<Vec<u8>> = async {
-                let mut cloned = file.try_clone()?;
-                let offset = chunk.offset;
-                let size = chunk.size as usize;
-                let bytes = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
-                    cloned.seek(SeekFrom::Start(offset))?;
-                    let mut b = vec![0u8; size];
-                    cloned.read_exact(&mut b)?;
-                    Ok(b)
-                })
-                .await
-                .map_err(|e| HexError::Other(format!("multipart read join error: {e}")))??;
-                Ok(bytes)
-            }
-            .await;
-            let buf = match read_res {
-                Ok(b) => b,
-                Err(e) => {
-                    self.abort_multipart(&creds, params, &upload_id).await;
-                    return Err(e);
-                }
-            };
+        #[cfg(unix)]
+        let file_shared = Arc::new(file.try_clone()?);
+        #[cfg(not(unix))]
+        let file_shared = Arc::new(parking_lot::Mutex::new(file.try_clone()?));
 
-            // Retry transient per-part failures up to 3 attempts with exponential backoff before aborting.
-            let mut last_err = None;
-            let mut uploaded_etag = None;
-            for attempt in 0..3u32 {
-                match self
-                    .upload_part(&creds, params, &upload_id, chunk.part_number, buf.clone())
-                    .await
+        let maybe_refresh = |seen_token_at: Instant, force: bool| {
+            let creds_state = Arc::clone(&creds_state);
+            let refresh_lock = &refresh_lock;
+            async move {
+                let mut refresh_guard = refresh_lock.lock().await;
                 {
-                    Ok(etag) => {
-                        uploaded_etag = Some(etag);
-                        break;
+                    let current = creds_state.read().await;
+                    if current.1 > seen_token_at
+                        || (!force && current.1.elapsed() < Duration::from_secs(45 * 60))
+                    {
+                        return Ok(current.0.clone());
                     }
-                    Err(e) => {
-                        let should_refresh = is_oss_auth_expired_error(&e)
-                            || token_at.elapsed() >= Duration::from_secs(45 * 60);
-                        last_err = Some(e);
-                        if attempt < 2 {
-                            // Only refresh STS token when credentials actually expired/rejected,
-                            // avoiding unnecessary 115 `gettoken.php` calls on transient network drops.
-                            if should_refresh && let Ok(next) = refresh_creds().await {
-                                creds = next;
-                                token_at = Instant::now();
+                }
+                let next = (*refresh_guard)().await?;
+                let mut write_guard = creds_state.write().await;
+                *write_guard = (next.clone(), Instant::now());
+                Ok(next)
+            }
+        };
+
+        let mut completed: Vec<(usize, String)> = Vec::with_capacity(chunks.len());
+        let upload_id_ref = upload_id.as_str();
+        let mut part_stream = stream::iter(chunks)
+            .map(|chunk| {
+                let creds_state = Arc::clone(&creds_state);
+                let file_shared = Arc::clone(&file_shared);
+                async move {
+                    let (mut creds, mut token_at) = {
+                        let guard = creds_state.read().await;
+                        (guard.0.clone(), guard.1)
+                    };
+                    if token_at.elapsed() >= Duration::from_secs(45 * 60) {
+                        creds = maybe_refresh(token_at, false).await?;
+                        token_at = creds_state.read().await.1;
+                    }
+
+                    let offset = chunk.offset;
+                    let size = chunk.size as usize;
+                    let raw = tokio::task::spawn_blocking(move || {
+                        read_file_chunk_at(&file_shared, offset, size)
+                    })
+                    .await
+                    .map_err(|e| HexError::Other(format!("multipart read join error: {e}")))??;
+                    let buf = Bytes::from(raw);
+
+                    // Retry transient per-part failures up to 3 attempts with O(1) Bytes::clone().
+                    let mut last_err = None;
+                    for attempt in 0..3u32 {
+                        match self
+                            .upload_part(
+                                &creds,
+                                params,
+                                upload_id_ref,
+                                chunk.part_number,
+                                buf.clone(),
+                            )
+                            .await
+                        {
+                            Ok(etag) => return Ok((chunk.part_number, etag)),
+                            Err(e) => {
+                                let should_refresh = is_oss_auth_expired_error(&e)
+                                    || token_at.elapsed() >= Duration::from_secs(45 * 60);
+                                last_err = Some(e);
+                                if attempt < 2 {
+                                    if should_refresh
+                                        && let Ok(next) = maybe_refresh(token_at, true).await
+                                    {
+                                        creds = next;
+                                        token_at = creds_state.read().await.1;
+                                    }
+                                    let backoff_ms = 500u64 * (1u64 << attempt);
+                                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                                }
                             }
-                            let backoff_ms = 500u64 * (1u64 << attempt);
-                            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                         }
                     }
-                }
-            }
 
-            match uploaded_etag {
-                Some(etag) => completed.push((chunk.part_number, etag)),
-                None => {
-                    self.abort_multipart(&creds, params, &upload_id).await;
-                    return Err(last_err.unwrap_or_else(|| {
+                    Err(last_err.unwrap_or_else(|| {
                         HexError::Other(format!("multipart part {} failed", chunk.part_number))
-                    }));
+                    }))
+                }
+            })
+            .buffer_unordered(OSS_MULTIPART_CONCURRENCY);
+
+        let mut part_err: Option<HexError> = None;
+        while let Some(res) = part_stream.next().await {
+            match res {
+                Ok(pair) => completed.push(pair),
+                Err(e) => {
+                    part_err = Some(e);
+                    break;
                 }
             }
         }
+        drop(part_stream);
 
+        if let Some(err) = part_err {
+            let creds = creds_state.read().await.0.clone();
+            self.abort_multipart(&creds, params, &upload_id).await;
+            return Err(err);
+        }
+
+        // OSS CompleteMultipartUpload requires parts ordered by PartNumber ascending.
+        completed.sort_by_key(|(part_num, _)| *part_num);
+
+        let (mut creds, token_at) = {
+            let guard = creds_state.read().await;
+            (guard.0.clone(), guard.1)
+        };
         if token_at.elapsed() >= Duration::from_secs(45 * 60) {
-            match refresh_creds().await {
+            match maybe_refresh(token_at, false).await {
                 Ok(next) => {
                     creds = next;
                 }
@@ -1155,25 +1221,28 @@ impl OssUploader {
             .await
         {
             Ok(res) => Ok(res),
-            Err(e) if is_oss_auth_expired_error(&e) => match refresh_creds().await {
-                Ok(next) => {
-                    creds = next;
-                    match self
-                        .complete_multipart_checked(&creds, params, &upload_id, &completed)
-                        .await
-                    {
-                        Ok(res) => Ok(res),
-                        Err(err2) => {
-                            self.abort_multipart(&creds, params, &upload_id).await;
-                            Err(err2)
+            Err(e) if is_oss_auth_expired_error(&e) => {
+                let seen_at = creds_state.read().await.1;
+                match maybe_refresh(seen_at, true).await {
+                    Ok(next) => {
+                        creds = next;
+                        match self
+                            .complete_multipart_checked(&creds, params, &upload_id, &completed)
+                            .await
+                        {
+                            Ok(res) => Ok(res),
+                            Err(err2) => {
+                                self.abort_multipart(&creds, params, &upload_id).await;
+                                Err(err2)
+                            }
                         }
                     }
+                    Err(refresh_err) => {
+                        self.abort_multipart(&creds, params, &upload_id).await;
+                        Err(refresh_err)
+                    }
                 }
-                Err(refresh_err) => {
-                    self.abort_multipart(&creds, params, &upload_id).await;
-                    Err(refresh_err)
-                }
-            },
+            }
             Err(e) => {
                 self.abort_multipart(&creds, params, &upload_id).await;
                 Err(e)

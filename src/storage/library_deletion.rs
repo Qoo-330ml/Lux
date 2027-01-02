@@ -200,6 +200,11 @@ pub(crate) const MEDIA_ITEM_CHILD_DELETES: &[(&str, &str, DeletionParent)] = &[
     ),
     ("playback_sessions", "item_id", DeletionParent::MediaItems),
     (
+        "playlist_items",
+        "media_item_id",
+        DeletionParent::MediaItems,
+    ),
+    (
         "recommendation_item_stats",
         "item_id",
         DeletionParent::MediaItems,

@@ -26,7 +26,9 @@ use crate::{
     },
 };
 
-use super::cache::{ExpiringCache, ParsedIpCidrCache};
+use super::cache::{
+    AccessRuleSnapshotCache, ExpiringCache, ParsedIpCidrCache, ip_cidrs_match_address,
+};
 
 /// Activity columns (`access_tokens.last_seen_at`, `user_devices.last_seen_at`)
 /// do not need second-level precision. Refreshing them on every Emby request
@@ -169,17 +171,23 @@ pub struct EmbyAuthService {
     users: UserStore,
     activity_cache: Arc<Mutex<EmbyActivityCache>>,
     principal_cache: Arc<ExpiringCache<CachedEmbyPrincipal>>,
+    #[cfg_attr(not(test), allow(dead_code))]
     ip_cidr_cache: Arc<ParsedIpCidrCache>,
+    rule_snapshot_cache: Arc<AccessRuleSnapshotCache>,
 }
 
 impl EmbyAuthService {
     pub fn new(database: Database) -> Result<Self, PasswordError> {
+        let ip_cidr_cache = Arc::new(ParsedIpCidrCache::default());
         Ok(Self {
             users: UserStore::new(database.clone())?,
             database,
             activity_cache: Arc::new(Mutex::new(EmbyActivityCache::default())),
             principal_cache: Arc::new(ExpiringCache::default()),
-            ip_cidr_cache: Arc::new(ParsedIpCidrCache::default()),
+            rule_snapshot_cache: Arc::new(AccessRuleSnapshotCache::with_parsed_cidrs(Arc::clone(
+                &ip_cidr_cache,
+            ))),
+            ip_cidr_cache,
         })
     }
 
@@ -561,26 +569,44 @@ impl EmbyAuthService {
             return Ok(None);
         };
         // Evaluate IP rules (bounded at `MAX + 1` rows so an over-limit rule set fails closed) and
-        // device/client `EXISTS` matching in one round-trip, without truncating `IP_CIDR` rows.
-        let (ip_rules, device_or_client_matched) = self
-            .database
-            .evaluate_user_access_blacklist_snapshot(
+        // device/client `EXISTS` matching in one round-trip, cached per rules epoch for 5s while
+        // always evaluating the live `client_ip` per request.
+        let epochs = self.database.auth_cache();
+        let rules_epoch = epochs.principal_snapshot().rules;
+        let rule_snapshot = if let Some(cached) = self.rule_snapshot_cache.lookup(
+            &principal.user_id,
+            principal.normalized_device_id.as_deref(),
+            principal.normalized_client_name.as_deref(),
+            rules_epoch,
+        ) {
+            cached
+        } else {
+            let (ip_rules, device_or_client_matched) = self
+                .database
+                .evaluate_user_access_blacklist_snapshot(
+                    &principal.user_id,
+                    principal.normalized_device_id.as_deref(),
+                    principal.normalized_client_name.as_deref(),
+                    MAX_ACTIVE_IP_BLACKLIST_RULES_PER_REQUEST as i64 + 1,
+                )
+                .await
+                .map_err(|_| EmbyAuthError::AccessRulesUnavailable)?;
+            self.rule_snapshot_cache.store_raw(
                 &principal.user_id,
                 principal.normalized_device_id.as_deref(),
                 principal.normalized_client_name.as_deref(),
-                MAX_ACTIVE_IP_BLACKLIST_RULES_PER_REQUEST as i64 + 1,
+                rules_epoch,
+                epochs.principal_snapshot().rules,
+                &ip_rules,
+                device_or_client_matched,
             )
-            .await
+        };
+        let cidrs = rule_snapshot
+            .ip_rules()
             .map_err(|_| EmbyAuthError::AccessRulesUnavailable)?;
-        if ip_rules.len() > MAX_ACTIVE_IP_BLACKLIST_RULES_PER_REQUEST {
-            return Err(EmbyAuthError::AccessRulesUnavailable);
-        }
-        if !ip_rules.is_empty() {
+        if !cidrs.is_empty() {
             let ip_blocked = match client_ip {
-                Some(client_ip) => self
-                    .ip_cidr_cache
-                    .matches_address(client_ip, ip_rules.iter().map(String::as_str))
-                    .map_err(|_| EmbyAuthError::AccessRulesUnavailable)?,
+                Some(client_ip) => ip_cidrs_match_address(cidrs, client_ip),
                 None => true,
             };
             if ip_blocked {
@@ -588,7 +614,7 @@ impl EmbyAuthService {
                 return Ok(None);
             }
         }
-        if device_or_client_matched {
+        if rule_snapshot.device_or_client_matched {
             self.database.revoke_access_token(&token_hash).await?;
             return Ok(None);
         }
@@ -1118,8 +1144,8 @@ mod route_token_tests {
         assert!(service.resolve_token(&token).await?.is_some());
         assert_eq!(
             database.query_count(),
-            1,
-            "the credential is cached; IP and device/client rule checks share a single query"
+            0,
+            "the credential and rule snapshot are both cached under the current epochs"
         );
 
         service.logout(&token).await?;
@@ -1139,7 +1165,7 @@ mod route_token_tests {
         assert!(service.resolve_token(&token).await?.is_some());
         database.reset_query_count();
         assert!(service.resolve_token(&token).await?.is_some());
-        assert_eq!(database.query_count(), 1);
+        assert_eq!(database.query_count(), 0);
 
         add_rule(&database, Some(&user_id), "DEVICE", "device-cache").await;
         database.reset_query_count();
@@ -1224,7 +1250,7 @@ mod route_token_tests {
                 .await?
                 .is_some()
         );
-        assert_eq!(database.query_count(), 1);
+        assert_eq!(database.query_count(), 0);
 
         assert_eq!(
             database
@@ -1249,7 +1275,7 @@ mod route_token_tests {
         assert!(service.resolve_token(&token).await?.is_some());
         database.reset_query_count();
         assert!(service.resolve_token(&token).await?.is_some());
-        assert_eq!(database.query_count(), 1);
+        assert_eq!(database.query_count(), 0);
 
         add_rule(&database, None, "CLIENT", "emby client").await;
         assert!(
@@ -1266,7 +1292,7 @@ mod route_token_tests {
         assert!(service.resolve_token(&token).await?.is_some());
         database.reset_query_count();
         assert!(service.resolve_token(&token).await?.is_some());
-        assert_eq!(database.query_count(), 1);
+        assert_eq!(database.query_count(), 0);
 
         database
             .update_user(
@@ -1296,7 +1322,7 @@ mod route_token_tests {
         assert!(service.resolve_token(&token).await?.is_some());
         database.reset_query_count();
         assert!(service.resolve_token(&token).await?.is_some());
-        assert_eq!(database.query_count(), 1);
+        assert_eq!(database.query_count(), 0);
 
         assert!(database.delete_user(&user_id).await?);
         assert!(service.resolve_token(&token).await?.is_none());
@@ -1321,7 +1347,7 @@ mod route_token_tests {
                 .await?
                 .is_some()
         );
-        assert_eq!(database.query_count(), 1);
+        assert_eq!(database.query_count(), 0);
 
         assert!(
             service

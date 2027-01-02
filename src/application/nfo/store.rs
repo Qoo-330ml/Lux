@@ -41,19 +41,66 @@ impl NfoEnvelopeValidity {
 #[derive(Default)]
 struct LocalNfoEnvelopeDecodeCache {
     entries: HashMap<String, CachedNfoEnvelope>,
-    order: VecDeque<String>,
+    order: VecDeque<(String, u64)>,
+    next_generation: u64,
 }
 
 struct CachedNfoEnvelope {
     validity: NfoEnvelopeValidity,
-    details: LocalNfoDetails,
+    details: Arc<LocalNfoDetails>,
     semantic_fingerprint: Option<Vec<u8>>,
     relation_fingerprint: Option<Vec<u8>>,
+    generation: u64,
 }
 
 impl LocalNfoEnvelopeDecodeCache {
     fn contains(&self, item_id: &str) -> bool {
         self.entries.contains_key(item_id)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn get_arc_if_matching(
+        &mut self,
+        item_id: &str,
+        db_source_fingerprint: Option<&[u8]>,
+        db_cache_fingerprint: Option<&[u8]>,
+        db_bytes: i64,
+        db_updated_at: i64,
+    ) -> Option<(
+        Arc<LocalNfoDetails>,
+        Vec<u8>,
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
+    )> {
+        let (result, generation) = {
+            let entry = self.entries.get_mut(item_id)?;
+            if !entry.validity.matches_db(
+                db_source_fingerprint,
+                db_cache_fingerprint,
+                db_bytes,
+                db_updated_at,
+            ) {
+                return None;
+            }
+            if entry.validity.cache_stamp.is_none() {
+                entry.validity.cache_stamp =
+                    Some((db_cache_fingerprint.map(<[u8]>::to_vec), db_updated_at));
+            }
+            self.next_generation = self.next_generation.wrapping_add(1);
+            entry.generation = self.next_generation;
+            (
+                (
+                    Arc::clone(&entry.details),
+                    entry.validity.source_fingerprint.clone(),
+                    entry.semantic_fingerprint.clone(),
+                    entry.relation_fingerprint.clone(),
+                ),
+                entry.generation,
+            )
+        };
+        self.order.push_back((item_id.to_owned(), generation));
+        self.compact_order_if_bloated();
+        Some(result)
     }
 
     #[allow(clippy::type_complexity)]
@@ -65,27 +112,16 @@ impl LocalNfoEnvelopeDecodeCache {
         db_bytes: i64,
         db_updated_at: i64,
     ) -> Option<(LocalNfoDetails, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>)> {
-        let entry = self.entries.get_mut(item_id)?;
-        if !entry.validity.matches_db(
+        self.get_arc_if_matching(
+            item_id,
             db_source_fingerprint,
             db_cache_fingerprint,
             db_bytes,
             db_updated_at,
-        ) {
-            return None;
-        }
-        if entry.validity.cache_stamp.is_none() {
-            entry.validity.cache_stamp =
-                Some((db_cache_fingerprint.map(<[u8]>::to_vec), db_updated_at));
-        }
-        let result = (
-            entry.details.clone(),
-            entry.validity.source_fingerprint.clone(),
-            entry.semantic_fingerprint.clone(),
-            entry.relation_fingerprint.clone(),
-        );
-        self.touch(item_id);
-        Some(result)
+        )
+        .map(|(details, source_fp, semantic_fp, relation_fp)| {
+            ((*details).clone(), source_fp, semantic_fp, relation_fp)
+        })
     }
 
     fn insert(
@@ -94,33 +130,48 @@ impl LocalNfoEnvelopeDecodeCache {
         validity: NfoEnvelopeValidity,
         decoded: &DecodedLocalNfoCache,
     ) {
+        self.next_generation = self.next_generation.wrapping_add(1);
+        let generation = self.next_generation;
         self.entries.insert(
             item_id.to_owned(),
             CachedNfoEnvelope {
                 validity,
-                details: decoded.details.clone(),
+                details: Arc::new(decoded.details.clone()),
                 semantic_fingerprint: decoded.semantic_fingerprint.clone(),
                 relation_fingerprint: decoded.relation_fingerprint.clone(),
+                generation,
             },
         );
-        self.touch(item_id);
+        self.order.push_back((item_id.to_owned(), generation));
         while self.entries.len() > NFO_DECODE_CACHE_CAPACITY {
-            let Some(oldest) = self.order.pop_front() else {
+            let Some((oldest_key, oldest_gen)) = self.order.pop_front() else {
                 break;
             };
-            self.entries.remove(&oldest);
+            if self
+                .entries
+                .get(&oldest_key)
+                .is_some_and(|entry| entry.generation == oldest_gen)
+            {
+                self.entries.remove(&oldest_key);
+            }
         }
+        self.compact_order_if_bloated();
     }
 
     fn forget(&mut self, item_id: &str) {
-        if self.entries.remove(item_id).is_some() {
-            self.order.retain(|cached| cached != item_id);
-        }
+        self.entries.remove(item_id);
     }
 
-    fn touch(&mut self, item_id: &str) {
-        self.order.retain(|cached| cached != item_id);
-        self.order.push_back(item_id.to_owned());
+    fn compact_order_if_bloated(&mut self) {
+        if self.order.len() <= NFO_DECODE_CACHE_CAPACITY * 4 {
+            return;
+        }
+        let entries = &self.entries;
+        self.order.retain(|(key, generation)| {
+            entries
+                .get(key)
+                .is_some_and(|entry| entry.generation == *generation)
+        });
     }
 }
 
@@ -624,13 +675,17 @@ impl LocalNfoMetadataStore {
             return Ok(std::collections::HashMap::new());
         }
         let mut details = HashMap::with_capacity(item_ids.len());
-        let cached = item_ids
-            .iter()
-            .filter_map(|item_id| {
-                self.cached_validity(item_id)
-                    .map(|validity| (item_id.clone(), validity))
-            })
-            .collect::<Vec<_>>();
+        let cached = {
+            let cache = self.lock_decoded();
+            item_ids
+                .iter()
+                .filter_map(|item_id| {
+                    cache
+                        .validity(item_id)
+                        .map(|validity| (item_id.clone(), validity))
+                })
+                .collect::<Vec<_>>()
+        };
         if !cached.is_empty() {
             // One cheap column query tells us which decoded entries are still current.
             let cached_ids = cached
@@ -642,13 +697,24 @@ impl LocalNfoMetadataStore {
                 .media_item_nfo_validities_batch(&cached_ids)
                 .await
                 .map_err(LocalNfoMetadataStoreError::Storage)?;
-            for (item_id, validity) in cached {
-                if current.get(&item_id) == Some(&validity)
-                    && let Some(decoded) = self.cached_details(&item_id, &validity)
-                {
-                    details.insert(item_id, decoded);
-                } else {
-                    self.forget_details(&item_id);
+            let mut stale_ids = Vec::new();
+            {
+                let mut decoded_cache = self.lock_decoded();
+                for (item_id, validity) in cached {
+                    if current.get(&item_id) == Some(&validity)
+                        && let Some(decoded) = decoded_cache.get(&item_id, &validity)
+                    {
+                        details.insert(item_id, decoded);
+                    } else {
+                        decoded_cache.forget(&item_id);
+                        stale_ids.push(item_id);
+                    }
+                }
+            }
+            if !stale_ids.is_empty() {
+                let mut envelope_cache = self.lock_envelopes();
+                for item_id in &stale_ids {
+                    envelope_cache.forget(item_id);
                 }
             }
         }
@@ -665,12 +731,23 @@ impl LocalNfoMetadataStore {
             .media_item_nfo_snapshot_batch(&pending)
             .await
             .map_err(LocalNfoMetadataStoreError::Storage)?;
+        let mut to_remember = Vec::with_capacity(snapshots.len());
         for (item_id, (json, fingerprint, bytes, updated_at)) in snapshots {
             if let Some(decoded) = self.decode_cached_nfo(&item_id, &json).await? {
                 if let Some(fingerprint) = fingerprint {
-                    self.remember_details(&item_id, (fingerprint, bytes, updated_at), &decoded);
+                    to_remember.push((
+                        item_id.clone(),
+                        (fingerprint, bytes, updated_at),
+                        decoded.clone(),
+                    ));
                 }
                 details.insert(item_id, decoded);
+            }
+        }
+        if !to_remember.is_empty() {
+            let mut decoded_cache = self.lock_decoded();
+            for (item_id, validity, decoded) in to_remember {
+                decoded_cache.insert(&item_id, validity, decoded);
             }
         }
         Ok(details)
@@ -839,11 +916,14 @@ impl LocalNfoMetadataStore {
             return Ok(HashMap::new());
         }
         let mut results = HashMap::with_capacity(item_ids.len());
-        let cached_ids = item_ids
-            .iter()
-            .filter(|item_id| self.has_cached_envelope(item_id))
-            .cloned()
-            .collect::<Vec<_>>();
+        let cached_ids = {
+            let envelopes = self.lock_envelopes();
+            item_ids
+                .iter()
+                .filter(|item_id| envelopes.contains(item_id))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
         let mut missing_in_db = HashSet::new();
         if !cached_ids.is_empty() {
             let current = self
@@ -851,31 +931,56 @@ impl LocalNfoMetadataStore {
                 .media_item_nfo_metadata_validities_by_ids(&cached_ids)
                 .await
                 .map_err(LocalNfoMetadataStoreError::Storage)?;
-            for item_id in cached_ids {
-                let Some((db_source_fingerprint, db_cache_fingerprint, db_bytes, db_updated_at)) =
-                    current.get(&item_id)
-                else {
-                    self.forget_details(&item_id);
-                    missing_in_db.insert(item_id);
-                    continue;
-                };
-                if let Some(cached) = self.cached_envelope_if_matching(
-                    &item_id,
-                    db_source_fingerprint.as_deref(),
-                    db_cache_fingerprint.as_deref(),
-                    *db_bytes,
-                    *db_updated_at,
-                ) {
-                    if let Some(cache_fp) = db_cache_fingerprint {
-                        self.remember_details(
+            let mut to_remember_decoded = Vec::new();
+            let mut to_forget_decoded = Vec::new();
+            {
+                let mut envelopes = self.lock_envelopes();
+                for item_id in cached_ids {
+                    let Some((
+                        db_source_fingerprint,
+                        db_cache_fingerprint,
+                        db_bytes,
+                        db_updated_at,
+                    )) = current.get(&item_id)
+                    else {
+                        envelopes.forget(&item_id);
+                        to_forget_decoded.push(item_id.clone());
+                        missing_in_db.insert(item_id);
+                        continue;
+                    };
+                    if let Some((details_arc, source_fp, semantic_fp, relation_fp)) = envelopes
+                        .get_arc_if_matching(
                             &item_id,
-                            (cache_fp.clone(), *db_bytes, *db_updated_at),
-                            &cached.0,
+                            db_source_fingerprint.as_deref(),
+                            db_cache_fingerprint.as_deref(),
+                            *db_bytes,
+                            *db_updated_at,
+                        )
+                    {
+                        if let Some(cache_fp) = db_cache_fingerprint {
+                            to_remember_decoded.push((
+                                item_id.clone(),
+                                (cache_fp.clone(), *db_bytes, *db_updated_at),
+                                Arc::clone(&details_arc),
+                            ));
+                        }
+                        results.insert(
+                            item_id,
+                            ((*details_arc).clone(), source_fp, semantic_fp, relation_fp),
                         );
+                    } else {
+                        envelopes.forget(&item_id);
+                        to_forget_decoded.push(item_id);
                     }
-                    results.insert(item_id, cached);
-                } else {
-                    self.forget_details(&item_id);
+                }
+            }
+            if !to_remember_decoded.is_empty() || !to_forget_decoded.is_empty() {
+                let mut decoded_cache = self.lock_decoded();
+                for item_id in &to_forget_decoded {
+                    decoded_cache.forget(item_id);
+                }
+                for (item_id, validity, details_arc) in to_remember_decoded {
+                    decoded_cache.insert_arc(&item_id, validity, details_arc);
                 }
             }
         }

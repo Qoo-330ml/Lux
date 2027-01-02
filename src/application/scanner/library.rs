@@ -291,6 +291,8 @@ impl LibraryScanner {
                     .await?;
                 let mut seen_entry_ids = Vec::with_capacity(files.len());
                 let mut new_paths = Vec::new();
+                let mut new_episode_candidates: Vec<(PathBuf, String)> = Vec::new();
+                let mut regular_episode_paths: Vec<PathBuf> = Vec::new();
                 let quick_results = self
                     .scan_episode_files_if_unchanged(
                         &root,
@@ -320,31 +322,35 @@ impl LibraryScanner {
                         .strip_prefix(&root_path)
                         .map_err(|error| ScannerError::InvalidRelativePath(error.to_string()))?
                         .to_str()
-                        .ok_or(ScannerError::NonUtf8Path)?;
-                    if !existing_entries.contains_key(relative_path) {
-                        let requires_regular_scan = self
-                            .file_has_moved_entry(&library_id_text, &root, &root_path, &path)
-                            .await?
-                            || self
-                                .episode_path_has_legacy_identity(&root, &root_path, &path)
-                                .await?;
-                        if requires_regular_scan {
-                            report.merge(
-                                self.scan_episode_file_with_provider_cache(
-                                    &library_id_text,
-                                    &root,
-                                    &root_path,
-                                    &path,
-                                    &generation,
-                                    Some(&mut refreshed_series),
-                                )
-                                .await?,
-                            );
+                        .ok_or(ScannerError::NonUtf8Path)?
+                        .to_owned();
+                    if !existing_entries.contains_key(&relative_path) {
+                        new_episode_candidates.push((path, relative_path));
+                    } else {
+                        regular_episode_paths.push(path);
+                    }
+                }
+                if !new_episode_candidates.is_empty() {
+                    let batch_items = new_episode_candidates
+                        .iter()
+                        .map(|(path, _)| (&root, root_path.as_path(), path.as_path()))
+                        .collect::<Vec<_>>();
+                    let moved_entries = self
+                        .files_with_moved_entries_batch(&library_id_text, &batch_items)
+                        .await?;
+                    let legacy_identities = self
+                        .episode_paths_with_legacy_identities_batch(&batch_items)
+                        .await?;
+                    for (path, relative_path) in new_episode_candidates {
+                        let key = (root.id.clone(), relative_path);
+                        if moved_entries.contains(&key) || legacy_identities.contains(&key) {
+                            regular_episode_paths.push(path);
                         } else {
                             new_paths.push(path);
                         }
-                        continue;
                     }
+                }
+                for path in regular_episode_paths {
                     report.merge(
                         self.scan_episode_file_with_provider_cache(
                             &library_id_text,

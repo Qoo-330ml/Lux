@@ -35,12 +35,12 @@ pub use repos_media_requests::{
     user_media_request_policy_key,
 };
 pub use repos_organizer::{
-    BINDING_GENERATION_GLOBAL_SCOPE, binding_scope_for_account, binding_scope_for_strm_task,
-    normalize_organizer_correction_title,
+    BINDING_GENERATION_GLOBAL_SCOPE, OrganizerResultCommitItem, binding_scope_for_account,
+    binding_scope_for_strm_task, normalize_organizer_correction_title,
 };
 pub use repos_subscription::{
-    SMART_MEMORY_CONFLICT_MSG, build_compact_search_text, compact_candidate_keyword,
-    is_generic_season_keyword, is_smart_memory_conflict,
+    SMART_MEMORY_CONFLICT_MSG, ShareListCacheStatusRow, build_compact_search_text,
+    compact_candidate_keyword, is_generic_season_keyword, is_smart_memory_conflict,
 };
 
 // =============================================================================
@@ -1025,9 +1025,11 @@ impl Database {
             }
         }
 
-        // Phase 4: Idempotent startup backfills (compact_search_text, playback_daily_stats,
-        // and legacy Go subscription JSON columns -> user_preferences).
+        // Phase 4: Idempotent startup backfills (compact_search_text, FTS5 trigram index,
+        // normalized lowercase enum columns, playback_daily_stats, and legacy Go subscription prefs).
         self.backfill_candidate_compact_search_text().await?;
+        self.ensure_resource_candidates_fts().await;
+        self.normalize_lowercase_indexed_columns().await;
         self.backfill_playback_daily_stats().await?;
         self.migrate_legacy_go_subscription_prefs().await?;
 
@@ -1047,7 +1049,7 @@ impl Database {
 
     async fn list_all_tables(&self) -> Result<Vec<String>> {
         let rows: Vec<(String,)> = sqlx::query_as(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC",
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '%_fts' AND name NOT LIKE '%_fts_%' ORDER BY name ASC",
         )
         .fetch_all(&self.pool)
         .await
@@ -2188,6 +2190,7 @@ impl Database {
                 ],
             ),
             ("emby_user_ban_states", &["cleared_at", "updated_at"]),
+            ("pending_deletions", &["purge_after"]),
             ("playback_stat_dedupes", &["expires_at"]),
             ("download_episode_claims", &["expires_at"]),
             ("ip_location_cache", &["expires_at", "uploaded_at"]),
@@ -2466,6 +2469,99 @@ impl Database {
             .await
             .map_err(|e| HexError::Other(format!("backfill compact_search_text failed: {e}")))?;
         Ok(())
+    }
+
+    /// Create and synchronize the FTS5 trigram virtual table for `resource_candidates(compact_search_text)`.
+    /// Falls back cleanly to `LIKE` if SQLite was compiled without FTS5.
+    async fn ensure_resource_candidates_fts(&self) {
+        let existed: Option<(i64,)> = sqlx::query_as(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'resource_candidates_fts' LIMIT 1",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .ok()
+        .flatten();
+
+        let fts_stmts = [
+            "CREATE VIRTUAL TABLE IF NOT EXISTS resource_candidates_fts USING fts5(
+                compact_search_text,
+                content='resource_candidates',
+                content_rowid='id',
+                tokenize='trigram'
+            )",
+            "CREATE TRIGGER IF NOT EXISTS resource_candidates_fts_ai AFTER INSERT ON resource_candidates BEGIN
+                INSERT INTO resource_candidates_fts(rowid, compact_search_text) VALUES (new.id, new.compact_search_text);
+            END",
+            "CREATE TRIGGER IF NOT EXISTS resource_candidates_fts_ad AFTER DELETE ON resource_candidates BEGIN
+                INSERT INTO resource_candidates_fts(resource_candidates_fts, rowid, compact_search_text) VALUES ('delete', old.id, old.compact_search_text);
+            END",
+            "CREATE TRIGGER IF NOT EXISTS resource_candidates_fts_au AFTER UPDATE OF compact_search_text ON resource_candidates BEGIN
+                INSERT INTO resource_candidates_fts(resource_candidates_fts, rowid, compact_search_text) VALUES ('delete', old.id, old.compact_search_text);
+                INSERT INTO resource_candidates_fts(rowid, compact_search_text) VALUES (new.id, new.compact_search_text);
+            END",
+        ];
+
+        let mut fts_ok = true;
+        for stmt in fts_stmts {
+            if let Err(err) = sqlx::query(stmt).execute(&self.pool).await {
+                warn!(error = %err, "resource_candidates FTS5 trigram setup skipped; falling back to LIKE");
+                fts_ok = false;
+                break;
+            }
+        }
+
+        if fts_ok && existed.is_none() {
+            let has_rows: Option<(i64,)> =
+                sqlx::query_as("SELECT 1 FROM resource_candidates LIMIT 1")
+                    .fetch_optional(&self.pool)
+                    .await
+                    .ok()
+                    .flatten();
+            if has_rows.is_some()
+                && let Err(err) = sqlx::query(
+                    "INSERT INTO resource_candidates_fts(resource_candidates_fts) VALUES('rebuild')",
+                )
+                .execute(&self.pool)
+                .await
+            {
+                warn!(error = %err, "resource_candidates FTS5 initial rebuild failed; falling back to LIKE");
+                fts_ok = false;
+            }
+        }
+
+        self.store.set_candidates_fts_enabled(fts_ok);
+    }
+
+    /// Idempotently lowercase any legacy mixed-case `system_logs.category` or `media_requests.kind`
+    /// rows so queries can compare directly against indexed columns without `LOWER(...)` wrappers.
+    async fn normalize_lowercase_indexed_columns(&self) {
+        if let Ok(Some(_)) = sqlx::query_as::<_, (i64,)>(
+            "SELECT 1 FROM system_logs WHERE category <> LOWER(TRIM(category)) LIMIT 1",
+        )
+        .fetch_optional(&self.pool)
+        .await
+            && let Err(err) = sqlx::query(
+                "UPDATE system_logs SET category = LOWER(TRIM(category)) WHERE category <> LOWER(TRIM(category))",
+            )
+            .execute(&self.pool)
+            .await
+        {
+            warn!(error = %err, "failed to normalize legacy system_logs.category casing");
+        }
+
+        if let Ok(Some(_)) = sqlx::query_as::<_, (i64,)>(
+            "SELECT 1 FROM media_requests WHERE kind <> LOWER(TRIM(kind)) LIMIT 1",
+        )
+        .fetch_optional(&self.pool)
+        .await
+            && let Err(err) = sqlx::query(
+                "UPDATE media_requests SET kind = LOWER(TRIM(kind)) WHERE kind <> LOWER(TRIM(kind))",
+            )
+            .execute(&self.pool)
+            .await
+        {
+            warn!(error = %err, "failed to normalize legacy media_requests.kind casing");
+        }
     }
 
     /// Idempotently backfill `playback_daily_stats` from historical `emby_playback_sessions`
@@ -6562,5 +6658,274 @@ mod tests {
             "second connect on already-migrated DB took too long: {:?}",
             second_start.elapsed()
         );
+    }
+
+    #[tokio::test]
+    async fn perf_h1_h4_h6_h8_h9_wave2_indexes_fts_and_batch_helpers() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = db.store();
+
+        // H-9: Verify composite indexes exist and are chosen by EXPLAIN QUERY PLAN.
+        let upload_plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+            "EXPLAIN QUERY PLAN SELECT sha1 FROM upload_records WHERE driver_name = 'd1' AND remote_path = '/m.mkv' AND file_size = 100 ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_all(store.pool())
+        .await
+        .unwrap();
+        assert!(
+            upload_plan
+                .iter()
+                .any(|(_, _, _, detail)| detail.contains("idx_upload_records_driver_remote_size")),
+            "expected idx_upload_records_driver_remote_size in plan: {upload_plan:?}"
+        );
+
+        let dir_plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+            "EXPLAIN QUERY PLAN SELECT * FROM remote_dir_cache WHERE driver_name = 'd1' AND folder_id = 'f1' ORDER BY updated_at DESC, id DESC LIMIT 1",
+        )
+        .fetch_all(store.pool())
+        .await
+        .unwrap();
+        assert!(
+            dir_plan
+                .iter()
+                .any(|(_, _, _, detail)| detail.contains("idx_remote_dir_cache_driver_folder")),
+            "expected idx_remote_dir_cache_driver_folder in plan: {dir_plan:?}"
+        );
+
+        // H-4: Verify sargable index usage for system_logs.category & media_requests.kind.
+        let log_plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+            "EXPLAIN QUERY PLAN SELECT id FROM system_logs WHERE category = 'emby' ORDER BY created_at DESC LIMIT 10",
+        )
+        .fetch_all(store.pool())
+        .await
+        .unwrap();
+        assert!(
+            log_plan
+                .iter()
+                .any(|(_, _, _, detail)| detail.contains("idx_system_logs_category")),
+            "expected system_logs category index in plan: {log_plan:?}"
+        );
+
+        let req_plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+            "EXPLAIN QUERY PLAN SELECT * FROM media_requests WHERE kind = 'movie' AND tmdb_id = 42 ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_all(store.pool())
+        .await
+        .unwrap();
+        assert!(
+            req_plan
+                .iter()
+                .any(|(_, _, _, detail)| detail.contains("idx_media_requests_kind_tmdb")),
+            "expected idx_media_requests_kind_tmdb in plan: {req_plan:?}"
+        );
+
+        // H-4: Verify FTS5 trigram search (>= 3 chars) AND LIKE fallback (2-char CJK).
+        assert!(store.candidates_fts_enabled());
+        store
+            .upsert_resource_candidates_batch(&[
+                ResourceCandidateRow {
+                    fingerprint: "fp-fts-1".into(),
+                    title: "Interstellar.2014.2160p.UHD.BluRay".into(),
+                    subtitle: "星际穿越".into(),
+                    ..Default::default()
+                },
+                ResourceCandidateRow {
+                    fingerprint: "fp-cjk-2".into(),
+                    title: "狂飙.2023.S01E01".into(),
+                    ..Default::default()
+                },
+            ])
+            .await
+            .unwrap();
+        let found_fts = store
+            .list_candidates_for_media(
+                &MediaCandidateFilter {
+                    titles: vec!["Interstellar".into()],
+                    ..Default::default()
+                },
+                10,
+            )
+            .await
+            .unwrap();
+        assert!(found_fts.iter().any(|c| c.fingerprint == "fp-fts-1"));
+        let found_2char = store
+            .list_candidates_for_media(
+                &MediaCandidateFilter {
+                    titles: vec!["狂飙".into()],
+                    ..Default::default()
+                },
+                10,
+            )
+            .await
+            .unwrap();
+        assert!(found_2char.iter().any(|c| c.fingerprint == "fp-cjk-2"));
+
+        // H-1: Verify SQL-filtered match_season_intro_mark picks highest from_episode <= ep.
+        store
+            .upsert_season_intro_mark(&MediaSeasonIntroMarkRow {
+                series_key: "tmdb:555".into(),
+                tmdb_id: 555,
+                season_number: 1,
+                from_episode: 1,
+                intro_start_ms: 0,
+                intro_end_ms: 90_000,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_season_intro_mark(&MediaSeasonIntroMarkRow {
+                series_key: "tmdb:555".into(),
+                tmdb_id: 555,
+                season_number: 1,
+                from_episode: 10,
+                intro_start_ms: 5_000,
+                intro_end_ms: 95_000,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let ep5 = store
+            .match_season_intro_mark(&["tmdb:555".into()], 555, 1, 5)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ep5.from_episode, 1);
+        let ep12 = store
+            .match_season_intro_mark(&["tmdb:555".into()], 555, 1, 12)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ep12.from_episode, 10);
+
+        // H-6: Verify commit_organizer_results_batch commits records + metas + remote cache atomically.
+        let ids = store
+            .commit_organizer_results_batch(&[OrganizerResultCommitItem {
+                record: OrganizerRecordRow {
+                    id: 0,
+                    pipeline_job_id: 0,
+                    task_index: 0,
+                    task_name: "t1".into(),
+                    media_type: "movie".into(),
+                    status: "success".into(),
+                    original_name: "a.mkv".into(),
+                    original_path: "/Inbox/a.mkv".into(),
+                    current_path: "/Movies/A (2024).mkv".into(),
+                    remote_file_id: "fid1".into(),
+                    pick_code: "pc1".into(),
+                    sha1: String::new(),
+                    file_size: 1024,
+                    target_name: "A (2024).mkv".into(),
+                    target_path: "/Movies/A (2024).mkv".into(),
+                    tmdb_id: 100,
+                    tmdb_title: "A".into(),
+                    tmdb_year: 2024,
+                    season: 0,
+                    episode: 0,
+                    quality: String::new(),
+                    source: String::new(),
+                    video_codec: String::new(),
+                    message: String::new(),
+                    manual_override: false,
+                    created_at: String::new(),
+                    updated_at: String::new(),
+                },
+                confidence: "high".into(),
+                review_reason: String::new(),
+                ambiguous_count: 0,
+                remote_file_delete: None,
+                remote_file_upsert: Some(RemoteFileCacheRow {
+                    driver_name: "drv1".into(),
+                    parent_path: "/Movies".into(),
+                    path: "/Movies/A (2024).mkv".into(),
+                    file_id: "fid1".into(),
+                    name: "A (2024).mkv".into(),
+                    ..Default::default()
+                }),
+                episode_plan_upsert: None,
+            }])
+            .await
+            .unwrap();
+        assert_eq!(ids.len(), 1);
+        assert!(ids[0] > 0);
+
+        // H-8: Verify batched share list cache status (no BLOB) & share skips.
+        let future = (Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+        store
+            .upsert_share_list_cache(&SubscriptionShareListCacheRow {
+                share_code: "sc_dead".into(),
+                status: "expired".into(),
+                entries_gzip: Some(vec![1, 2, 3, 4]),
+                expires_at: future.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let statuses = store
+            .load_share_list_cache_statuses_batch(&["SC_DEAD".into(), "sc_missing".into()])
+            .await
+            .unwrap();
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses["sc_dead"].status, "expired");
+
+        store
+            .merge_share_skip_units(7, "sc_dead", &["s01e01".into()], &future)
+            .await
+            .unwrap();
+        let skips = store
+            .load_share_skips_batch(7, &["sc_dead".into()])
+            .await
+            .unwrap();
+        assert!(skips.contains_key("sc_dead"));
+
+        // Wave-2 batch helpers: get_emby_users_by_ids, primary_group_ids_for_users, find_latest_media_requests_batch.
+        sqlx::query("INSERT INTO emby_user_accounts (emby_user_id, emby_user_name) VALUES ('u1','Alice'),('u2','Bob')")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO emby_user_group_members (group_id, user_id, created_at) VALUES ('g1','u1','2026-01-01'),('g2','u1','2026-01-02'),('g3','u2','2026-01-01')")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let users_map = store
+            .get_emby_users_by_ids(&["u1".into(), "u2".into(), "u_none".into()])
+            .await
+            .unwrap();
+        assert_eq!(users_map.len(), 2);
+        assert_eq!(users_map["u1"].emby_user_name, "Alice");
+        let groups_map = store
+            .primary_group_ids_for_users(&["u1".into(), "u2".into()])
+            .await
+            .unwrap();
+        assert_eq!(groups_map.get("u1").map(String::as_str), Some("g1"));
+        assert_eq!(groups_map.get("u2").map(String::as_str), Some("g3"));
+
+        store
+            .upsert_media_request_vote(&NewMediaRequestInput {
+                kind: "movie".into(),
+                tmdb_id: 101,
+                douban_id: String::new(),
+                title: "Movie 101".into(),
+                original_title: String::new(),
+                year: 2025,
+                poster_path: String::new(),
+                backdrop_path: String::new(),
+                requested_seasons: Vec::new(),
+                lux_user_id: "u1".into(),
+                lux_username: "Alice".into(),
+                source_channel: "emby".into(),
+                source_client: "Infuse".into(),
+                initial_status: "pending".into(),
+                charge_receipt_id: String::new(),
+                charge_status: String::new(),
+            })
+            .await
+            .unwrap();
+        let reqs_map = store
+            .find_latest_media_requests_batch(&[("MOVIE".into(), 101), ("tv".into(), 999)])
+            .await
+            .unwrap();
+        assert_eq!(reqs_map.len(), 1);
+        assert_eq!(reqs_map[&("movie".to_owned(), 101)].title, "Movie 101");
     }
 }

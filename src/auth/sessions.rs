@@ -20,7 +20,9 @@ use crate::{
     storage::{AuthCacheEpochSnapshot, Database, StorageError, UserAccessBlacklistIpRuleQuery},
 };
 
-use super::cache::{ExpiringCache, ParsedIpCidrCache};
+use super::cache::{
+    AccessRuleSnapshotCache, ExpiringCache, ParsedIpCidrCache, ip_cidrs_match_address,
+};
 
 const SESSION_LIFETIME_SECONDS: i64 = 30 * 24 * 60 * 60;
 
@@ -230,15 +232,20 @@ pub struct WebAuthService {
     users: UserStore,
     principal_cache: Arc<ExpiringCache<CachedWebPrincipal>>,
     ip_cidr_cache: Arc<ParsedIpCidrCache>,
+    rule_snapshot_cache: Arc<AccessRuleSnapshotCache>,
     device_activity_cache: Arc<Mutex<WebDeviceActivityCache>>,
 }
 
 impl WebAuthService {
     pub fn new(database: Database) -> Result<Self, PasswordError> {
+        let ip_cidr_cache = Arc::new(ParsedIpCidrCache::default());
         Ok(Self {
             users: UserStore::new(database.clone())?,
             principal_cache: Arc::new(ExpiringCache::default()),
-            ip_cidr_cache: Arc::new(ParsedIpCidrCache::default()),
+            rule_snapshot_cache: Arc::new(AccessRuleSnapshotCache::with_parsed_cidrs(Arc::clone(
+                &ip_cidr_cache,
+            ))),
+            ip_cidr_cache,
             device_activity_cache: Arc::new(Mutex::new(WebDeviceActivityCache::default())),
             database,
         })
@@ -430,24 +437,41 @@ impl WebAuthService {
         let Some(principal) = self.web_principal(&token_hash).await? else {
             return Ok(PrincipalResolution::Unauthenticated);
         };
-        let (ip_rules, device_or_client_matched) = self
-            .database
-            .evaluate_user_access_blacklist_snapshot(
+        let epochs = self.database.auth_cache();
+        let rules_epoch = epochs.principal_snapshot().rules;
+        let rule_snapshot = if let Some(cached) = self.rule_snapshot_cache.lookup(
+            &principal.user_id,
+            principal.session.device_id.as_deref(),
+            Some("lux web"),
+            rules_epoch,
+        ) {
+            cached
+        } else {
+            let (ip_rules, device_or_client_matched) = self
+                .database
+                .evaluate_user_access_blacklist_snapshot(
+                    &principal.user_id,
+                    principal.session.device_id.as_deref(),
+                    Some("lux web"),
+                    MAX_ACTIVE_IP_BLACKLIST_RULES_PER_REQUEST as i64 + 1,
+                )
+                .await?;
+            self.rule_snapshot_cache.store_raw(
                 &principal.user_id,
                 principal.session.device_id.as_deref(),
                 Some("lux web"),
-                MAX_ACTIVE_IP_BLACKLIST_RULES_PER_REQUEST as i64 + 1,
+                rules_epoch,
+                epochs.principal_snapshot().rules,
+                &ip_rules,
+                device_or_client_matched,
             )
-            .await?;
-        if ip_rules.len() > MAX_ACTIVE_IP_BLACKLIST_RULES_PER_REQUEST {
-            return Err(WebAuthError::AccessRulesUnavailable);
-        }
-        if !ip_rules.is_empty() {
+        };
+        let cidrs = rule_snapshot
+            .ip_rules()
+            .map_err(|_| WebAuthError::AccessRulesUnavailable)?;
+        if !cidrs.is_empty() {
             let blocked = match client_ip {
-                Some(client_ip) => self
-                    .ip_cidr_cache
-                    .matches_address(client_ip, ip_rules.iter().map(String::as_str))
-                    .map_err(|_| WebAuthError::AccessRulesUnavailable)?,
+                Some(client_ip) => ip_cidrs_match_address(cidrs, client_ip),
                 // Without a resolvable client address the rule cannot be proven satisfied.
                 None => true,
             };
@@ -456,7 +480,7 @@ impl WebAuthService {
                 return Ok(PrincipalResolution::Unauthenticated);
             }
         }
-        if device_or_client_matched {
+        if rule_snapshot.device_or_client_matched {
             return Ok(PrincipalResolution::AccessDenied);
         }
         Ok(PrincipalResolution::Session(Box::new(
@@ -899,8 +923,8 @@ mod principal_tests {
         ));
         assert_eq!(
             database.query_count(),
-            1,
-            "the session is cached; the access rules are still read once per request"
+            0,
+            "the session and rule snapshot are both cached under the current epochs"
         );
 
         service.logout(&token).await?;
@@ -931,7 +955,7 @@ mod principal_tests {
             service.resolve_principal(&token, ip).await?,
             PrincipalResolution::Session(_)
         ));
-        assert_eq!(database.query_count(), 1);
+        assert_eq!(database.query_count(), 0);
 
         add_rule(&database, &user_id, "DEVICE", "device-1").await;
         database.reset_query_count();
@@ -960,7 +984,7 @@ mod principal_tests {
             service.resolve_principal(&token, ip).await?,
             PrincipalResolution::Session(_)
         ));
-        assert_eq!(database.query_count(), 1);
+        assert_eq!(database.query_count(), 0);
 
         add_global_rule(&database, "CLIENT", "lux web").await;
         database.reset_query_count();
@@ -1003,7 +1027,7 @@ mod principal_tests {
             service.resolve_principal(&token, ip).await?,
             PrincipalResolution::Session(_)
         ));
-        assert_eq!(database.query_count(), 1);
+        assert_eq!(database.query_count(), 0);
 
         add_rule(&database, &user_id, "IP_CIDR", "127.0.0.0/8").await;
         assert!(
@@ -1032,7 +1056,7 @@ mod principal_tests {
             service.resolve_principal(&token, ip).await?,
             PrincipalResolution::Session(_)
         ));
-        assert_eq!(database.query_count(), 1);
+        assert_eq!(database.query_count(), 0);
 
         database
             .update_user(
@@ -1072,7 +1096,7 @@ mod principal_tests {
             service.resolve_principal(&token, ip).await?,
             PrincipalResolution::Session(_)
         ));
-        assert_eq!(database.query_count(), 1);
+        assert_eq!(database.query_count(), 0);
 
         assert!(
             service
@@ -1112,7 +1136,7 @@ mod principal_tests {
             service.resolve_principal(&token, ip).await?,
             PrincipalResolution::Session(_)
         ));
-        assert_eq!(database.query_count(), 1);
+        assert_eq!(database.query_count(), 0);
 
         assert!(database.delete_user(&user_id).await?);
         database.reset_query_count();
@@ -1139,7 +1163,7 @@ mod principal_tests {
             service.resolve_principal(&token, allowed).await?,
             PrincipalResolution::Session(_)
         ));
-        assert_eq!(database.query_count(), 1);
+        assert_eq!(database.query_count(), 0);
 
         assert!(
             matches!(

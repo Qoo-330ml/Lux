@@ -6,7 +6,10 @@ use std::{
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -80,9 +83,28 @@ pub fn allocate_socket_path(run_dir: &Path, plugin_id: &str) -> std::io::Result<
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(run_dir, std::fs::Permissions::from_mode(0o700));
     }
+    Ok(build_socket_path(run_dir, plugin_id))
+}
+
+/// Async version of [`allocate_socket_path`] that keeps directory creation and permission updates
+/// off Tokio core worker threads.
+pub async fn allocate_socket_path_async(
+    run_dir: &Path,
+    plugin_id: &str,
+) -> std::io::Result<PathBuf> {
+    tokio::fs::create_dir_all(run_dir).await?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tokio::fs::set_permissions(run_dir, std::fs::Permissions::from_mode(0o700)).await;
+    }
+    Ok(build_socket_path(run_dir, plugin_id))
+}
+
+fn build_socket_path(run_dir: &Path, plugin_id: &str) -> PathBuf {
     let stem = sanitize_socket_stem(plugin_id);
     let short_id = &Uuid::new_v4().simple().to_string()[..12];
-    Ok(run_dir.join(format!("{stem}-{short_id}.sock")))
+    run_dir.join(format!("{stem}-{short_id}.sock"))
 }
 
 /// Errors produced by [`UdsRpcClient`].
@@ -183,12 +205,8 @@ impl UdsRpcClient {
         request: &PluginHelloRpcRequest,
         call_timeout: Duration,
     ) -> Result<Value, UdsRpcError> {
-        self.post_json(
-            "http://localhost/v1/lifecycle/hello",
-            serde_json::to_value(request).unwrap_or_else(|_| json!({})),
-            call_timeout,
-        )
-        .await
+        self.post_typed("http://localhost/v1/lifecycle/hello", request, call_timeout)
+            .await
     }
 
     pub async fn lifecycle_config_changed(
@@ -196,21 +214,35 @@ impl UdsRpcClient {
         request: &PluginConfigChangedRpcRequest,
         call_timeout: Duration,
     ) -> Result<Value, UdsRpcError> {
-        self.post_json(
+        self.post_typed(
             "http://localhost/v1/lifecycle/config-changed",
-            serde_json::to_value(request).unwrap_or_else(|_| json!({})),
+            request,
             call_timeout,
         )
         .await
     }
 
     pub async fn lifecycle_shutdown(&self, call_timeout: Duration) -> Result<Value, UdsRpcError> {
-        self.post_json(
+        #[derive(serde::Serialize)]
+        struct EmptyObject {}
+        self.post_typed(
             "http://localhost/v1/lifecycle/shutdown",
-            json!({}),
+            &EmptyObject {},
             call_timeout,
         )
         .await
+    }
+
+    /// Calls a Lux RPC method via `POST /v1/rpc/{method}` with a directly serializable request
+    /// payload, avoiding an intermediate `serde_json::Value` tree.
+    pub async fn call_rpc_typed<T: serde::Serialize + ?Sized>(
+        &self,
+        method: &str,
+        params: &T,
+        call_timeout: Duration,
+    ) -> Result<Value, UdsRpcError> {
+        let parsed = build_rpc_method_url(method)?;
+        self.post_typed(parsed.as_str(), params, call_timeout).await
     }
 
     /// Calls a Lux RPC method via `POST /v1/rpc/{method}` and unwraps the `{ "result": ... }`
@@ -221,38 +253,13 @@ impl UdsRpcClient {
         params: Value,
         call_timeout: Duration,
     ) -> Result<Value, UdsRpcError> {
-        let trimmed = method.trim();
-        if trimmed.is_empty()
-            || trimmed == "."
-            || trimmed.contains('/')
-            || trimmed.contains('\\')
-            || trimmed.contains('?')
-            || trimmed.contains('#')
-            || trimmed.contains("..")
-            || trimmed.chars().any(char::is_control)
-            || contains_encoded_path_separator_or_dot(trimmed)
-        {
-            return Err(UdsRpcError::Protocol(format!(
-                "invalid RPC method name: {method}"
-            )));
-        }
-        let expected_path = format!("/v1/rpc/{trimmed}");
-        let url = format!("http://localhost{expected_path}");
-        let parsed = reqwest::Url::parse(&url).map_err(|err| {
-            UdsRpcError::Protocol(format!("invalid RPC URL for method '{method}': {err}"))
-        })?;
-        if parsed.path() != expected_path {
-            return Err(UdsRpcError::Protocol(format!(
-                "invalid RPC method name (path normalization rejected): {method}"
-            )));
-        }
-        self.post_json(parsed.as_str(), params, call_timeout).await
+        self.call_rpc_typed(method, &params, call_timeout).await
     }
 
-    async fn post_json(
+    async fn post_typed<T: serde::Serialize + ?Sized>(
         &self,
         url: &str,
-        body_value: Value,
+        body_value: &T,
         call_timeout: Duration,
     ) -> Result<Value, UdsRpcError> {
         let request_id = Uuid::new_v4().to_string();
@@ -262,7 +269,7 @@ impl UdsRpcClient {
             .post(url)
             .header("X-Request-Id", request_id)
             .header("X-Timeout-Ms", timeout_ms)
-            .json(&body_value)
+            .json(body_value)
             .timeout(call_timeout)
             .send()
             .await
@@ -276,25 +283,32 @@ impl UdsRpcClient {
         }
         let parsed: Value = serde_json::from_slice(&body)
             .map_err(|err| UdsRpcError::Protocol(format!("invalid JSON response: {err}")))?;
-        if let Some(error_val) = parsed.get("error")
-            && !error_val.is_null()
-        {
-            let err =
-                serde_json::from_value::<UdsErrorBody>(error_val.clone()).unwrap_or(UdsErrorBody {
-                    code: "PLUGIN_ERROR".to_owned(),
-                    message: error_val.to_string(),
-                    retryable: false,
-                });
-            return Err(UdsRpcError::Plugin {
-                status: status.as_u16(),
-                code: err.code,
-                message: err.message,
-            });
+        match parsed {
+            Value::Object(mut map) => {
+                if let Some(error_val) = map.remove("error")
+                    && !error_val.is_null()
+                {
+                    let fallback_message = (!error_val.is_object()).then(|| error_val.to_string());
+                    let err = serde_json::from_value::<UdsErrorBody>(error_val).unwrap_or_else(
+                        |parse_err| UdsErrorBody {
+                            code: "PLUGIN_ERROR".to_owned(),
+                            message: fallback_message.unwrap_or_else(|| parse_err.to_string()),
+                            retryable: false,
+                        },
+                    );
+                    return Err(UdsRpcError::Plugin {
+                        status: status.as_u16(),
+                        code: err.code,
+                        message: err.message,
+                    });
+                }
+                if let Some(result) = map.remove("result") {
+                    return Ok(result);
+                }
+                Ok(Value::Object(map))
+            }
+            other => Ok(other),
         }
-        if let Some(result) = parsed.get("result") {
-            return Ok(result.clone());
-        }
-        Ok(parsed)
     }
 
     /// Forwards an admin/user/public UI HTTP request over the plugin's UDS to `/ui{sub_path}`.
@@ -434,6 +448,35 @@ impl UdsRpcClient {
     }
 }
 
+fn build_rpc_method_url(method: &str) -> Result<reqwest::Url, UdsRpcError> {
+    let trimmed = method.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains("..")
+        || trimmed.chars().any(char::is_control)
+        || contains_encoded_path_separator_or_dot(trimmed)
+    {
+        return Err(UdsRpcError::Protocol(format!(
+            "invalid RPC method name: {method}"
+        )));
+    }
+    let expected_path = format!("/v1/rpc/{trimmed}");
+    let url = format!("http://localhost{expected_path}");
+    let parsed = reqwest::Url::parse(&url).map_err(|err| {
+        UdsRpcError::Protocol(format!("invalid RPC URL for method '{method}': {err}"))
+    })?;
+    if parsed.path() != expected_path {
+        return Err(UdsRpcError::Protocol(format!(
+            "invalid RPC method name (path normalization rejected): {method}"
+        )));
+    }
+    Ok(parsed)
+}
+
 fn contains_encoded_path_separator_or_dot(raw: &str) -> bool {
     let bytes = raw.as_bytes();
     let mut index = 0;
@@ -479,13 +522,13 @@ async fn read_bounded_response(
     limit: usize,
 ) -> Result<(reqwest::StatusCode, Vec<u8>), UdsRpcError> {
     let status = resp.status();
-    if let Some(len) = resp.content_length()
-        && len as usize > limit
-    {
-        return Err(UdsRpcError::ResponseTooLarge);
-    }
+    let initial_capacity = match resp.content_length() {
+        Some(len) if len > limit as u64 => return Err(UdsRpcError::ResponseTooLarge),
+        Some(len) => usize::try_from(len).unwrap_or(limit).min(limit),
+        None => 0,
+    };
     let mut stream = resp.bytes_stream();
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(initial_capacity);
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(map_reqwest_error)?;
         if buf.len().saturating_add(chunk.len()) > limit {
@@ -702,6 +745,7 @@ pub struct HostCallbackServer {
     socket_path: PathBuf,
     state: Arc<HostCallbackState>,
     shutdown_tx: std::sync::Mutex<Option<oneshot::Sender<()>>>,
+    socket_removed: AtomicBool,
 }
 
 impl HostCallbackServer {
@@ -717,7 +761,40 @@ impl HostCallbackServer {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
         }
+        Ok(Self::spawn_with_listener(socket_path, listener, dispatcher))
+    }
 
+    /// Async startup that offloads directory setup, socket binding, and permission changes off
+    /// Tokio core worker threads.
+    pub async fn start_async(
+        run_dir: &Path,
+        dispatcher: Arc<dyn HostCallbackDispatcher>,
+    ) -> std::io::Result<Arc<Self>> {
+        let socket_path = allocate_socket_path_async(run_dir, "host_rpc").await?;
+        let _ = tokio::fs::remove_file(&socket_path).await;
+        let bind_path = socket_path.clone();
+        let std_listener = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+            let listener = std::os::unix::net::UnixListener::bind(&bind_path)?;
+            listener.set_nonblocking(true)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ =
+                    std::fs::set_permissions(&bind_path, std::fs::Permissions::from_mode(0o600));
+            }
+            Ok(listener)
+        })
+        .await
+        .map_err(|err| std::io::Error::other(err.to_string()))??;
+        let listener = UnixListener::from_std(std_listener)?;
+        Ok(Self::spawn_with_listener(socket_path, listener, dispatcher))
+    }
+
+    fn spawn_with_listener(
+        socket_path: PathBuf,
+        listener: UnixListener,
+        dispatcher: Arc<dyn HostCallbackDispatcher>,
+    ) -> Arc<Self> {
         let state = Arc::new(HostCallbackState {
             dispatcher,
             tokens: std::sync::RwLock::new(HashMap::new()),
@@ -736,11 +813,24 @@ impl HostCallbackServer {
             }
         });
 
-        Ok(Arc::new(Self {
+        Arc::new(Self {
             socket_path,
             state,
             shutdown_tx: std::sync::Mutex::new(Some(shutdown_tx)),
-        }))
+            socket_removed: AtomicBool::new(false),
+        })
+    }
+
+    /// Gracefully shuts down the callback server and removes its socket file asynchronously.
+    pub async fn shutdown(&self) {
+        if let Ok(mut guard) = self.shutdown_tx.lock()
+            && let Some(tx) = guard.take()
+        {
+            let _ = tx.send(());
+        }
+        if !self.socket_removed.swap(true, Ordering::AcqRel) {
+            let _ = tokio::fs::remove_file(&self.socket_path).await;
+        }
     }
 
     pub fn socket_path(&self) -> &Path {
@@ -775,7 +865,9 @@ impl Drop for HostCallbackServer {
         {
             let _ = tx.send(());
         }
-        let _ = std::fs::remove_file(&self.socket_path);
+        if !self.socket_removed.swap(true, Ordering::AcqRel) {
+            let _ = std::fs::remove_file(&self.socket_path);
+        }
     }
 }
 
@@ -1398,5 +1490,34 @@ mod tests {
             .await
             .expect("send after sync drop");
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn host_callback_server_start_async_and_shutdown_cleans_socket() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let nested_run_dir = dir.path().join("nested-run");
+        let server = HostCallbackServer::start_async(&nested_run_dir, Arc::new(EchoHostDispatcher))
+            .await
+            .expect("start_async host callback");
+        let sock_path = server.socket_path().to_path_buf();
+        assert!(sock_path.exists());
+
+        let guard = server.register_process("org.lux.async-cb").await;
+        let client = reqwest::Client::builder()
+            .unix_socket(sock_path.clone())
+            .no_proxy()
+            .build()
+            .expect("client");
+        let resp = client
+            .post("http://localhost/v1/host/kv.get")
+            .header("Authorization", format!("Bearer {}", guard.token()))
+            .json(&json!({"key": "k"}))
+            .send()
+            .await
+            .expect("send");
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        server.shutdown().await;
+        assert!(!sock_path.exists());
     }
 }

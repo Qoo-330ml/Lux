@@ -14,10 +14,11 @@ mod ts;
 mod tests;
 
 use std::{
+    collections::{HashMap, VecDeque},
     fmt,
     path::{Path, PathBuf},
     sync::{
-        OnceLock,
+        Arc, Mutex as StdMutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -25,10 +26,6 @@ use std::{
 
 use async_trait::async_trait;
 use reqwest::{Client, StatusCode, header};
-use tokio::{
-    fs::File,
-    io::{AsyncReadExt, AsyncSeekExt, SeekFrom},
-};
 use url::Url;
 
 use crate::{
@@ -51,6 +48,7 @@ const MAX_TOTAL_PROBE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RANGE_REQUESTS: usize = 5;
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_CACHED_PROXIED_PROBE_CLIENTS: usize = 16;
 
 #[derive(Debug)]
 pub enum ContainerProbeError {
@@ -169,6 +167,70 @@ fn shared_default_probe_client() -> Result<Client, ContainerProbeError> {
     result.clone().map_err(ContainerProbeError::Network)
 }
 
+#[derive(Default)]
+struct ProxiedProbeClientCache {
+    entries: HashMap<String, Client>,
+    lru: VecDeque<String>,
+}
+
+impl ProxiedProbeClientCache {
+    fn get(&mut self, key: &str) -> Option<Client> {
+        let client = self.entries.get(key)?.clone();
+        if let Some(pos) = self.lru.iter().position(|existing| existing == key) {
+            self.lru.remove(pos);
+        }
+        self.lru.push_back(key.to_owned());
+        Some(client)
+    }
+
+    fn insert(&mut self, key: String, client: Client) {
+        if let Some(existing) = self.entries.get_mut(&key) {
+            *existing = client;
+            if let Some(pos) = self.lru.iter().position(|existing| existing == &key) {
+                self.lru.remove(pos);
+            }
+            self.lru.push_back(key);
+            return;
+        }
+        while self.entries.len() >= MAX_CACHED_PROXIED_PROBE_CLIENTS {
+            let Some(evicted) = self.lru.pop_front() else {
+                break;
+            };
+            self.entries.remove(&evicted);
+        }
+        self.lru.push_back(key.clone());
+        self.entries.insert(key, client);
+    }
+}
+
+fn shared_proxied_probe_client(proxy_url: &str) -> Result<Client, ContainerProbeError> {
+    static PROXIED_CLIENTS: OnceLock<StdMutex<ProxiedProbeClientCache>> = OnceLock::new();
+    let cache = PROXIED_CLIENTS.get_or_init(|| StdMutex::new(ProxiedProbeClientCache::default()));
+    let key = proxy_url.trim();
+    {
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(client) = guard.get(key) {
+            return Ok(client);
+        }
+    }
+    let client = client_builder_from_env_or(Some(key))
+        .map_err(|error| ContainerProbeError::Network(error.to_string()))?
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .timeout(HTTP_REQUEST_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::limited(10))
+        .build()
+        .map_err(|error| ContainerProbeError::Network(error.to_string()))?;
+    {
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(key.to_owned(), client.clone());
+    }
+    Ok(client)
+}
+
 struct HttpRangeSource {
     client: Client,
     url: Url,
@@ -188,16 +250,9 @@ impl HttpRangeSource {
         extra_headers: &[(String, String)],
         proxy_url: Option<&str>,
     ) -> Result<Self, ContainerProbeError> {
-        let client = if proxy_url.is_none_or(|p| p.trim().is_empty()) {
-            shared_default_probe_client()?
-        } else {
-            client_builder_from_env_or(proxy_url)
-                .map_err(|error| ContainerProbeError::Network(error.to_string()))?
-                .connect_timeout(HTTP_CONNECT_TIMEOUT)
-                .timeout(HTTP_REQUEST_TIMEOUT)
-                .redirect(reqwest::redirect::Policy::limited(10))
-                .build()
-                .map_err(|error| ContainerProbeError::Network(error.to_string()))?
+        let client = match proxy_url.map(str::trim).filter(|p| !p.is_empty()) {
+            None => shared_default_probe_client()?,
+            Some(proxy) => shared_proxied_probe_client(proxy)?,
         };
         let extension_hint = extension_from_url(&url);
         let user_agent = user_agent
@@ -341,23 +396,35 @@ impl RangeSource for HttpRangeSource {
 }
 
 struct LocalFileRangeSource {
-    path: PathBuf,
+    #[cfg(unix)]
+    file: Arc<std::fs::File>,
+    #[cfg(not(unix))]
+    file: Arc<StdMutex<std::fs::File>>,
     total_size: u64,
     extension_hint: Option<String>,
 }
 
 impl LocalFileRangeSource {
     async fn open(path: PathBuf) -> Result<Self, ContainerProbeError> {
-        let metadata = tokio::fs::metadata(&path)
-            .await
-            .map_err(|error| ContainerProbeError::Io(error.to_string()))?;
         let extension_hint = path
             .extension()
             .and_then(|ext| ext.to_str())
             .map(|ext| ext.to_ascii_lowercase());
+        let (file, total_size) = tokio::task::spawn_blocking(move || {
+            let file = std::fs::File::open(&path)?;
+            let metadata = file.metadata()?;
+            Ok::<_, std::io::Error>((file, metadata.len()))
+        })
+        .await
+        .map_err(|error| ContainerProbeError::Io(error.to_string()))?
+        .map_err(|error| ContainerProbeError::Io(error.to_string()))?;
+        #[cfg(unix)]
+        let file = Arc::new(file);
+        #[cfg(not(unix))]
+        let file = Arc::new(StdMutex::new(file));
         Ok(Self {
-            path,
-            total_size: metadata.len(),
+            file,
+            total_size,
             extension_hint,
         })
     }
@@ -375,25 +442,42 @@ impl RangeSource for LocalFileRangeSource {
         let len = len
             .clamp(1, MAX_SINGLE_RANGE_BYTES)
             .min((self.total_size - start) as usize);
-        let mut file = File::open(&self.path)
-            .await
-            .map_err(|error| ContainerProbeError::Io(error.to_string()))?;
-        file.seek(SeekFrom::Start(start))
-            .await
-            .map_err(|error| ContainerProbeError::Io(error.to_string()))?;
-        let mut data = vec![0_u8; len];
-        let mut filled = 0_usize;
-        while filled < len {
-            let read = file
-                .read(&mut data[filled..])
-                .await
-                .map_err(|error| ContainerProbeError::Io(error.to_string()))?;
-            if read == 0 {
-                break;
+        let file = Arc::clone(&self.file);
+        let data = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+            let mut data = vec![0_u8; len];
+            let mut filled = 0_usize;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::FileExt;
+                while filled < len {
+                    let read = file.read_at(&mut data[filled..], start + filled as u64)?;
+                    if read == 0 {
+                        break;
+                    }
+                    filled += read;
+                }
             }
-            filled += read;
-        }
-        data.truncate(filled);
+            #[cfg(not(unix))]
+            {
+                use std::io::{Read, Seek, SeekFrom};
+                let mut guard = file
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.seek(SeekFrom::Start(start))?;
+                while filled < len {
+                    let read = guard.read(&mut data[filled..])?;
+                    if read == 0 {
+                        break;
+                    }
+                    filled += read;
+                }
+            }
+            data.truncate(filled);
+            Ok(data)
+        })
+        .await
+        .map_err(|error| ContainerProbeError::Io(error.to_string()))?
+        .map_err(|error| ContainerProbeError::Io(error.to_string()))?;
         Ok(RangeChunk {
             data,
             total_size: Some(self.total_size),

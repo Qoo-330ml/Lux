@@ -3,11 +3,13 @@ use serde::ser::SerializeSeq;
 use super::*;
 
 pub(in super::super) async fn lux_get_item(
-    WebUser(user): WebUser,
+    WebAuth(auth): WebAuth,
     headers: HeaderMap,
     Path(item_id): Path<String>,
     State(state): State<ReadyAppState>,
 ) -> ApiResult {
+    let user = auth.user;
+    let client_ip = auth.client_ip.map(|ip| ip.to_string());
     let principal = AccessPrincipal::new(user.id, user.is_admin);
     if let Some(vid) = crate::application::virtual_catalog::VirtualItemId::parse_emby_id(&item_id) {
         let item = state
@@ -44,7 +46,6 @@ pub(in super::super) async fn lux_get_item(
             })
             && let Some(external_url) = default_strm.external_url.as_deref()
         {
-            let client_ip = request_client_ip(&headers, &state).await;
             crate::application::hexgate_bridges::schedule_detail_preheat_for_strm(
                 hexgate,
                 &item.id,

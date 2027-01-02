@@ -920,6 +920,21 @@ impl ScanJobService {
             cancellation,
         } = context;
         let root_path = PathBuf::from(&root.canonical_path);
+        let shared_root_handle = if root_deltas
+            .iter()
+            .any(|delta| delta.delta_kind != "REMOVE" && delta.fingerprint.is_some())
+        {
+            let open_path = root_path.clone();
+            crate::application::background_work::run_process_background_blocking(
+                crate::application::background_work::BackgroundWorkStage::ManifestPreparation,
+                move || ManifestRootHandle::open(&open_path).map(Arc::new),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+        } else {
+            None
+        };
         let mut files = ManifestApplyPreparedFiles::default();
         let mut removal_candidates = Vec::new();
         let mut mixed_cache = MixedClassificationCache::default();
@@ -948,6 +963,7 @@ impl ScanJobService {
             let scanner = self.scanner.clone();
             let root = root.clone();
             let root_path = root_path.clone();
+            let task_root_handle = shared_root_handle.clone();
             let delta = delta.clone();
             let library_kind = library_kind.to_owned();
             preparation_tasks.spawn(async move {
@@ -956,6 +972,8 @@ impl ScanJobService {
                         scanner,
                         root,
                         root_path,
+                        root_handle: task_root_handle,
+                        preloaded_strm_target: None,
                         expected_root_device,
                         expected_root_inode,
                         movie_folder_provider_ids_cache: None,
@@ -1029,41 +1047,72 @@ impl ScanJobService {
         expected_root_inode: Option<i64>,
         removal_candidates: &[StoredScanManifestDelta],
     ) -> Result<ManifestRemovalValidation, ScanJobError> {
-        let root_matches = manifest_root_matches_identity(
-            root_path.to_owned(),
-            expected_root_device,
-            expected_root_inode,
-        )
-        .await;
-        let mut root_identity_lost = !root_matches;
+        let mut root_identity_lost = false;
         let mut removal_outcomes = Vec::with_capacity(removal_candidates.len());
-        if !root_identity_lost {
-            for delta in removal_candidates {
-                let outcome = if is_ignored_extra_relative_file(library_kind, &delta.relative_path)
-                {
-                    ManifestRemovalOutcome::Missing
-                } else {
-                    match stat_manifest_relative_file(
+        let mut stat_indices = Vec::new();
+        let mut stat_paths = Vec::new();
+        for (index, delta) in removal_candidates.iter().enumerate() {
+            if is_ignored_extra_relative_file(library_kind, &delta.relative_path) {
+                removal_outcomes.push((delta.id.clone(), ManifestRemovalOutcome::Missing));
+            } else {
+                stat_indices.push(index);
+                stat_paths.push(delta.relative_path.clone());
+            }
+        }
+        if stat_paths.is_empty() {
+            root_identity_lost = !manifest_root_matches_identity(
+                root_path.to_owned(),
+                expected_root_device,
+                expected_root_inode,
+            )
+            .await;
+        } else {
+            match stat_manifest_relative_files_batch(
+                root_path.to_owned(),
+                expected_root_device,
+                expected_root_inode,
+                stat_paths,
+            )
+            .await
+            {
+                Ok(stat_results) => {
+                    for (candidate_index, stat_result) in stat_indices.into_iter().zip(stat_results)
+                    {
+                        let delta = &removal_candidates[candidate_index];
+                        let outcome = match stat_result {
+                            Ok(None) => ManifestRemovalOutcome::Missing,
+                            Ok(Some(_)) => ManifestRemovalOutcome::Present,
+                            Err(ScannerError::RootIdentityChanged(_)) => {
+                                root_identity_lost = true;
+                                ManifestRemovalOutcome::RootIdentityChanged
+                            }
+                            Err(ScannerError::Io { .. }) => ManifestRemovalOutcome::PathIoError,
+                            Err(_) => ManifestRemovalOutcome::InvalidPath,
+                        };
+                        removal_outcomes.push((delta.id.clone(), outcome));
+                        if root_identity_lost {
+                            break;
+                        }
+                    }
+                }
+                Err(ScannerError::RootIdentityChanged(_)) => {
+                    root_identity_lost = true;
+                }
+                Err(_) => {
+                    root_identity_lost = !manifest_root_matches_identity(
                         root_path.to_owned(),
-                        delta.relative_path.clone(),
                         expected_root_device,
                         expected_root_inode,
                     )
-                    .await
-                    {
-                        Ok(None) => ManifestRemovalOutcome::Missing,
-                        Ok(Some(_)) => ManifestRemovalOutcome::Present,
-                        Err(ScannerError::RootIdentityChanged(_)) => {
-                            root_identity_lost = true;
-                            ManifestRemovalOutcome::RootIdentityChanged
+                    .await;
+                    if !root_identity_lost {
+                        for candidate_index in stat_indices {
+                            removal_outcomes.push((
+                                removal_candidates[candidate_index].id.clone(),
+                                ManifestRemovalOutcome::PathIoError,
+                            ));
                         }
-                        Err(ScannerError::Io { .. }) => ManifestRemovalOutcome::PathIoError,
-                        Err(_) => ManifestRemovalOutcome::InvalidPath,
                     }
-                };
-                removal_outcomes.push((delta.id.clone(), outcome));
-                if root_identity_lost {
-                    break;
                 }
             }
         }
@@ -1084,12 +1133,13 @@ impl ScanJobService {
             removed_sidecar_paths: Vec::new(),
         };
         if !validation.root_identity_lost {
+            let confirmed_missing_ids: HashSet<&str> = decision
+                .confirmed_missing_ids
+                .iter()
+                .map(String::as_str)
+                .collect();
             for delta in removal_candidates {
-                if !decision
-                    .confirmed_missing_ids
-                    .iter()
-                    .any(|id| id == &delta.id)
-                {
+                if !confirmed_missing_ids.contains(delta.id.as_str()) {
                     continue;
                 }
                 if is_supported_movie_file(Path::new(&delta.relative_path)) {

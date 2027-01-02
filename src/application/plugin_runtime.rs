@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter},
@@ -38,7 +38,7 @@ use super::plugin_protocol::{
 };
 use lux_plugin_supervisor::{
     DEFAULT_HEALTH_READY_DEADLINE, HostCallbackDispatcher, HostCallbackFuture, HostCallbackServer,
-    HostCallbackTokenGuard, UdsHttpResponse, UdsRpcClient, UdsRpcError, allocate_socket_path,
+    HostCallbackTokenGuard, UdsHttpResponse, UdsRpcClient, UdsRpcError, allocate_socket_path_async,
     wait_until_healthy,
 };
 
@@ -235,6 +235,27 @@ impl PluginCatalog {
         catalog
     }
 
+    /// Replaces or inserts a discovered plugin and refreshes the lookup indexes.
+    pub fn upsert_plugin(&mut self, plugin: DiscoveredPlugin) {
+        self.plugins
+            .retain(|existing| existing.manifest.id != plugin.manifest.id);
+        self.plugins.push(plugin);
+        self.rebuild_indexes();
+    }
+
+    /// Removes a plugin by ID and refreshes the lookup indexes.
+    pub fn remove_plugin(&mut self, plugin_id: &str) -> bool {
+        let before = self.plugins.len();
+        self.plugins
+            .retain(|plugin| plugin.manifest.id != plugin_id);
+        if self.plugins.len() != before {
+            self.rebuild_indexes();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Merges host-registered built-in plugins into the discovered catalog.
     ///
     /// Unpacked plugin directories on disk (`!is_archive`, used by local development overrides and
@@ -370,13 +391,126 @@ impl_display_error! {
 
 const DEFAULT_PLUGIN_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
-type PluginProcessSlot = Arc<Mutex<Option<Arc<PluginProcess>>>>;
+struct PluginProcessSlot {
+    process: std::sync::RwLock<Option<Arc<PluginProcess>>>,
+    spawn_gate: Mutex<()>,
+    has_last_error: AtomicBool,
+    last_error: std::sync::RwLock<Option<String>>,
+}
+
+impl PluginProcessSlot {
+    fn new() -> Self {
+        Self {
+            process: std::sync::RwLock::new(None),
+            spawn_gate: Mutex::new(()),
+            has_last_error: AtomicBool::new(false),
+            last_error: std::sync::RwLock::new(None),
+        }
+    }
+
+    fn current_live_process(&self) -> Option<Arc<PluginProcess>> {
+        let guard = self
+            .process
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .as_ref()
+            .filter(|process| !process.is_terminated())
+            .cloned()
+    }
+
+    fn current_process_or_clear_if_terminated(&self) -> Option<Arc<PluginProcess>> {
+        {
+            let guard = self
+                .process
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match guard.as_ref() {
+                None => return None,
+                Some(process) if !process.is_terminated() => return Some(Arc::clone(process)),
+                Some(_) => {}
+            }
+        }
+        let mut guard = self
+            .process
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard
+            .as_ref()
+            .is_some_and(|process| process.is_terminated())
+        {
+            *guard = None;
+            return None;
+        }
+        guard.clone()
+    }
+
+    fn store_process(&self, process: Arc<PluginProcess>) {
+        *self
+            .process
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(process);
+    }
+
+    fn take_process(&self) -> Option<Arc<PluginProcess>> {
+        self.process
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+
+    fn take_if_same(&self, target: &Arc<PluginProcess>) -> bool {
+        let mut guard = self
+            .process
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, target))
+        {
+            *guard = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn set_last_error(&self, message: String) {
+        let mut guard = self
+            .last_error
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(message);
+        self.has_last_error.store(true, Ordering::Release);
+    }
+
+    fn clear_last_error(&self) {
+        if !self.has_last_error.load(Ordering::Acquire) {
+            return;
+        }
+        let mut guard = self
+            .last_error
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = None;
+        self.has_last_error.store(false, Ordering::Release);
+    }
+
+    fn get_last_error(&self) -> Option<String> {
+        if !self.has_last_error.load(Ordering::Acquire) {
+            return None;
+        }
+        self.last_error
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
 
 #[derive(Clone)]
 pub struct PluginSupervisor {
     catalog: Arc<RwLock<Arc<PluginCatalog>>>,
-    processes: Arc<RwLock<HashMap<String, PluginProcessSlot>>>,
-    last_errors: Arc<Mutex<HashMap<String, String>>>,
+    processes: Arc<RwLock<HashMap<String, Arc<PluginProcessSlot>>>>,
     stderr_logs: PluginStderrLogStore,
     call_timeout: Duration,
     config_dir: Option<PathBuf>,
@@ -402,7 +536,6 @@ impl PluginSupervisor {
         Self {
             catalog,
             processes: Arc::new(RwLock::new(HashMap::new())),
-            last_errors: Arc::new(Mutex::new(HashMap::new())),
             stderr_logs: Arc::new(Mutex::new(HashMap::new())),
             call_timeout: DEFAULT_PLUGIN_CALL_TIMEOUT,
             config_dir: None,
@@ -457,7 +590,8 @@ impl PluginSupervisor {
         let server = self
             .host_callback_server
             .get_or_try_init(|| async move {
-                HostCallbackServer::start(&run_dir, Arc::new(HostRpcHandlerBridge(handler)))
+                HostCallbackServer::start_async(&run_dir, Arc::new(HostRpcHandlerBridge(handler)))
+                    .await
                     .map_err(PluginRuntimeError::Io)
             })
             .await?;
@@ -625,7 +759,7 @@ impl PluginSupervisor {
                 "plugin HTTP proxy requires uds-http transport".to_owned(),
             ));
         }
-        let process = self.get_or_spawn_process(&plugin, true).await?;
+        let (slot, process) = self.get_or_spawn_process_slot(&plugin, true).await?;
         if plugin.manifest.api_version >= PLUGIN_API_VERSION_V2 {
             let _ = process.ensure_v2_handshake().await;
         }
@@ -647,16 +781,16 @@ impl PluginSupervisor {
                 other => is_process_failure(other),
             };
             if should_recycle {
-                self.recycle_process(plugin_id, &process).await;
+                self.recycle_process_in_slot(&slot, &process).await;
             }
-            self.record_error(plugin_id, error).await;
+            slot.set_last_error(error.to_string());
         } else {
-            self.last_errors.lock().await.remove(plugin_id);
+            slot.clear_last_error();
         }
         result
     }
 
-    async fn process_slot(&self, plugin_id: &str) -> PluginProcessSlot {
+    async fn process_slot(&self, plugin_id: &str) -> Arc<PluginProcessSlot> {
         if let Some(slot) = self.processes.read().await.get(plugin_id) {
             return Arc::clone(slot);
         }
@@ -664,75 +798,67 @@ impl PluginSupervisor {
         Arc::clone(
             processes
                 .entry(plugin_id.to_owned())
-                .or_insert_with(|| Arc::new(Mutex::new(None))),
+                .or_insert_with(|| Arc::new(PluginProcessSlot::new())),
         )
     }
 
-    async fn get_or_spawn_process(
+    async fn get_or_spawn_process_slot(
         &self,
         plugin: &DiscoveredPlugin,
         allow_config_access: bool,
-    ) -> Result<Arc<PluginProcess>, PluginRuntimeError> {
+    ) -> Result<(Arc<PluginProcessSlot>, Arc<PluginProcess>), PluginRuntimeError> {
         let plugin_id = plugin.manifest.id.as_str();
         let slot = self.process_slot(plugin_id).await;
-        let mut guard = slot.lock().await;
-        if let Some(process) = guard.as_ref()
-            && !process.is_terminated()
-        {
-            return Ok(Arc::clone(process));
+        if let Some(process) = slot.current_live_process() {
+            return Ok((slot, process));
         }
-        *guard = None;
-        let host_callback_server = if plugin
-            .manifest
-            .runtime
-            .is_uds_http(plugin.manifest.api_version)
-            && !plugin.manifest.permissions.host_api.is_empty()
-        {
-            self.ensure_host_callback_server().await?
-        } else {
-            None
-        };
-        let process = match spawn_process(
-            plugin,
-            self.config_access(plugin, allow_config_access),
-            self.proxy_url_for(plugin_id),
-            self.bypasses_proxy(plugin_id),
-            Arc::clone(&self.stderr_logs),
-            self.current_host_rpc_handler(),
-            self.uds_run_dir(),
-            self.plugin_state_dir(plugin_id),
-            host_callback_server,
-        )
-        .await
-        {
-            Ok(process) => process,
-            Err(error) => {
-                drop(guard);
-                self.record_error(plugin_id, &error).await;
-                return Err(error);
+        let process = {
+            let _spawn_guard = slot.spawn_gate.lock().await;
+            if let Some(process) = slot.current_process_or_clear_if_terminated() {
+                process
+            } else {
+                let host_callback_server = if plugin
+                    .manifest
+                    .runtime
+                    .is_uds_http(plugin.manifest.api_version)
+                    && !plugin.manifest.permissions.host_api.is_empty()
+                {
+                    self.ensure_host_callback_server().await?
+                } else {
+                    None
+                };
+                let process = match spawn_process(
+                    plugin,
+                    self.config_access(plugin, allow_config_access),
+                    self.proxy_url_for(plugin_id),
+                    self.bypasses_proxy(plugin_id),
+                    Arc::clone(&self.stderr_logs),
+                    self.current_host_rpc_handler(),
+                    self.uds_run_dir(),
+                    self.plugin_state_dir(plugin_id),
+                    host_callback_server,
+                )
+                .await
+                {
+                    Ok(process) => process,
+                    Err(error) => {
+                        slot.set_last_error(error.to_string());
+                        return Err(error);
+                    }
+                };
+                slot.store_process(Arc::clone(&process));
+                process
             }
         };
-        *guard = Some(Arc::clone(&process));
-        Ok(process)
+        Ok((slot, process))
     }
 
-    async fn recycle_process(&self, plugin_id: &str, process: &Arc<PluginProcess>) {
-        let slot = self.processes.read().await.get(plugin_id).cloned();
-        let should_stop = if let Some(slot) = slot {
-            let mut guard = slot.lock().await;
-            if guard
-                .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(current, process))
-            {
-                *guard = None;
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        if should_stop {
+    async fn recycle_process_in_slot(
+        &self,
+        slot: &PluginProcessSlot,
+        process: &Arc<PluginProcess>,
+    ) {
+        if slot.take_if_same(process) {
             process.stop().await;
         }
     }
@@ -751,8 +877,8 @@ impl PluginSupervisor {
             .await
             .get_shared(plugin_id)
             .ok_or_else(|| PluginRuntimeError::UnknownPlugin(plugin_id.to_owned()))?;
-        let process = self
-            .get_or_spawn_process(&plugin, allow_config_access)
+        let (slot, process) = self
+            .get_or_spawn_process_slot(&plugin, allow_config_access)
             .await?;
         if plugin.manifest.api_version >= PLUGIN_API_VERSION_V2
             && method != PLUGIN_HELLO_METHOD
@@ -768,11 +894,11 @@ impl PluginSupervisor {
                 other => is_process_failure(other),
             };
             if should_recycle {
-                self.recycle_process(plugin_id, &process).await;
+                self.recycle_process_in_slot(&slot, &process).await;
             }
-            self.record_error(plugin_id, error).await;
+            slot.set_last_error(error.to_string());
         } else {
-            self.last_errors.lock().await.remove(plugin_id);
+            slot.clear_last_error();
         }
         result
     }
@@ -847,39 +973,31 @@ impl PluginSupervisor {
         if let Err(error) = &result {
             self.record_error(plugin_id, error).await;
         } else {
-            self.last_errors.lock().await.remove(plugin_id);
+            self.clear_error(plugin_id).await;
         }
         result
     }
 
     pub async fn status(&self, plugin_id: &str) -> PluginRuntimeStatus {
         let slot = self.processes.read().await.get(plugin_id).cloned();
-        let running = if let Some(slot) = slot {
-            let mut guard = slot.lock().await;
-            match guard.as_ref() {
-                None => false,
-                Some(process) if process.is_terminated() => {
-                    *guard = None;
-                    false
-                }
-                Some(_) => true,
+        if let Some(slot) = slot {
+            PluginRuntimeStatus {
+                running: slot.current_process_or_clear_if_terminated().is_some(),
+                last_error: slot.get_last_error(),
             }
         } else {
-            false
-        };
-        let last_error = self.last_errors.lock().await.get(plugin_id).cloned();
-        PluginRuntimeStatus {
-            running,
-            last_error,
+            PluginRuntimeStatus::default()
         }
     }
 
     pub async fn stop_all(&self) {
-        let slots: Vec<PluginProcessSlot> = self.processes.read().await.values().cloned().collect();
+        let slots: Vec<Arc<PluginProcessSlot>> =
+            self.processes.read().await.values().cloned().collect();
         let mut join_set = JoinSet::new();
         for slot in slots {
             join_set.spawn(async move {
-                let process = slot.lock().await.take();
+                let _spawn_guard = slot.spawn_gate.lock().await;
+                let process = slot.take_process();
                 if let Some(process) = process {
                     process.stop_gracefully().await;
                 }
@@ -892,7 +1010,8 @@ impl PluginSupervisor {
         let Some(slot) = self.processes.read().await.get(plugin_id).cloned() else {
             return;
         };
-        let process = slot.lock().await.take();
+        let _spawn_guard = slot.spawn_gate.lock().await;
+        let process = slot.take_process();
         if let Some(process) = process {
             process.stop_gracefully().await;
         }
@@ -996,17 +1115,17 @@ impl PluginSupervisor {
             plugin.manifest.plugin_type.as_str(),
             PLUGIN_TYPE_NOTIFICATION | PLUGIN_TYPE_DATA_MIGRATION
         );
-        let process = self
-            .get_or_spawn_process(&plugin, allow_config_access)
+        let (slot, process) = self
+            .get_or_spawn_process_slot(&plugin, allow_config_access)
             .await?;
-        let params = if method == PLUGIN_HELLO_METHOD
+        let result = if method == PLUGIN_HELLO_METHOD
             && plugin.manifest.api_version >= PLUGIN_API_VERSION_V2
         {
             let granted = match self.current_host_rpc_handler() {
                 Some(handler) => handler.granted_permissions(plugin_id).await,
                 None => Vec::new(),
             };
-            serde_json::to_value(PluginHelloRpcRequest {
+            let request = PluginHelloRpcRequest {
                 host_version: env!("CARGO_PKG_VERSION").to_owned(),
                 protocol_version: PLUGIN_API_VERSION_V2,
                 plugin_id: plugin_id.to_owned(),
@@ -1015,14 +1134,19 @@ impl PluginSupervisor {
                     .iter()
                     .map(|permission| (*permission).to_owned())
                     .collect(),
-            })
-            .unwrap_or_else(|_| serde_json::json!({}))
+            };
+            process
+                .call_hello(&request, PLUGIN_LIFECYCLE_PROBE_TIMEOUT)
+                .await
         } else {
-            serde_json::json!({})
+            process
+                .call(
+                    method,
+                    serde_json::json!({}),
+                    PLUGIN_LIFECYCLE_PROBE_TIMEOUT,
+                )
+                .await
         };
-        let result = process
-            .call(method, params, PLUGIN_LIFECYCLE_PROBE_TIMEOUT)
-            .await;
         if method == PLUGIN_HELLO_METHOD
             && plugin.manifest.api_version >= PLUGIN_API_VERSION_V2
             && let Ok(ref value) = result
@@ -1039,9 +1163,9 @@ impl PluginSupervisor {
                     other => is_process_failure(other),
                 };
                 if should_recycle {
-                    self.recycle_process(plugin_id, &process).await;
+                    self.recycle_process_in_slot(&slot, &process).await;
                 }
-                self.record_error(plugin_id, &error).await;
+                slot.set_last_error(error.to_string());
                 Err(error)
             }
         }
@@ -1056,10 +1180,10 @@ impl PluginSupervisor {
         let Some(slot) = slot else {
             return false;
         };
-        let Some(process) = slot.lock().await.clone() else {
+        let Some(process) = slot.current_live_process() else {
             return false;
         };
-        if process.is_terminated() || !process.supports_config_reload() {
+        if !process.supports_config_reload() {
             return false;
         }
         let config_path = self.config_dir.as_ref().map(|dir| {
@@ -1068,13 +1192,12 @@ impl PluginSupervisor {
                 .to_string_lossy()
                 .into_owned()
         });
-        let params = serde_json::to_value(PluginConfigChangedRpcRequest {
+        let request = PluginConfigChangedRpcRequest {
             config_path,
             revision,
-        })
-        .unwrap_or_else(|_| serde_json::json!({ "revision": revision }));
+        };
         process
-            .call(PLUGIN_CONFIG_CHANGED_METHOD, params, V2_LIFECYCLE_TIMEOUT)
+            .call_config_changed(&request, V2_LIFECYCLE_TIMEOUT)
             .await
             .is_ok()
     }
@@ -1095,10 +1218,14 @@ impl PluginSupervisor {
     }
 
     async fn record_error(&self, plugin_id: &str, error: &PluginRuntimeError) {
-        self.last_errors
-            .lock()
-            .await
-            .insert(plugin_id.to_owned(), error.to_string());
+        let slot = self.process_slot(plugin_id).await;
+        slot.set_last_error(error.to_string());
+    }
+
+    async fn clear_error(&self, plugin_id: &str) {
+        if let Some(slot) = self.processes.read().await.get(plugin_id) {
+            slot.clear_last_error();
+        }
     }
 
     fn config_access(
@@ -1195,6 +1322,7 @@ enum PluginProcessTransport {
     Uds {
         client: UdsRpcClient,
         socket_path: PathBuf,
+        socket_removed: AtomicBool,
         stdin_keepalive: Mutex<Option<ChildStdin>>,
         host_callback_token: Mutex<Option<HostCallbackTokenGuard>>,
     },
@@ -1219,13 +1347,120 @@ impl Drop for PluginProcess {
         if let Ok(mut child) = self.child.try_lock() {
             let _ = child.start_kill();
         }
-        if let PluginProcessTransport::Uds { socket_path, .. } = &self.transport {
+        if let PluginProcessTransport::Uds {
+            socket_path,
+            socket_removed,
+            ..
+        } = &self.transport
+            && !socket_removed.swap(true, Ordering::AcqRel)
+        {
             let _ = fs::remove_file(socket_path);
         }
     }
 }
 
 impl PluginProcess {
+    async fn map_uds_result(
+        &self,
+        rpc_res: Result<serde_json::Value, UdsRpcError>,
+    ) -> Result<serde_json::Value, PluginRuntimeError> {
+        match rpc_res {
+            Ok(value) => Ok(value),
+            Err(UdsRpcError::Timeout) => Err(PluginRuntimeError::Timeout),
+            Err(UdsRpcError::ResponseTooLarge) => Err(PluginRuntimeError::Protocol(
+                PLUGIN_RESPONSE_TOO_LARGE.to_owned(),
+            )),
+            Err(UdsRpcError::Protocol(msg)) => Err(PluginRuntimeError::Protocol(msg)),
+            Err(UdsRpcError::Plugin { code, message, .. }) => {
+                Err(PluginRuntimeError::Plugin { code, message })
+            }
+            Err(UdsRpcError::Transport(msg)) => {
+                let exited = self.child.lock().await.try_wait().ok().flatten().is_some();
+                if exited {
+                    self.terminated.store(true, Ordering::Release);
+                    Err(PluginRuntimeError::Exited)
+                } else {
+                    Err(PluginRuntimeError::Protocol(msg))
+                }
+            }
+        }
+    }
+
+    async fn call_hello(
+        self: &Arc<Self>,
+        request: &PluginHelloRpcRequest,
+        call_timeout: Duration,
+    ) -> Result<serde_json::Value, PluginRuntimeError> {
+        if let PluginProcessTransport::Uds { client, .. } = &self.transport {
+            if self.is_terminated() {
+                return Err(PluginRuntimeError::Exited);
+            }
+            let deadline = Instant::now() + call_timeout;
+            let permit = match timeout_at(deadline, self.inflight.acquire()).await {
+                Ok(Ok(permit)) => permit,
+                Ok(Err(_)) => return Err(PluginRuntimeError::Exited),
+                Err(_) => {
+                    if should_recycle_after_acquire_timeout(self.inflight.available_permits()) {
+                        self.stop().await;
+                    }
+                    return Err(PluginRuntimeError::Timeout);
+                }
+            };
+            if self.is_terminated() {
+                drop(permit);
+                return Err(PluginRuntimeError::Exited);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                drop(permit);
+                return Err(PluginRuntimeError::Timeout);
+            }
+            let rpc_res = client.lifecycle_hello(request, remaining).await;
+            drop(permit);
+            return self.map_uds_result(rpc_res).await;
+        }
+        let params = serde_json::to_value(request).map_err(PluginRuntimeError::Json)?;
+        self.call(PLUGIN_HELLO_METHOD, params, call_timeout).await
+    }
+
+    async fn call_config_changed(
+        self: &Arc<Self>,
+        request: &PluginConfigChangedRpcRequest,
+        call_timeout: Duration,
+    ) -> Result<serde_json::Value, PluginRuntimeError> {
+        if let PluginProcessTransport::Uds { client, .. } = &self.transport {
+            if self.is_terminated() {
+                return Err(PluginRuntimeError::Exited);
+            }
+            let deadline = Instant::now() + call_timeout;
+            let permit = match timeout_at(deadline, self.inflight.acquire()).await {
+                Ok(Ok(permit)) => permit,
+                Ok(Err(_)) => return Err(PluginRuntimeError::Exited),
+                Err(_) => {
+                    if should_recycle_after_acquire_timeout(self.inflight.available_permits()) {
+                        self.stop().await;
+                    }
+                    return Err(PluginRuntimeError::Timeout);
+                }
+            };
+            if self.is_terminated() {
+                drop(permit);
+                return Err(PluginRuntimeError::Exited);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                drop(permit);
+                return Err(PluginRuntimeError::Timeout);
+            }
+            let rpc_res = client.lifecycle_config_changed(request, remaining).await;
+            drop(permit);
+            return self.map_uds_result(rpc_res).await;
+        }
+        let params = serde_json::to_value(request).map_err(PluginRuntimeError::Json)?;
+        self.call(PLUGIN_CONFIG_CHANGED_METHOD, params, call_timeout)
+            .await
+    }
+
     async fn call(
         self: &Arc<Self>,
         method: &str,
@@ -1576,7 +1811,7 @@ impl PluginProcess {
                     Some(handler) => handler.granted_permissions(&process.plugin_id).await,
                     None => Vec::new(),
                 };
-                let params = serde_json::to_value(PluginHelloRpcRequest {
+                let request = PluginHelloRpcRequest {
                     host_version: env!("CARGO_PKG_VERSION").to_owned(),
                     protocol_version: PLUGIN_API_VERSION_V2,
                     plugin_id: process.plugin_id.clone(),
@@ -1585,12 +1820,8 @@ impl PluginProcess {
                         .iter()
                         .map(|permission| (*permission).to_owned())
                         .collect(),
-                })
-                .unwrap_or_else(|_| serde_json::json!({}));
-                match process
-                    .call(PLUGIN_HELLO_METHOD, params, V2_LIFECYCLE_TIMEOUT)
-                    .await
-                {
+                };
+                match process.call_hello(&request, V2_LIFECYCLE_TIMEOUT).await {
                     Ok(value) => {
                         if let Ok(hello) = serde_json::from_value::<PluginHelloRpcResult>(value) {
                             process.apply_v2_hello(&hello);
@@ -1703,13 +1934,16 @@ impl PluginProcess {
             stdin_keepalive,
             host_callback_token,
             socket_path,
+            socket_removed,
             ..
         } = &self.transport
         {
             stdin_keepalive.lock().await.take();
             host_callback_token.lock().await.take();
             self.kill_child().await;
-            let _ = fs::remove_file(socket_path);
+            if !socket_removed.swap(true, Ordering::AcqRel) {
+                let _ = tokio::fs::remove_file(socket_path).await;
+            }
             return;
         }
         self.kill_child().await;
@@ -1745,11 +1979,14 @@ impl PluginProcess {
                     if let PluginProcessTransport::Uds {
                         host_callback_token,
                         socket_path,
+                        socket_removed,
                         ..
                     } = &self.transport
                     {
                         host_callback_token.lock().await.take();
-                        let _ = fs::remove_file(socket_path);
+                        if !socket_removed.swap(true, Ordering::AcqRel) {
+                            let _ = tokio::fs::remove_file(socket_path).await;
+                        }
                     }
                     return;
                 }
@@ -1941,7 +2178,8 @@ async fn spawn_process(
         .runtime
         .is_uds_http(plugin.manifest.api_version)
     {
-        let socket_path = allocate_socket_path(&uds_run_dir, &plugin.manifest.id)
+        let socket_path = allocate_socket_path_async(&uds_run_dir, &plugin.manifest.id)
+            .await
             .map_err(PluginRuntimeError::Io)?;
         let _ = tokio::fs::remove_file(&socket_path).await;
         tokio::fs::create_dir_all(&plugin_state_dir)
@@ -1998,7 +2236,7 @@ async fn spawn_process(
             drop(host_token_guard);
             let _ = child.kill().await;
             let _ = child.wait().await;
-            let _ = fs::remove_file(&socket_path);
+            let _ = tokio::fs::remove_file(&socket_path).await;
             return Err(PluginRuntimeError::Protocol(format!(
                 "UDS plugin '{}' failed startup health check: {err}",
                 plugin.manifest.id
@@ -2012,6 +2250,7 @@ async fn spawn_process(
             transport: PluginProcessTransport::Uds {
                 client,
                 socket_path,
+                socket_removed: AtomicBool::new(false),
                 stdin_keepalive: Mutex::new(stdin),
                 host_callback_token: Mutex::new(host_token_guard),
             },
@@ -2262,13 +2501,126 @@ fn discover_directory(path: &Path) -> Result<DiscoveredPlugin, PluginDiscoveryEr
     })
 }
 
+const EXTRACTED_STAMP_FILE: &str = ".lux-extracted.json";
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExtractedArchiveStamp {
+    plugin_id: String,
+    version: String,
+    archive_size: u64,
+    archive_mtime_nanos: Option<u128>,
+    archive_sha256: String,
+}
+
+fn metadata_mtime_nanos(metadata: &fs::Metadata) -> Option<u128> {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos())
+}
+
+fn read_extracted_stamp(extracted_root: &Path) -> Option<ExtractedArchiveStamp> {
+    let contents = fs::read_to_string(extracted_root.join(EXTRACTED_STAMP_FILE)).ok()?;
+    serde_json::from_str(&contents).ok()
+}
+
+fn write_extracted_stamp(extracted_root: &Path, stamp: &ExtractedArchiveStamp) -> io::Result<()> {
+    let payload = serde_json::to_vec(stamp)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let target = extracted_root.join(EXTRACTED_STAMP_FILE);
+    let temporary = extracted_root.join(format!(".lux-extracted-{}.tmp", Uuid::now_v7()));
+    let mut file = File::create(&temporary)?;
+    file.write_all(&payload)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(temporary, target)
+}
+
+fn normalized_relative_path(path: &Path) -> PathBuf {
+    path.components()
+        .filter(|component| !matches!(component, std::path::Component::CurDir))
+        .collect()
+}
+
+struct HashingWriter<W> {
+    inner: W,
+    hasher: Sha256,
+}
+
+impl<W> HashingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+        }
+    }
+
+    fn finish(self) -> (W, String) {
+        (self.inner, format!("{:x}", self.hasher.finalize()))
+    }
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        if written > 0 {
+            self.hasher.update(&buf[..written]);
+        }
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+pub(crate) fn discover_single_archive(
+    path: &Path,
+) -> Result<DiscoveredPlugin, PluginDiscoveryError> {
+    discover_archive(path)
+}
+
+/// Finalizes a previously validated and promoted `.extracted/{id}-{version}` directory without
+/// re-extracting or re-hashing the archive.
+pub(crate) fn finalize_promoted_archive_plugin(
+    archive_path: &Path,
+    extracted_root: &Path,
+    manifest: PluginManifest,
+) -> Result<DiscoveredPlugin, PluginDiscoveryError> {
+    let entrypoint = resolve_entrypoint(extracted_root, &manifest)?;
+    let icon_path = resolve_icon_path(extracted_root, &manifest);
+    if let Ok(metadata) = fs::metadata(archive_path)
+        && let Some(mut stamp) = read_extracted_stamp(extracted_root)
+    {
+        let current_mtime = metadata_mtime_nanos(&metadata);
+        if stamp.archive_size != metadata.len() || stamp.archive_mtime_nanos != current_mtime {
+            stamp.archive_size = metadata.len();
+            stamp.archive_mtime_nanos = current_mtime;
+            let _ = write_extracted_stamp(extracted_root, &stamp);
+        }
+    }
+    Ok(DiscoveredPlugin {
+        manifest,
+        source_path: archive_path.to_owned(),
+        root_path: extracted_root.to_owned(),
+        entrypoint,
+        icon_path,
+        is_archive: true,
+        builtin: false,
+    })
+}
+
 fn discover_archive(path: &Path) -> Result<DiscoveredPlugin, PluginDiscoveryError> {
     let metadata = fs::metadata(path)?;
-    if metadata.len() > MAX_PLUGIN_ARCHIVE_BYTES {
+    let archive_size = metadata.len();
+    if archive_size > MAX_PLUGIN_ARCHIVE_BYTES {
         return Err(PluginDiscoveryError::InvalidPackage(
             "plugin archive is too large".to_owned(),
         ));
     }
+    let archive_mtime_nanos = metadata_mtime_nanos(&metadata);
     let mut archive = ZipArchive::new(File::open(path)?)?;
     if archive.len() > MAX_PLUGIN_FILES {
         return Err(PluginDiscoveryError::InvalidPackage(
@@ -2288,9 +2640,63 @@ fn discover_archive(path: &Path) -> Result<DiscoveredPlugin, PluginDiscoveryErro
         .unwrap_or_else(|| Path::new("."))
         .join(".extracted")
         .join(format!("{}-{}", manifest.id, manifest.version));
-    extract_archive(&mut archive, &extracted_root)?;
+
+    let mut computed_archive_sha256: Option<String> = None;
+    if let Some(mut stamp) = read_extracted_stamp(&extracted_root)
+        && stamp.plugin_id == manifest.id
+        && stamp.version == manifest.version
+        && stamp.archive_size == archive_size
+    {
+        let mtime_matched =
+            archive_mtime_nanos.is_some() && stamp.archive_mtime_nanos == archive_mtime_nanos;
+        let stamp_valid = if mtime_matched {
+            true
+        } else {
+            let actual_sha256 = sha256_file(path)?;
+            let matched = stamp.archive_sha256.eq_ignore_ascii_case(&actual_sha256);
+            computed_archive_sha256 = Some(actual_sha256);
+            matched
+        };
+        if stamp_valid
+            && extracted_root.join("manifest.json").is_file()
+            && manifest
+                .files
+                .iter()
+                .all(|file| extracted_root.join(&file.path).is_file())
+            && let Ok(entrypoint) = resolve_entrypoint(&extracted_root, &manifest)
+        {
+            if !mtime_matched {
+                stamp.archive_mtime_nanos = archive_mtime_nanos;
+                let _ = write_extracted_stamp(&extracted_root, &stamp);
+            }
+            let icon_path = resolve_icon_path(&extracted_root, &manifest);
+            return Ok(DiscoveredPlugin {
+                manifest,
+                source_path: path.to_owned(),
+                root_path: extracted_root,
+                entrypoint,
+                icon_path,
+                is_archive: true,
+                builtin: false,
+            });
+        }
+    }
+
+    let archive_sha256 = match computed_archive_sha256 {
+        Some(sha256) => sha256,
+        None => sha256_file(path)?,
+    };
+    let extracted_hashes = extract_archive(&mut archive, &extracted_root)?;
     let entrypoint = resolve_entrypoint(&extracted_root, &manifest)?;
-    verify_declared_files(&extracted_root, &manifest)?;
+    verify_declared_files_with_hashes(&extracted_root, &manifest, Some(&extracted_hashes))?;
+    let stamp = ExtractedArchiveStamp {
+        plugin_id: manifest.id.clone(),
+        version: manifest.version.clone(),
+        archive_size,
+        archive_mtime_nanos,
+        archive_sha256,
+    };
+    write_extracted_stamp(&extracted_root, &stamp)?;
     let icon_path = resolve_icon_path(&extracted_root, &manifest);
     Ok(DiscoveredPlugin {
         manifest,
@@ -2399,6 +2805,14 @@ fn verify_declared_files(
     root: &Path,
     manifest: &PluginManifest,
 ) -> Result<(), PluginDiscoveryError> {
+    verify_declared_files_with_hashes(root, manifest, None)
+}
+
+fn verify_declared_files_with_hashes(
+    root: &Path,
+    manifest: &PluginManifest,
+    inline_hashes: Option<&HashMap<PathBuf, String>>,
+) -> Result<(), PluginDiscoveryError> {
     for file in &manifest.files {
         let path = root.join(&file.path);
         if !path.is_file() {
@@ -2407,8 +2821,12 @@ fn verify_declared_files(
                 file.path.display()
             )));
         }
-        let actual = sha256_file(&path)?;
-        if !actual.eq_ignore_ascii_case(&file.sha256) {
+        let normalized = normalized_relative_path(&file.path);
+        let matches = match inline_hashes.and_then(|hashes| hashes.get(&normalized)) {
+            Some(actual) => actual.eq_ignore_ascii_case(&file.sha256),
+            None => sha256_file(&path)?.eq_ignore_ascii_case(&file.sha256),
+        };
+        if !matches {
             return Err(PluginDiscoveryError::InvalidPackage(format!(
                 "plugin file hash mismatch: {}",
                 file.path.display()
@@ -2421,12 +2839,13 @@ fn verify_declared_files(
 fn extract_archive(
     archive: &mut ZipArchive<File>,
     destination: &Path,
-) -> Result<(), PluginDiscoveryError> {
+) -> Result<HashMap<PathBuf, String>, PluginDiscoveryError> {
     if destination.exists() {
         fs::remove_dir_all(destination)?;
     }
     fs::create_dir_all(destination)?;
     let mut total_size = 0_u64;
+    let mut file_hashes = HashMap::with_capacity(archive.len());
     for index in 0..archive.len() {
         let mut file = archive.by_index(index)?;
         let enclosed_name = file.enclosed_name().ok_or_else(|| {
@@ -2434,7 +2853,8 @@ fn extract_archive(
                 "plugin archive contains an unsafe path".to_owned(),
             )
         })?;
-        let target = destination.join(enclosed_name);
+        let normalized_name = normalized_relative_path(&enclosed_name);
+        let target = destination.join(&enclosed_name);
         if file.is_dir() {
             fs::create_dir_all(&target)?;
             continue;
@@ -2442,13 +2862,14 @@ fn extract_archive(
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mut output = File::create(&target)?;
+        let output = File::create(&target)?;
+        let mut hashing_output = HashingWriter::new(output);
         // Count what is actually written: a malformed archive can declare a small size and
         // still expand past the budget.
         let remaining = MAX_PLUGIN_UNCOMPRESSED_BYTES.saturating_sub(total_size);
         let written = io::copy(
             &mut (&mut file).take(remaining.saturating_add(1)),
-            &mut output,
+            &mut hashing_output,
         )?;
         if written > remaining {
             return Err(PluginDiscoveryError::InvalidPackage(
@@ -2456,7 +2877,9 @@ fn extract_archive(
             ));
         }
         total_size = total_size.saturating_add(written);
-        output.flush()?;
+        hashing_output.flush()?;
+        let (output, digest) = hashing_output.finish();
+        file_hashes.insert(normalized_name, digest);
         #[cfg(unix)]
         if target.starts_with(destination.join("binaries")) {
             use std::os::unix::fs::PermissionsExt;
@@ -2465,7 +2888,7 @@ fn extract_archive(
             fs::set_permissions(&target, permissions)?;
         }
     }
-    Ok(())
+    Ok(file_hashes)
 }
 
 fn sha256_file(path: &Path) -> Result<String, PluginDiscoveryError> {
@@ -2848,7 +3271,7 @@ wait
     async fn per_plugin_process_slots_do_not_serialize_other_plugins() {
         let supervisor = PluginSupervisor::new(PluginCatalog::default());
         let slot_a = supervisor.process_slot("org.example.alpha").await;
-        let _hold_alpha = slot_a.lock().await;
+        let _hold_alpha = slot_a.spawn_gate.lock().await;
 
         let slot_b = timeout(
             Duration::from_secs(1),
@@ -2856,7 +3279,7 @@ wait
         )
         .await
         .expect("locking alpha slot must not block beta slot lookup");
-        let _hold_beta = timeout(Duration::from_secs(1), slot_b.lock())
+        let _hold_beta = timeout(Duration::from_secs(1), slot_b.spawn_gate.lock())
             .await
             .expect("locking alpha slot must not block locking beta slot");
         assert!(!Arc::ptr_eq(&slot_a, &slot_b));
@@ -3193,5 +3616,107 @@ srv.serve_forever()
 
         supervisor.stop_all().await;
         assert!(!supervisor.status("org.example.uds-demo").await.running);
+    }
+
+    #[test]
+    fn discover_archive_reuses_stamped_extraction_without_wiping_directory() {
+        use zip::write::SimpleFileOptions;
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let archive_path = root.path().join("org.example.stamped-1.0.0.zip");
+        let binary_bytes = b"#!/bin/sh\necho ok\n";
+        let binary_sha256 = format!("{:x}", Sha256::digest(binary_bytes));
+        let manifest_bytes = serde_json::to_vec(&json!({
+            "formatVersion": 1,
+            "id": "org.example.stamped",
+            "name": "Stamped Archive",
+            "version": "1.0.0",
+            "apiVersion": 2,
+            "runtime": {"kind": "process", "entrypoint": "binaries/plugin"},
+            "type": "general",
+            "category": "UTILITY",
+            "capabilities": ["metadata.search"],
+            "files": [{"path": "binaries/plugin", "sha256": binary_sha256}]
+        }))
+        .expect("manifest");
+
+        {
+            let file = File::create(&archive_path).expect("create zip");
+            let mut zip = zip::ZipWriter::new(file);
+            zip.start_file("manifest.json", SimpleFileOptions::default())
+                .expect("start manifest");
+            zip.write_all(&manifest_bytes).expect("write manifest");
+            zip.start_file("binaries/plugin", SimpleFileOptions::default())
+                .expect("start bin");
+            zip.write_all(binary_bytes).expect("write bin");
+            zip.finish().expect("finish zip");
+        }
+
+        let first = discover_archive(&archive_path).expect("first discover");
+        assert!(first.root_path.join(EXTRACTED_STAMP_FILE).is_file());
+
+        // Drop a sentinel file inside the extracted dir: if the second discovery reuses the
+        // stamped directory instead of wiping + re-extracting, the sentinel survives.
+        let sentinel = first.root_path.join(".reuse-sentinel");
+        fs::write(&sentinel, b"kept").expect("write sentinel");
+
+        let second = discover_archive(&archive_path).expect("second discover");
+        assert_eq!(second.root_path, first.root_path);
+        assert!(
+            sentinel.is_file(),
+            "stamped archive discovery must reuse existing extraction without remove_dir_all"
+        );
+
+        // Mutating the archive invalidates the stamp and triggers a clean re-extraction.
+        let updated_binary = b"#!/bin/sh\necho updated\n";
+        let updated_sha256 = format!("{:x}", Sha256::digest(updated_binary));
+        let updated_manifest = serde_json::to_vec(&json!({
+            "formatVersion": 1,
+            "id": "org.example.stamped",
+            "name": "Stamped Archive",
+            "version": "1.0.0",
+            "apiVersion": 2,
+            "runtime": {"kind": "process", "entrypoint": "binaries/plugin"},
+            "type": "general",
+            "category": "UTILITY",
+            "capabilities": ["metadata.search"],
+            "files": [{"path": "binaries/plugin", "sha256": updated_sha256}]
+        }))
+        .expect("updated manifest");
+        {
+            let file = File::create(&archive_path).expect("rewrite zip");
+            let mut zip = zip::ZipWriter::new(file);
+            zip.start_file("manifest.json", SimpleFileOptions::default())
+                .expect("start manifest");
+            zip.write_all(&updated_manifest).expect("write manifest");
+            zip.start_file("binaries/plugin", SimpleFileOptions::default())
+                .expect("start bin");
+            zip.write_all(updated_binary).expect("write bin");
+            zip.finish().expect("finish zip");
+        }
+
+        let third = discover_archive(&archive_path).expect("third discover after archive change");
+        assert!(
+            !sentinel.exists(),
+            "changed archive must invalidate stamp and re-extract cleanly"
+        );
+        assert_eq!(
+            fs::read(&third.entrypoint).expect("read updated entrypoint"),
+            updated_binary
+        );
+    }
+
+    #[tokio::test]
+    async fn supervisor_status_does_not_block_behind_spawn_gate() {
+        let slot = Arc::new(PluginProcessSlot::new());
+        let _spawn_guard = slot.spawn_gate.lock().await;
+        slot.set_last_error("startup timeout".to_owned());
+
+        // Reading live process & last_error must succeed immediately even while spawn_gate is held.
+        assert!(slot.current_live_process().is_none());
+        assert_eq!(slot.get_last_error().as_deref(), Some("startup timeout"));
+        slot.clear_last_error();
+        assert_eq!(slot.get_last_error(), None);
+        assert!(!slot.has_last_error.load(Ordering::Acquire));
     }
 }

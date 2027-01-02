@@ -46,7 +46,7 @@ fn map_atomic_write_error(
 }
 
 /// Writes an already-validated danmaku XML payload atomically without re-parsing it.
-pub(super) async fn atomic_write_validated_danmaku_xml(
+pub(crate) async fn atomic_write_validated_danmaku_xml(
     target: &Path,
     bytes: &[u8],
     overwrite: bool,
@@ -87,6 +87,18 @@ pub enum DanmakuWriteError {
     SymlinkTarget,
     InvalidXml(DanmakuXmlError),
     Io(String),
+}
+
+impl DanmakuWriteError {
+    /// Writes an already-validated danmaku XML payload atomically via
+    /// [`atomic_write_validated_danmaku_xml`], skipping redundant XML re-validation and copies.
+    pub(crate) async fn write_validated_xml(
+        target: &Path,
+        bytes: &[u8],
+        overwrite: bool,
+    ) -> Result<(), Self> {
+        atomic_write_validated_danmaku_xml(target, bytes, overwrite).await
+    }
 }
 
 impl_display_error! {

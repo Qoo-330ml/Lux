@@ -142,7 +142,10 @@ mod plugin_discovery_tests {
     use serde_json::{Map, json};
     use tempfile::tempdir;
 
-    use super::{PluginService, discover_plugin_catalog};
+    use super::{
+        PluginRuntimeError, PluginService, PluginServiceError, discover_plugin_catalog,
+        media_probe_params,
+    };
     use crate::{
         application::libraries::LibraryService, config::Config, library::LibraryKind,
         storage::Database,
@@ -963,6 +966,322 @@ done
     }
 
     #[test]
+    fn media_probe_params_normalizes_optional_sha1_and_file_size() {
+        let valid = media_probe_params(
+            "https://media.example.com/demo.mkv",
+            true,
+            false,
+            10,
+            Some("Infuse/8.0"),
+            Some("  A94A8FE5CCB19BA61C4C0873D391E987982FBBD3  "),
+            Some(1_234_567_890),
+        );
+        assert_eq!(valid["url"], "https://media.example.com/demo.mkv");
+        assert_eq!(valid["userAgent"], "Infuse/8.0");
+        assert_eq!(valid["sha1"], "a94a8fe5ccb19ba61c4c0873d391e987982fbbd3");
+        assert_eq!(valid["fileSize"], 1_234_567_890);
+
+        let invalid = media_probe_params(
+            "https://media.example.com/demo.mkv",
+            true,
+            false,
+            10,
+            None,
+            Some("not-a-hex-sha1!"),
+            Some(0),
+        );
+        assert!(invalid.get("sha1").is_none());
+        assert!(invalid.get("fileSize").is_none());
+
+        let negative_size = media_probe_params(
+            "https://media.example.com/demo.mkv",
+            true,
+            false,
+            10,
+            None,
+            Some("   "),
+            Some(-42),
+        );
+        assert!(negative_size.get("sha1").is_none());
+        assert!(negative_size.get("fileSize").is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_media_probe_receives_sha1_hints_and_falls_back_on_cache_miss()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::{
+            os::unix::fs::PermissionsExt,
+            sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            },
+        };
+
+        use axum::{
+            Router,
+            body::Body,
+            extract::State,
+            http::{HeaderMap, StatusCode, header},
+            response::Response,
+            routing::get,
+        };
+        use tokio::sync::Mutex;
+
+        use crate::config::Config;
+
+        fn ebml_element(id: u32, payload: &[u8]) -> Vec<u8> {
+            let mut out = if id <= 0xFF {
+                vec![id as u8]
+            } else if id <= 0xFFFF {
+                (id as u16).to_be_bytes().to_vec()
+            } else if id <= 0xFF_FFFF {
+                vec![
+                    ((id >> 16) & 0xFF) as u8,
+                    ((id >> 8) & 0xFF) as u8,
+                    (id & 0xFF) as u8,
+                ]
+            } else {
+                id.to_be_bytes().to_vec()
+            };
+            let size = payload.len();
+            if size < 0x7F {
+                out.push(0x80 | (size as u8));
+            } else {
+                let val = 0x4000_u16 | (size as u16);
+                out.extend_from_slice(&val.to_be_bytes());
+            }
+            out.extend_from_slice(payload);
+            out
+        }
+
+        fn ebml_uint(id: u32, val: u64) -> Vec<u8> {
+            let bytes = val.to_be_bytes();
+            let first = bytes.iter().position(|&b| b != 0).unwrap_or(7);
+            ebml_element(id, &bytes[first..])
+        }
+
+        fn build_minimal_mkv() -> Vec<u8> {
+            let header = ebml_element(0x1A45_DFA3, &ebml_element(0x4282, b"matroska"));
+            let mut info_payload = Vec::new();
+            info_payload.extend_from_slice(&ebml_uint(0x002A_D7B1, 1_000_000));
+            info_payload.extend_from_slice(&ebml_element(0x4489, &60_000.0_f64.to_be_bytes()));
+            let info = ebml_element(0x1549_A966, &info_payload);
+
+            let mut video = Vec::new();
+            video.extend_from_slice(&ebml_uint(0xB0, 1920));
+            video.extend_from_slice(&ebml_uint(0xBA, 1080));
+            let mut track = Vec::new();
+            track.extend_from_slice(&ebml_uint(0xD7, 1));
+            track.extend_from_slice(&ebml_uint(0x83, 1));
+            track.extend_from_slice(&ebml_uint(0x88, 1));
+            track.extend_from_slice(&ebml_element(0x86, b"V_MPEG4/ISO/AVC"));
+            track.extend_from_slice(&ebml_element(0xE0, &video));
+            let tracks = ebml_element(0x1654_AE6B, &ebml_element(0xAE, &track));
+
+            let mut segment_payload = Vec::new();
+            segment_payload.extend_from_slice(&info);
+            segment_payload.extend_from_slice(&tracks);
+            let segment = ebml_element(0x1853_8067, &segment_payload);
+
+            let mut mkv = header;
+            mkv.extend_from_slice(&segment);
+            mkv
+        }
+
+        #[derive(Clone)]
+        struct FallbackServerState {
+            bytes: Arc<Vec<u8>>,
+            hits: Arc<AtomicUsize>,
+            seen_uas: Arc<Mutex<Vec<String>>>,
+        }
+
+        async fn serve_mkv(
+            State(state): State<FallbackServerState>,
+            headers: HeaderMap,
+        ) -> Response {
+            state.hits.fetch_add(1, Ordering::SeqCst);
+            if let Some(ua) = headers
+                .get(header::USER_AGENT)
+                .and_then(|value| value.to_str().ok())
+            {
+                state.seen_uas.lock().await.push(ua.to_owned());
+            }
+            let total = state.bytes.len();
+            let (start, end) = headers
+                .get(header::RANGE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|raw| raw.strip_prefix("bytes="))
+                .and_then(|raw| raw.split_once('-'))
+                .map(|(s, e)| {
+                    let start = s.parse::<usize>().unwrap_or(0);
+                    let end = e
+                        .parse::<usize>()
+                        .unwrap_or(total.saturating_sub(1))
+                        .min(total.saturating_sub(1));
+                    (start, end)
+                })
+                .unwrap_or((0, total.saturating_sub(1)));
+            let slice = state.bytes[start..=end].to_vec();
+            Response::builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(
+                    header::CONTENT_RANGE,
+                    format!("bytes {start}-{end}/{total}"),
+                )
+                .header(header::CONTENT_LENGTH, slice.len())
+                .body(Body::from(slice))
+                .expect("build range response")
+        }
+
+        let mkv_bytes = Arc::new(build_minimal_mkv());
+        let expected_mkv_len = mkv_bytes.len() as i64;
+        let server_state = FallbackServerState {
+            bytes: mkv_bytes,
+            hits: Arc::new(AtomicUsize::new(0)),
+            seen_uas: Arc::new(Mutex::new(Vec::new())),
+        };
+        let app = Router::new()
+            .route("/fallback.mkv", get(serve_mkv))
+            .with_state(server_state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        const PROBE_ID: &str = "org.example.cache-probe";
+        let temp = tempfile::tempdir()?;
+        let config_dir = temp.path().to_path_buf();
+        let probe_dir = config_dir.join(format!("plugins/{PROBE_ID}"));
+        tokio::fs::create_dir_all(probe_dir.join("binaries")).await?;
+        let probe_bin = probe_dir.join("binaries/plugin");
+        // Cache-backed external probe plugin:
+        // - sha1 == 1111... and fileSize == 4096 => cache hit (returns mp4 metadata)
+        // - sha1 == ffff... => non-miss auth error (MEDIA_PROBE_HTTP_403)
+        // - anything else => MEDIA_PROBE_CACHE_MISS (must trigger built-in range fallback)
+        tokio::fs::write(
+            &probe_bin,
+            "#!/bin/sh\n\
+             while IFS= read -r line; do\n\
+               id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\"\\([^\"]*\\)\".*/\\1/p')\n\
+               case \"$line\" in\n\
+                 *'\"method\":\"plugin.hello\"'*)\n\
+                   printf '{\"id\":\"%s\",\"result\":{\"protocolVersion\":2,\"pluginId\":\"org.example.cache-probe\",\"pluginVersion\":\"0.1.0\",\"capabilities\":[\"media.probe\"]}}\\n' \"$id\"\n\
+                   ;;\n\
+                 *'\"sha1\":\"1111111111111111111111111111111111111111\"'*'\"fileSize\":4096'*|*'\"fileSize\":4096'*'\"sha1\":\"1111111111111111111111111111111111111111\"'*)\n\
+                   printf '{\"id\":\"%s\",\"result\":{\"container\":\"mp4\",\"sourceSize\":4096,\"durationTicks\":1200000000,\"bitrate\":2000000,\"streams\":[{\"streamIndex\":0,\"streamType\":\"VIDEO\",\"codec\":\"hevc\",\"isDefault\":true,\"isForced\":false,\"details\":{\"width\":3840,\"height\":2160}}]}}\\n' \"$id\"\n\
+                   ;;\n\
+                 *'\"sha1\":\"ffffffffffffffffffffffffffffffffffffffff\"'*)\n\
+                   printf '{\"id\":\"%s\",\"error\":{\"code\":\"MEDIA_PROBE_HTTP_403\",\"message\":\"forbidden upstream\"}}\\n' \"$id\"\n\
+                   ;;\n\
+                 *)\n\
+                   printf '{\"id\":\"%s\",\"error\":{\"code\":\"MEDIA_PROBE_CACHE_MISS\",\"message\":\"not in cloud cache\"}}\\n' \"$id\"\n\
+                   ;;\n\
+               esac\n\
+             done\n",
+        )
+        .await?;
+        std::fs::set_permissions(&probe_bin, std::fs::Permissions::from_mode(0o700))?;
+        tokio::fs::write(
+            probe_dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&json!({
+                "formatVersion": 1,
+                "id": PROBE_ID,
+                "name": "Cache Probe",
+                "version": "0.1.0",
+                "apiVersion": 2,
+                "runtime": {"kind": "process", "entrypoint": "binaries/plugin"},
+                "type": "media_probe",
+                "category": "MEDIA",
+                "capabilities": ["media.probe"],
+                "configFields": [],
+                "permissions": {"network": [], "filesystem": []},
+                "files": []
+            }))?,
+        )
+        .await?;
+
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: config_dir.clone(),
+        };
+        let database = Database::connect(&config).await?;
+        let service = PluginService::new_without_login_background_worker_for_test(
+            database.clone(),
+            config_dir,
+        );
+        service.install(PROBE_ID).await?;
+
+        let target_url = format!("http://{addr}/fallback.mkv");
+
+        // 1) Cache hit: sha1 (uppercase + whitespace) & fileSize forwarded; HTTP fallback untouched.
+        let hit = service
+            .probe_media_with_hints(
+                &target_url,
+                true,
+                false,
+                10,
+                Some("Lux-Test-UA/1.0"),
+                Some("  1111111111111111111111111111111111111111  "),
+                Some(4096),
+            )
+            .await?;
+        assert_eq!(hit.media.container.as_deref(), Some("mp4"));
+        assert_eq!(hit.media.source_size, Some(4096));
+        assert_eq!(hit.media.duration_ticks, Some(1_200_000_000));
+        assert_eq!(server_state.hits.load(Ordering::SeqCst), 0);
+
+        // 2) Non-miss error must propagate without falling back to built-in range probe.
+        let err = service
+            .probe_media_with_hints(
+                &target_url,
+                true,
+                false,
+                10,
+                Some("Lux-Test-UA/1.0"),
+                Some("ffffffffffffffffffffffffffffffffffffffff"),
+                Some(4096),
+            )
+            .await
+            .expect_err("non-miss error should propagate");
+        assert!(
+            matches!(
+                err,
+                PluginServiceError::Runtime(PluginRuntimeError::Plugin { ref code, .. })
+                    if code == "MEDIA_PROBE_HTTP_403"
+            ),
+            "expected MEDIA_PROBE_HTTP_403, got {err:?}"
+        );
+        assert_eq!(server_state.hits.load(Ordering::SeqCst), 0);
+
+        // 3) Cache miss must fall back to built-in range probe and forward User-Agent.
+        let fallback = service
+            .probe_media_with_hints(
+                &target_url,
+                true,
+                false,
+                10,
+                Some("Lux-Fallback-UA/2.0"),
+                Some("2222222222222222222222222222222222222222"),
+                Some(9999),
+            )
+            .await?;
+        assert_eq!(fallback.media.container.as_deref(), Some("matroska"));
+        assert_eq!(fallback.media.source_size, Some(expected_mkv_len));
+        assert_eq!(fallback.media.duration_ticks, Some(600_000_000));
+        assert_eq!(fallback.media.streams.len(), 1);
+        assert_eq!(fallback.media.streams[0].codec.as_deref(), Some("h264"));
+        assert!(server_state.hits.load(Ordering::SeqCst) >= 1);
+        let seen_uas = server_state.seen_uas.lock().await.clone();
+        assert!(seen_uas.iter().any(|ua| ua == "Lux-Fallback-UA/2.0"));
+
+        server_task.abort();
+        Ok(())
+    }
+
+    #[test]
     fn validate_chapter_lookup_result_checks_partial_outcome_invariants() {
         use crate::application::{
             plugin_protocol::{
@@ -1222,12 +1541,18 @@ done
         assert!(service.has_available_danmaku().await?);
         assert_eq!(database.query_count(), 0);
 
-        // Direct on-disk config edit (bypassing `write_plugin_config`) is detected via metadata stamp.
+        // Direct on-disk config edit (bypassing `write_plugin_config`) is detected via metadata
+        // stamp once the bounded stat-avoidance TTL elapses.
         tokio::fs::write(
             config_dir.join(format!("plugin-config/{PLUGIN_ID}.json")),
             br#"{"providerBaseUrl":"","schedule":"0 6 * * *"}"#,
         )
         .await?;
+        service
+            .runtime_cache
+            .write()
+            .await
+            .expire_config_stat_ttl_for_test();
         assert!(!service.has_available_danmaku().await?);
         Ok(())
     }
@@ -1904,6 +2229,263 @@ for raw in sys.stdin:
             service
                 .load_plugin_icon("org.example.missing")
                 .await?
+                .is_none()
+        );
+
+        service.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn icon_cache_hit_skips_store_index_and_source_update_invalidates_store_cache()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempdir()?;
+        let config_dir = root.path().join("config");
+        tokio::fs::create_dir_all(&config_dir).await?;
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: config_dir.clone(),
+        };
+        let database = Database::connect(&config).await?;
+        let service =
+            PluginService::new_without_login_background_worker_for_test(database, config_dir);
+
+        // Pre-populate icon_cache without warming store_index_cache.
+        let cached_bytes = b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>".to_vec();
+        service.icon_cache.lock().await.insert(
+            "org.example.cached-remote".to_owned(),
+            super::CachedPluginIcon {
+                source_url: "https://example.invalid/icon.svg".to_owned(),
+                loaded_at: std::time::Instant::now(),
+                asset: super::PluginIconAsset {
+                    bytes: cached_bytes.clone(),
+                    content_type: "image/svg+xml",
+                },
+            },
+        );
+
+        let loaded = service
+            .load_plugin_icon("org.example.cached-remote")
+            .await?
+            .expect("cached remote icon should return without store fetch");
+        assert_eq!(loaded.bytes, cached_bytes);
+        assert!(
+            service.store_index_cache.read().await.is_none(),
+            "warm icon cache hit must not trigger store_index()"
+        );
+
+        // Populate store_index_cache and verify update_plugin_store_sources invalidates both caches.
+        *service.store_index_cache.write().await = Some((
+            std::time::Instant::now(),
+            std::sync::Arc::new(crate::application::plugin_store::PluginStoreIndex {
+                format_version: 1,
+                hexgate_registry: None,
+                plugins: Vec::new(),
+            }),
+        ));
+        service
+            .update_plugin_store_sources(&["https://example.com/lux/index.json".to_owned()])
+            .await?;
+        assert!(service.store_index_cache.read().await.is_none());
+        assert!(service.icon_cache.lock().await.is_empty());
+
+        service.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn init_discovers_catalog_asynchronously_and_login_background_cache_avoids_repeat_queries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempdir()?;
+        let config_dir = root.path().join("config");
+        let plugin_id = "org.lux.login-background-cached";
+        let plugin_dir = config_dir.join(format!("plugins/{plugin_id}"));
+        tokio::fs::create_dir_all(plugin_dir.join("binaries")).await?;
+        tokio::fs::write(plugin_dir.join("binaries/plugin"), b"#!/bin/sh\n").await?;
+        tokio::fs::write(
+            plugin_dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&json!({
+                "formatVersion": 1,
+                "id": plugin_id,
+                "name": "Login Background Cached Test",
+                "version": "1.0.0",
+                "apiVersion": 1,
+                "runtime": {"kind": "process", "entrypoint": "binaries/plugin"},
+                "type": "login_background",
+                "category": "UTILITY",
+                "capabilities": ["login_background.get"],
+                "permissions": {
+                    "network": ["images.example.com"],
+                    "imageHosts": ["images.example.com"],
+                    "filesystem": []
+                },
+                "files": []
+            }))?,
+        )
+        .await?;
+
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: config_dir.clone(),
+        };
+        let database = Database::connect(&config).await?;
+        // Verify async init discovers the plugin catalog cleanly.
+        let async_service = PluginService::init(database.clone(), config_dir.clone()).await?;
+        assert!(
+            async_service
+                .catalog_snapshot()
+                .await
+                .get(plugin_id)
+                .is_some()
+        );
+        async_service.shutdown().await;
+
+        let service = PluginService::new_without_login_background_worker_for_test(
+            database.clone(),
+            config_dir,
+        );
+        service.install(plugin_id).await?;
+        sqlx::query(
+            "INSERT INTO server_settings (key, value) VALUES ('login_background_source', ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(format!("PLUGIN:{plugin_id}"))
+        .execute(database.pool())
+        .await?;
+        let now = crate::clock::unix_timestamp();
+        let payload = serde_json::to_string(&json!({
+            "contentKind": "HERO_IMAGE",
+            "sourceName": "Cached Test",
+            "items": [{"imageUrl": "https://images.example.com/bg.jpg"}]
+        }))?;
+        database
+            .upsert_login_background_plugin_cache(plugin_id, &payload, now)
+            .await?;
+
+        // First call populates the in-memory login background result cache.
+        let first = service
+            .cached_login_background_result(plugin_id)
+            .await?
+            .expect("cached login background result");
+        assert_eq!(first.source_name, "Cached Test");
+
+        // Second call must hit in-memory caches with zero DB queries.
+        database.reset_query_count();
+        let second = service
+            .cached_login_background_result(plugin_id)
+            .await?
+            .expect("warm cached login background result");
+        assert_eq!(second.source_name, "Cached Test");
+        assert_eq!(
+            database.query_count(),
+            0,
+            "warm cached_login_background_result must execute zero SQL queries"
+        );
+
+        // Clearing cache invalidates the in-memory entry immediately.
+        service.clear_login_background_cache(plugin_id).await;
+        assert!(
+            service
+                .cached_login_background_result(plugin_id)
+                .await?
+                .is_none()
+        );
+
+        service.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bundled_install_and_uninstall_preserve_untouched_plugin_extractions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Write as _;
+        use zip::write::SimpleFileOptions;
+
+        let root = tempdir()?;
+        let config_dir = root.path().join("config");
+        let plugins_dir = config_dir.join("plugins");
+        let bundled_dir = root.path().join("bundled");
+        tokio::fs::create_dir_all(&plugins_dir).await?;
+        tokio::fs::create_dir_all(&bundled_dir).await?;
+
+        let write_zip = |archive_path: &std::path::Path, id: &str, version: &str| {
+            let file = std::fs::File::create(archive_path).expect("create zip");
+            let mut zip = zip::ZipWriter::new(file);
+            let manifest = serde_json::to_vec(&json!({
+                "formatVersion": 1,
+                "id": id,
+                "name": id,
+                "version": version,
+                "apiVersion": 1,
+                "runtime": {"kind": "process", "entrypoint": "binaries/plugin"},
+                "type": "metadata",
+                "category": "SCRAPER",
+                "capabilities": ["metadata.search"],
+                "permissions": {"network": [], "filesystem": []},
+                "files": []
+            }))
+            .expect("manifest");
+            zip.start_file("manifest.json", SimpleFileOptions::default())
+                .expect("start manifest");
+            zip.write_all(&manifest).expect("write manifest");
+            zip.start_file("binaries/plugin", SimpleFileOptions::default())
+                .expect("start bin");
+            zip.write_all(b"#!/bin/sh\n").expect("write bin");
+            zip.finish().expect("finish zip");
+        };
+
+        write_zip(
+            &plugins_dir.join("org.example.untouched-1.0.0.zip"),
+            "org.example.untouched",
+            "1.0.0",
+        );
+        write_zip(
+            &bundled_dir.join("org.example.bundled-2.0.0.zip"),
+            "org.example.bundled",
+            "2.0.0",
+        );
+
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: config_dir.clone(),
+        };
+        let database = Database::connect(&config).await?;
+        let service = PluginService::new_without_login_background_worker_for_test(
+            database.clone(),
+            config_dir,
+        )
+        .with_bundled_plugins_dir(bundled_dir);
+
+        let untouched_sentinel = plugins_dir.join(".extracted/org.example.untouched-1.0.0/.keep");
+        tokio::fs::write(&untouched_sentinel, b"untouched").await?;
+
+        assert!(
+            service
+                .install_bundled_plugin("org.example.bundled")
+                .await?
+        );
+        assert!(
+            untouched_sentinel.is_file(),
+            "installing a bundled plugin must not wipe untouched plugins' .extracted directories"
+        );
+        assert!(
+            service
+                .catalog_snapshot()
+                .await
+                .get("org.example.bundled")
+                .is_some()
+        );
+
+        service.uninstall("org.example.bundled").await?;
+        assert!(
+            untouched_sentinel.is_file(),
+            "uninstalling a plugin must not wipe untouched plugins' .extracted directories"
+        );
+        assert!(
+            service
+                .catalog_snapshot()
+                .await
+                .get("org.example.bundled")
                 .is_none()
         );
 

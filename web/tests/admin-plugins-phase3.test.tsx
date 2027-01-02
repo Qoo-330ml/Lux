@@ -85,7 +85,7 @@ function mountCard(
 }
 
 describe("PluginCard Phase 3 permission approval & diagnostics UI", () => {
-  it("opens Host API permission review modal before enabling and submits approveHostApi after acknowledgement", () => {
+  it("opens Host API permission review modal before enabling and submits approveHostApi after acknowledgement", async () => {
     const onToggleEnabled = vi.fn();
     const { container } = mountCard(makeV2Plugin(), onToggleEnabled);
 
@@ -99,8 +99,11 @@ describe("PluginCard Phase 3 permission approval & diagnostics UI", () => {
     expect(onToggleEnabled).not.toHaveBeenCalled();
 
     expect(container.querySelector('[role="alertdialog"]')).toBeNull();
-    const dialog = document.querySelector('[role="alertdialog"]');
-    expect(dialog).not.toBeNull();
+    let dialog: Element | null = null;
+    await vi.waitFor(() => {
+      dialog = document.querySelector('[role="alertdialog"]');
+      expect(dialog).not.toBeNull();
+    });
     expect(dialog?.textContent).toContain("playback.write");
     expect(dialog?.textContent).toContain("api.trakt.tv");
     expect(dialog?.textContent).toContain("PLAYBACK_STOPPED");
@@ -168,12 +171,13 @@ describe("PluginCard Phase 3 permission approval & diagnostics UI", () => {
     await act(async () => {
       logsButton?.click();
     });
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 20));
+    let dialog: Element | null = null;
+    await vi.waitFor(() => {
+      dialog = document.querySelector('[role="dialog"]');
+      expect(dialog?.textContent).toContain("synced 12 items");
     });
 
     expect(container.querySelector('[role="dialog"]')).toBeNull();
-    const dialog = document.querySelector('[role="dialog"]');
     expect(dialog).not.toBeNull();
     expect(dialog?.textContent).toContain("synced 12 items");
     expect(dialog?.textContent).toContain("进程运行中");
@@ -373,7 +377,7 @@ describe("PluginCard Phase 3 permission approval & diagnostics UI", () => {
     expect(metadataRead.label).toContain("元数据");
   });
 
-  it("shows generic workbench button only for installed and enabled ui.panel plugins and opens iframe modal", () => {
+  it("shows generic workbench button only for installed and enabled ui.panel plugins and opens iframe modal", async () => {
     const uiPlugin = makeV2Plugin({
       id: "org.example.workbench",
       name: "Media Organizer",
@@ -402,8 +406,11 @@ describe("PluginCard Phase 3 permission approval & diagnostics UI", () => {
     });
     expect(document.body.style.overflow).toBe("hidden");
 
-    const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
-    expect(dialog).not.toBeNull();
+    let dialog: HTMLElement | null = null;
+    await vi.waitFor(() => {
+      dialog = document.querySelector<HTMLElement>('[role="dialog"]');
+      expect(dialog).not.toBeNull();
+    });
     expect(dialog?.textContent).toContain("整理工作台");
     const iframe = dialog?.querySelector<HTMLIFrameElement>("iframe");
     expect(iframe).not.toBeNull();

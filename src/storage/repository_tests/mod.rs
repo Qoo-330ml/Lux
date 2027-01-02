@@ -39,6 +39,7 @@ mod catalog_and_search;
 mod fixtures;
 mod jobs_and_outbox;
 mod metadata_and_nfo;
+mod perf_audit_wave2_tests;
 mod playback_and_media;
 mod query_budget_catalog;
 mod query_budget_jobs;
@@ -244,6 +245,7 @@ fn metadata_job_page_database(pool: AnyPool) -> Database {
             RecommendationRatingMedianCache::default(),
         )),
         dashboard_stats_cache: Arc::new(AsyncMutex::new(None)),
+        hexgate_library_stats_cache: Arc::new(AsyncMutex::new(None)),
         write_probe: Arc::new(AsyncMutex::new(None)),
         filesystem_path_templates: Arc::new(SqlTemplateCache::default()),
         access_changes: Arc::new(AccessChangeEpochs::default()),

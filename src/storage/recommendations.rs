@@ -50,7 +50,7 @@ impl Database {
                  WHERE cache_key = ?",
             )
             .bind(&persistent_key)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.read_pool())
             .await
             .map_err(self.sqlx_err())?
         {
@@ -93,7 +93,7 @@ impl Database {
             statement = statement.bind(library_id);
         }
         let median = statement
-            .fetch_one(&self.pool)
+            .fetch_one(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
         let calculated_at = current_unix_timestamp();
@@ -137,7 +137,7 @@ impl Database {
                  FROM recommendation_stats_state
                  WHERE id = 1",
             )
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
         if stored_batch_key == Some(batch_key) {
@@ -150,6 +150,7 @@ impl Database {
         .await;
         let now = current_unix_timestamp();
         let batch_key = recommendation_batch_key_at(now);
+        // Keep on `&self.pool` under `_refresh_guard` for strict read-after-write consistency.
         let state = self
             .query_as::<(i64, Option<String>, i64)>(
                 "SELECT batch_key, source_fingerprint, refreshed_at
@@ -202,7 +203,7 @@ impl Database {
             .query_as(RECOMMENDATION_STATS_FINGERPRINT_QUERY)
             .bind(window_start)
             .bind(window_start)
-            .fetch_one(&self.pool)
+            .fetch_one(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
         Ok(format!(
@@ -315,7 +316,7 @@ impl Database {
             .bind(user_id)
             .bind(library_scope_key)
             .bind(batch_key)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.read_pool())
             .await
             .map_err(self.sqlx_err())?
         else {
@@ -348,7 +349,7 @@ impl Database {
             .bind(library_scope_key)
             .bind(min_batch_key)
             .bind(before_batch_key)
-            .fetch_all(&self.pool)
+            .fetch_all(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
         let mut batches = Vec::with_capacity(rows.len());

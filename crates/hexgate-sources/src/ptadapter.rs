@@ -496,7 +496,6 @@ pub struct SandboxHttpClient {
     network_set: HashSet<String>,
     cred_set: HashSet<String>,
     allow_http_local_ports: bool,
-    timeout: Duration,
     has_custom_client: bool,
     req_count: AtomicU32,
     http: reqwest::Client,
@@ -554,13 +553,71 @@ fn is_disallowed_ssrf_url(url: &reqwest::Url) -> bool {
     false
 }
 
+#[derive(Debug)]
+struct SsrfDnsBlockedError(String);
+
+impl std::fmt::Display for SsrfDnsBlockedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SsrfDnsBlockedError {}
+
+/// Custom `reqwest::dns::Resolve` that validates every resolved IP against SSRF rules
+/// directly inside the connector so `SandboxHttpClient` reuses one pooled `reqwest::Client`
+/// across requests and redirects without DNS-rebinding TOCTOU gaps.
+struct SsrfSafeDnsResolver;
+
+impl reqwest::dns::Resolve for SsrfSafeDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let resolved = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
+            let addrs: Vec<std::net::SocketAddr> = resolved.collect();
+            if addrs.is_empty() {
+                let err: Box<dyn std::error::Error + Send + Sync> = Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("DNS lookup returned no addresses for {host:?}"),
+                ));
+                return Err(err);
+            }
+            if addrs.iter().any(|addr| is_disallowed_ssrf_ip(addr.ip())) {
+                let err: Box<dyn std::error::Error + Send + Sync> = Box::new(SsrfDnsBlockedError(
+                    format!("host {host:?} resolved to a disallowed private or local address"),
+                ));
+                return Err(err);
+            }
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+fn find_ssrf_dns_blocked_error<'a>(err: &'a (dyn std::error::Error + 'static)) -> Option<&'a str> {
+    let mut current: Option<&'a (dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = current {
+        if let Some(blocked) = e.downcast_ref::<SsrfDnsBlockedError>() {
+            return Some(blocked.0.as_str());
+        }
+        current = e.source();
+    }
+    None
+}
+
 impl SandboxHttpClient {
     pub fn new(pkg: &AdapterPackage, opts: &RuntimeOptions) -> Result<Self> {
         let timeout = effective_exec_timeout(opts.timeout);
         // Disable automatic redirects so every hop is manually validated and stripped on cross-domain.
-        let http = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(timeout)
+            .timeout(timeout);
+        if !opts.allow_http_local_ports {
+            builder = builder.dns_resolver(Arc::new(SsrfSafeDnsResolver));
+        }
+        let http = builder
             .build()
             .map_err(|e| HexError::Network(e.to_string()))?;
 
@@ -621,7 +678,6 @@ impl SandboxHttpClient {
             network_set,
             cred_set,
             allow_http_local_ports: opts.allow_http_local_ports,
-            timeout: effective_exec_timeout(opts.timeout),
             has_custom_client,
             req_count: AtomicU32::new(0),
             http,
@@ -833,7 +889,10 @@ impl SandboxHttpClient {
                 return Err(HexError::Other("execution timeout or cancelled".into()));
             }
             self.validate_target_url(&cur_url)?;
-            let pinned_client = if !self.allow_http_local_ports {
+            // For caller-supplied custom clients (which don't carry `SsrfSafeDnsResolver`),
+            // keep explicit pre-connect DNS validation; for default clients, `self.http`
+            // enforces SSRF validation directly during DNS resolution inside the connector.
+            if !self.allow_http_local_ports && self.has_custom_client {
                 let raw_host = cur_url.host_str().unwrap_or("");
                 let lookup_host_str = raw_host
                     .trim()
@@ -870,32 +929,26 @@ impl SandboxHttpClient {
                         "host {raw_host:?} resolved to a disallowed private or local address"
                     )));
                 }
-                if !self.has_custom_client {
-                    Some(
-                        reqwest::Client::builder()
-                            .redirect(reqwest::redirect::Policy::none())
-                            .timeout(self.timeout)
-                            .resolve_to_addrs(lookup_host_str, &addrs)
-                            .build()
-                            .map_err(|e| HexError::Network(e.to_string()))?,
-                    )
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            let client_ref = pinned_client.as_ref().unwrap_or(&self.http);
+            }
             let headers = self.build_headers_for_url(&cur_url, extra_headers, auth_mode)?;
             let req_method = reqwest::Method::from_bytes(cur_method.as_bytes()).map_err(|_| {
                 HexError::InvalidInput(format!("invalid HTTP method: {cur_method}"))
             })?;
-            let mut req = client_ref
+            let mut req = self
+                .http
                 .request(req_method, cur_url.clone())
                 .headers(headers);
             if let Some(ref b) = cur_body {
                 req = req.body(b.clone());
             }
+
+            let map_send_err = |e: reqwest::Error| {
+                if let Some(msg) = find_ssrf_dns_blocked_error(&e) {
+                    HexError::RiskBlocked(msg.to_owned())
+                } else {
+                    HexError::Network(format!("HTTP request failed: {}", e.without_url()))
+                }
+            };
 
             let send_fut = req.send();
             let mut resp = if let Some(dl) = deadline {
@@ -906,13 +959,9 @@ impl SandboxHttpClient {
                 tokio::time::timeout(rem, send_fut)
                     .await
                     .map_err(|_| HexError::Other("execution timeout or cancelled".into()))?
-                    .map_err(|e| {
-                        HexError::Network(format!("HTTP request failed: {}", e.without_url()))
-                    })?
+                    .map_err(map_send_err)?
             } else {
-                send_fut.await.map_err(|e| {
-                    HexError::Network(format!("HTTP request failed: {}", e.without_url()))
-                })?
+                send_fut.await.map_err(map_send_err)?
             };
 
             let status = resp.status();

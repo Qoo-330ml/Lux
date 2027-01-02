@@ -12,14 +12,14 @@ impl QueryCredential {
         self.value = Some(value);
     }
 
-    fn selected(&self) -> Option<Result<String, StatusCode>> {
+    fn selected(&self) -> Option<Result<std::borrow::Cow<'_, str>, StatusCode>> {
         if self.repeated {
             return Some(Err(StatusCode::UNAUTHORIZED));
         }
         self.value
-            .as_ref()
+            .as_deref()
             .filter(|value| !value.is_empty())
-            .map(|value| Ok(value.clone()))
+            .map(|value| Ok(std::borrow::Cow::Borrowed(value)))
     }
 }
 
@@ -93,65 +93,117 @@ impl<'a> QueryCredentials<'a> {
         credentials
     }
 
-    fn select_from_headers(headers: &HeaderMap) -> Result<Option<String>, StatusCode> {
-        Self::default().select(headers)
-    }
-
-    fn select(&self, headers: &HeaderMap) -> Result<Option<String>, StatusCode> {
-        let header = |name: &str, parse: fn(&str) -> Option<String>| {
+    fn select_from_headers<'b>(
+        headers: &'b HeaderMap,
+    ) -> Result<Option<std::borrow::Cow<'b, str>>, StatusCode> {
+        let header = |name: &str, parse: fn(&str) -> Option<&str>| {
             headers
                 .get(name)
                 .and_then(|value| value.to_str().ok())
                 .and_then(parse)
-                .map(Ok)
+                .map(|value| Ok(std::borrow::Cow::Borrowed(value)))
+        };
+        header("X-Emby-Token", emby_token_header_value_str)
+            .or_else(|| header("X-Emby-Authorization", emby_authorization_token_str))
+            .or_else(|| header("Authorization", emby_authorization_token_str))
+            .or_else(|| header("X-MediaBrowser-Token", emby_token_header_value_str))
+            .or_else(|| header("X-Lux-Api-Key", emby_token_header_value_str))
+            .or_else(|| header("X-Emby-Authentication", emby_authorization_token_str))
+            .or_else(|| header("Authorization", emby_token_header_value_str))
+            .transpose()
+    }
+
+    fn select<'b>(
+        &'b self,
+        headers: &'b HeaderMap,
+    ) -> Result<Option<std::borrow::Cow<'b, str>>, StatusCode> {
+        let header = |name: &str, parse: fn(&str) -> Option<&str>| {
+            headers
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .and_then(parse)
+                .map(|value| Ok(std::borrow::Cow::Borrowed(value)))
         };
         // Measured against official Emby 4.10.1.0. Select before validating: an
         // invalid higher-priority credential must never fall back to a valid lower one.
-        header("X-Emby-Token", emby_token_header_value)
+        header("X-Emby-Token", emby_token_header_value_str)
             .or_else(|| self.emby.selected())
-            .or_else(|| header("X-Emby-Authorization", emby_authorization_token))
-            .or_else(|| header("Authorization", emby_authorization_token))
-            .or_else(|| header("X-MediaBrowser-Token", emby_token_header_value))
+            .or_else(|| header("X-Emby-Authorization", emby_authorization_token_str))
+            .or_else(|| header("Authorization", emby_authorization_token_str))
+            .or_else(|| header("X-MediaBrowser-Token", emby_token_header_value_str))
             .or_else(|| self.api_key.selected())
             // Retain existing Lux extensions only when standard sources are empty.
-            .or_else(|| header("X-Lux-Api-Key", emby_token_header_value))
-            .or_else(|| header("X-Emby-Authentication", emby_authorization_token))
-            .or_else(|| header("Authorization", emby_token_header_value))
+            .or_else(|| header("X-Lux-Api-Key", emby_token_header_value_str))
+            .or_else(|| header("X-Emby-Authentication", emby_authorization_token_str))
+            .or_else(|| header("Authorization", emby_token_header_value_str))
             .or_else(|| self.legacy_api_key.selected())
             .or_else(|| self.legacy_media_browser.selected())
             .transpose()
     }
 }
 
+fn emby_authorization_token_str(value: &str) -> Option<&str> {
+    let parameters = value
+        .split_once(' ')
+        .map_or(value, |(_, parameters)| parameters);
+    parameters.split(',').find_map(|part| {
+        let (key, value) = part.trim().split_once('=')?;
+        if !key.trim().eq_ignore_ascii_case("Token") {
+            return None;
+        }
+        let token = value.trim().trim_matches('"');
+        (!token.is_empty()).then_some(token)
+    })
+}
+
+fn emby_token_header_value_str(value: &str) -> Option<&str> {
+    let value = value.trim();
+    if let Some(token) = value.strip_prefix("Bearer ") {
+        return (!token.is_empty()).then_some(token);
+    }
+    emby_authorization_token_str(value).or_else(|| (!value.is_empty()).then_some(value))
+}
+
 pub(super) async fn normalize_credentials(mut request: Request<Body>, next: Next) -> Response {
     request.headers_mut().remove(NORMALIZED_CREDENTIAL_HEADER);
-    let (token, stripped_remaining) = match request.uri().query() {
+    let (header_value, stripped_remaining) = match request.uri().query() {
         None => match QueryCredentials::select_from_headers(request.headers()) {
-            Ok(token) => (token, None),
+            Ok(Some(token)) => {
+                if crate::auth::emby::is_playback_token(&token)
+                    && !playback_token_may_call(&token, request.uri().path())
+                {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                let Ok(value) = HeaderValue::from_str(&token) else {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                };
+                (Some(value), None)
+            }
+            Ok(None) => (None, None),
             Err(status) => return status.into_response(),
         },
         Some(raw_query) => {
             let query = QueryCredentials::parse(raw_query);
-            let token = match query.select(request.headers()) {
-                Ok(token) => token,
+            let value = match query.select(request.headers()) {
+                Ok(Some(token)) => {
+                    if crate::auth::emby::is_playback_token(&token)
+                        && !playback_token_may_call(&token, request.uri().path())
+                    {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    let Ok(value) = HeaderValue::from_str(&token) else {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    };
+                    Some(value)
+                }
+                Ok(None) => None,
                 Err(status) => return status.into_response(),
             };
             let stripped_remaining = query.stripped_any.then(|| query.remaining.into_owned());
-            (token, stripped_remaining)
+            (value, stripped_remaining)
         }
     };
-    if let Some(token) = token {
-        // A playback-only token can appear in a media URL, which ends up in browser history and
-        // proxy logs. It therefore resolves only on the playback allow-list, and only after every
-        // route-level transformation (mounting, case folding) has settled.
-        if crate::auth::emby::is_playback_token(&token)
-            && !playback_token_may_call(&token, request.uri().path())
-        {
-            return StatusCode::UNAUTHORIZED.into_response();
-        }
-        let Ok(value) = HeaderValue::from_str(&token) else {
-            return StatusCode::UNAUTHORIZED.into_response();
-        };
+    if let Some(value) = header_value {
         request
             .headers_mut()
             .insert(NORMALIZED_CREDENTIAL_HEADER, value);
@@ -208,17 +260,25 @@ fn playback_allow_listed_item(path: &str) -> Option<Option<&str>> {
     if relative.is_empty() {
         return None;
     }
-    let segments: Vec<&str> = relative.split('/').collect();
+    let mut segments = [""; 4];
+    let mut len = 0usize;
+    for segment in relative.split('/') {
+        if len == segments.len() {
+            return None;
+        }
+        segments[len] = segment;
+        len += 1;
+    }
     // Emby clients and proxies are not consistent about casing, and the router normalises static
     // segments case-insensitively. Match the same way so the allow-list never disagrees with the
     // route the request will actually reach.
-    if let [head, leaf] = segments.as_slice()
+    if let [head, leaf] = &segments[..len]
         && head.eq_ignore_ascii_case("auth")
         && leaf.eq_ignore_ascii_case("keys")
     {
         return Some(None);
     }
-    match segments.as_slice() {
+    match &segments[..len] {
         [head, item, rest @ ..]
             if head.eq_ignore_ascii_case("videos")
                 && !item.is_empty()
@@ -280,7 +340,12 @@ mod tests {
         let query = QueryCredentials::parse(
             "Fields=Path%2CMediaSources&%58-Emby-Token=user&MediaSourceId=first&api_key=proxy&MediaSourceId=second&opaque=a%2Bb+%26%3D",
         );
-        assert_eq!(query.select(&HeaderMap::new()), Ok(Some("user".to_owned())));
+        assert_eq!(
+            query
+                .select(&HeaderMap::new())
+                .map(|v| v.map(std::borrow::Cow::into_owned)),
+            Ok(Some("user".to_owned()))
+        );
         assert_eq!(
             query.remaining,
             "Fields=Path%2CMediaSources&MediaSourceId=first&MediaSourceId=second&opaque=a%2Bb+%26%3D"
@@ -291,7 +356,9 @@ mod tests {
     fn selected_query_credential_is_opaque_and_not_a_header_authorization_value() {
         let query = QueryCredentials::parse("api_key=Bearer+user");
         assert_eq!(
-            query.select(&HeaderMap::new()),
+            query
+                .select(&HeaderMap::new())
+                .map(|v| v.map(std::borrow::Cow::into_owned)),
             Ok(Some("Bearer user".to_owned()))
         );
     }
@@ -305,7 +372,12 @@ mod tests {
         );
         let mut headers = HeaderMap::new();
         headers.insert("X-Emby-Token", HeaderValue::from_static("header"));
-        assert_eq!(query.select(&headers), Ok(Some("header".to_owned())));
+        assert_eq!(
+            query
+                .select(&headers)
+                .map(|v| v.map(std::borrow::Cow::into_owned)),
+            Ok(Some("header".to_owned()))
+        );
     }
 
     #[test]

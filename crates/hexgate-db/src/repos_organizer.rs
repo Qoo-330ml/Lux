@@ -2399,6 +2399,219 @@ impl Store {
             .map_err(db_err)
         }
     }
+
+    /// Commit organizer results (remote_file_cache move sync, `organizer_records` insert,
+    /// `organizer_record_metas` upsert, and optional `download_episode_plans` status upsert)
+    /// in chunked `BEGIN IMMEDIATE` transactions (200 items per transaction).
+    /// Returns the inserted `organizer_records.id` for each item in input order.
+    pub async fn commit_organizer_results_batch(
+        &self,
+        items: &[OrganizerResultCommitItem],
+    ) -> Result<Vec<i64>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        const CHUNK_SIZE: usize = 200;
+        let mut all_ids = Vec::with_capacity(items.len());
+        let now = now_iso();
+
+        for chunk in items.chunks(CHUNK_SIZE) {
+            let chunk_ids = with_busy_retry(|| {
+                let now = now.clone();
+                async move {
+                    let mut tx = self.begin_immediate().await?;
+                    let mut ids = Vec::with_capacity(chunk.len());
+                    for item in chunk {
+                        if let Some((driver_name, old_path)) = &item.remote_file_delete {
+                            let driver = driver_name.trim();
+                            let old = old_path.trim();
+                            if !old.is_empty() {
+                                if driver.is_empty() {
+                                    sqlx::query("DELETE FROM remote_file_cache WHERE path = ?")
+                                        .bind(old)
+                                        .execute(&mut *tx)
+                                        .await
+                                        .map_err(db_err)?;
+                                } else {
+                                    sqlx::query(
+                                        "DELETE FROM remote_file_cache WHERE driver_name = ? AND path = ?",
+                                    )
+                                    .bind(driver)
+                                    .bind(old)
+                                    .execute(&mut *tx)
+                                    .await
+                                    .map_err(db_err)?;
+                                }
+                            }
+                        }
+
+                        if let Some(rf) = &item.remote_file_upsert {
+                            sqlx::query(
+                                r#"INSERT INTO remote_file_cache
+                                   (driver_name, parent_path, path, file_id, parent_id, name, is_dir, size, modified_at, pick_code, sha1, updated_at)
+                                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                   ON CONFLICT(driver_name, path) DO UPDATE SET
+                                     parent_path = excluded.parent_path,
+                                     file_id = excluded.file_id,
+                                     parent_id = excluded.parent_id,
+                                     name = excluded.name,
+                                     is_dir = excluded.is_dir,
+                                     size = excluded.size,
+                                     modified_at = excluded.modified_at,
+                                     pick_code = excluded.pick_code,
+                                     sha1 = excluded.sha1,
+                                     updated_at = excluded.updated_at"#,
+                            )
+                            .bind(&rf.driver_name)
+                            .bind(&rf.parent_path)
+                            .bind(&rf.path)
+                            .bind(&rf.file_id)
+                            .bind(&rf.parent_id)
+                            .bind(&rf.name)
+                            .bind(rf.is_dir)
+                            .bind(rf.size)
+                            .bind(rf.modified_at)
+                            .bind(&rf.pick_code)
+                            .bind(&rf.sha1)
+                            .bind(&now)
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(db_err)?;
+                        }
+
+                        let row = &item.record;
+                        let res = sqlx::query(
+                            r#"INSERT INTO organizer_records
+                               (pipeline_job_id, task_index, task_name, media_type, status, original_name,
+                                original_path, current_path, remote_file_id, pick_code, sha1, file_size,
+                                target_name, target_path, tmdb_id, tmdb_title, tmdb_year, season, episode,
+                                quality, source, video_codec, message, manual_override, created_at, updated_at)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+                        )
+                        .bind(row.pipeline_job_id)
+                        .bind(row.task_index)
+                        .bind(&row.task_name)
+                        .bind(&row.media_type)
+                        .bind(&row.status)
+                        .bind(&row.original_name)
+                        .bind(&row.original_path)
+                        .bind(&row.current_path)
+                        .bind(&row.remote_file_id)
+                        .bind(&row.pick_code)
+                        .bind(&row.sha1)
+                        .bind(row.file_size)
+                        .bind(&row.target_name)
+                        .bind(&row.target_path)
+                        .bind(row.tmdb_id)
+                        .bind(&row.tmdb_title)
+                        .bind(row.tmdb_year)
+                        .bind(row.season)
+                        .bind(row.episode)
+                        .bind(&row.quality)
+                        .bind(&row.source)
+                        .bind(&row.video_codec)
+                        .bind(&row.message)
+                        .bind(row.manual_override)
+                        .bind(&now)
+                        .bind(&now)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(db_err)?;
+                        let rec_id = res.last_insert_rowid();
+                        ids.push(rec_id);
+
+                        if rec_id > 0 {
+                            sqlx::query(
+                                r#"INSERT INTO organizer_record_metas
+                                   (record_id, identity_confidence, review_reason, ambiguous_count, created_at, updated_at)
+                                   VALUES (?, ?, ?, ?, ?, ?)
+                                   ON CONFLICT(record_id) DO UPDATE SET
+                                     identity_confidence = excluded.identity_confidence,
+                                     review_reason = excluded.review_reason,
+                                     ambiguous_count = excluded.ambiguous_count,
+                                     updated_at = excluded.updated_at"#,
+                            )
+                            .bind(rec_id)
+                            .bind(&item.confidence)
+                            .bind(&item.review_reason)
+                            .bind(item.ambiguous_count)
+                            .bind(&now)
+                            .bind(&now)
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(db_err)?;
+                        }
+
+                        if let Some(plan) = &item.episode_plan_upsert {
+                            sqlx::query(
+                                r#"INSERT INTO download_episode_plans
+                                   (plan_key, subscription_id, attempt_id, pipeline_job_id, organizer_record_id,
+                                    tmdb_id, media_type, media_title, file_index, file_path, file_size,
+                                    source_season, source_episode, library_season, library_episode,
+                                    canonical_season, canonical_episode, selected, organize_status, target_path,
+                                    split_package_detected, split_package_reason, note, created_at, updated_at)
+                                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                   ON CONFLICT(plan_key, file_path) DO UPDATE SET
+                                     library_season = excluded.library_season,
+                                     library_episode = excluded.library_episode,
+                                     selected = excluded.selected,
+                                     organize_status = excluded.organize_status,
+                                     target_path = excluded.target_path,
+                                     note = excluded.note,
+                                     updated_at = excluded.updated_at"#,
+                            )
+                            .bind(&plan.plan_key)
+                            .bind(plan.subscription_id)
+                            .bind(plan.attempt_id)
+                            .bind(plan.pipeline_job_id)
+                            .bind(plan.organizer_record_id)
+                            .bind(plan.tmdb_id)
+                            .bind(&plan.media_type)
+                            .bind(&plan.media_title)
+                            .bind(plan.file_index)
+                            .bind(&plan.file_path)
+                            .bind(plan.file_size)
+                            .bind(plan.source_season)
+                            .bind(plan.source_episode)
+                            .bind(plan.library_season)
+                            .bind(plan.library_episode)
+                            .bind(plan.canonical_season)
+                            .bind(plan.canonical_episode)
+                            .bind(plan.selected)
+                            .bind(&plan.organize_status)
+                            .bind(&plan.target_path)
+                            .bind(plan.split_package_detected)
+                            .bind(&plan.split_package_reason)
+                            .bind(&plan.note)
+                            .bind(&now)
+                            .bind(&now)
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(db_err)?;
+                        }
+                    }
+                    tx.commit().await.map_err(db_err)?;
+                    Ok(ids)
+                }
+            })
+            .await?;
+            all_ids.extend(chunk_ids);
+        }
+
+        Ok(all_ids)
+    }
+}
+
+/// Input item for [`Store::commit_organizer_results_batch`].
+#[derive(Debug, Clone)]
+pub struct OrganizerResultCommitItem {
+    pub record: OrganizerRecordRow,
+    pub confidence: String,
+    pub review_reason: String,
+    pub ambiguous_count: i64,
+    pub remote_file_delete: Option<(String, String)>,
+    pub remote_file_upsert: Option<RemoteFileCacheRow>,
+    pub episode_plan_upsert: Option<DownloadEpisodePlanRow>,
 }
 
 #[cfg(test)]

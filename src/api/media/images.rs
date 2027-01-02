@@ -1,24 +1,117 @@
+use std::sync::{Mutex, OnceLock};
+
 use super::*;
 
-async fn serve_lux_virtual_image(
+const VIRTUAL_IMAGE_CACHE_CONTROL: &str = "private, max-age=86400, immutable";
+const VIRTUAL_IMAGE_TAG_CACHE_CAPACITY: usize = 1_024;
+const VIRTUAL_IMAGE_TAG_CACHE_TTL: Duration = Duration::from_secs(300);
+
+type VirtualImageTagCacheKey = (String, String, i64);
+
+fn virtual_image_tag_cache() -> &'static Mutex<HashMap<VirtualImageTagCacheKey, (String, Instant)>>
+{
+    static CACHE: OnceLock<Mutex<HashMap<VirtualImageTagCacheKey, (String, Instant)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn virtual_image_tag_cache_key(
+    vid: crate::application::virtual_catalog::VirtualItemId,
+    image_type: &str,
+    image_index: i64,
+) -> VirtualImageTagCacheKey {
+    (
+        vid.to_emby_id(),
+        image_type.trim().to_ascii_lowercase(),
+        image_index,
+    )
+}
+
+fn cached_virtual_image_tag(
+    vid: crate::application::virtual_catalog::VirtualItemId,
+    image_type: &str,
+    image_index: i64,
+) -> Option<String> {
+    let key = virtual_image_tag_cache_key(vid, image_type, image_index);
+    let now = Instant::now();
+    let cache = virtual_image_tag_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (tag, stored_at) = cache.get(&key)?;
+    (now.saturating_duration_since(*stored_at) < VIRTUAL_IMAGE_TAG_CACHE_TTL).then(|| tag.clone())
+}
+
+fn remember_virtual_image_tag(
+    vid: crate::application::virtual_catalog::VirtualItemId,
+    image_type: &str,
+    image_index: i64,
+    tag: &str,
+) {
+    let key = virtual_image_tag_cache_key(vid, image_type, image_index);
+    let now = Instant::now();
+    let mut cache = virtual_image_tag_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if cache.len() >= VIRTUAL_IMAGE_TAG_CACHE_CAPACITY {
+        cache.retain(|_, (_, stored_at)| {
+            now.saturating_duration_since(*stored_at) < VIRTUAL_IMAGE_TAG_CACHE_TTL
+        });
+        if cache.len() >= VIRTUAL_IMAGE_TAG_CACHE_CAPACITY {
+            cache.clear();
+        }
+    }
+    cache.insert(key, (tag.to_owned(), now));
+}
+
+fn virtual_image_not_modified_response(etag: &str) -> Response {
+    Response::builder()
+        .status(StatusCode::NOT_MODIFIED)
+        .header(axum::http::header::ETAG, etag)
+        .header(
+            axum::http::header::CACHE_CONTROL,
+            VIRTUAL_IMAGE_CACHE_CONTROL,
+        )
+        .header("x-content-type-options", "nosniff")
+        .body(axum::body::Body::empty())
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn serve_virtual_image_with_etag(
     state: &ReadyAppState,
+    headers: &HeaderMap,
     method: &Method,
     vid: crate::application::virtual_catalog::VirtualItemId,
     image_type: &str,
     image_index: i64,
+    require_tag: Option<&str>,
 ) -> Response {
+    if let Some(cached_tag) = cached_virtual_image_tag(vid, image_type, image_index)
+        && require_tag.is_none_or(|expected| expected.trim() == cached_tag)
+    {
+        let etag = format!("\"{cached_tag}\"");
+        if if_none_match_specific_matches(headers, &etag) {
+            return virtual_image_not_modified_response(&etag);
+        }
+    }
     match state
         .virtual_catalog()
-        .fetch_virtual_image(vid, image_type, image_index, None)
+        .fetch_virtual_image(vid, image_type, image_index, require_tag)
         .await
     {
         Ok((image, tag)) => {
+            if let Some(tag) = tag.as_deref() {
+                remember_virtual_image_tag(vid, image_type, image_index, tag);
+                let etag = format!("\"{tag}\"");
+                if if_none_match_matches(headers, &etag) {
+                    return virtual_image_not_modified_response(&etag);
+                }
+            }
             let mut builder = Response::builder()
                 .status(StatusCode::OK)
                 .header(axum::http::header::CONTENT_TYPE, image.content_type)
                 .header(
                     axum::http::header::CACHE_CONTROL,
-                    "private, max-age=86400, immutable",
+                    VIRTUAL_IMAGE_CACHE_CONTROL,
                 )
                 .header("x-content-type-options", "nosniff");
             if let Some(tag) = tag {
@@ -45,6 +138,17 @@ async fn serve_lux_virtual_image(
     }
 }
 
+async fn serve_lux_virtual_image(
+    state: &ReadyAppState,
+    headers: &HeaderMap,
+    method: &Method,
+    vid: crate::application::virtual_catalog::VirtualItemId,
+    image_type: &str,
+    image_index: i64,
+) -> Response {
+    serve_virtual_image_with_etag(state, headers, method, vid, image_type, image_index, None).await
+}
+
 pub(in super::super) async fn lux_image(
     WebUser(user): WebUser,
     headers: HeaderMap,
@@ -55,7 +159,7 @@ pub(in super::super) async fn lux_image(
     State(state): State<ReadyAppState>,
 ) -> ApiResult {
     if let Some(vid) = crate::application::virtual_catalog::VirtualItemId::parse_emby_id(&item_id) {
-        return Ok(serve_lux_virtual_image(&state, &method, vid, &image_type, 0).await);
+        return Ok(serve_lux_virtual_image(&state, &headers, &method, vid, &image_type, 0).await);
     }
     let width = lux_image_variant_width(&state, &headers, query.w.as_deref())?;
     let principal = AccessPrincipal::new(user.id, user.is_admin);
@@ -93,7 +197,15 @@ pub(in super::super) async fn lux_image_at_index(
         .parse::<i64>()
         .map_err(|_| StatusCode::BAD_REQUEST)?;
     if let Some(vid) = crate::application::virtual_catalog::VirtualItemId::parse_emby_id(&item_id) {
-        return Ok(serve_lux_virtual_image(&state, &method, vid, &image_type, image_index).await);
+        return Ok(serve_lux_virtual_image(
+            &state,
+            &headers,
+            &method,
+            vid,
+            &image_type,
+            image_index,
+        )
+        .await);
     }
     let width = lux_image_variant_width(&state, &headers, query.w.as_deref())?;
     let principal = AccessPrincipal::new(user.id, user.is_admin);
@@ -495,42 +607,16 @@ async fn serve_emby_image(
         } else {
             None
         };
-        let response = match state
-            .virtual_catalog()
-            .fetch_virtual_image(virtual_id, &image_type, image_index, require_tag)
-            .await
-        {
-            Ok((image, tag)) => {
-                let mut builder = Response::builder()
-                    .status(StatusCode::OK)
-                    .header(axum::http::header::CONTENT_TYPE, image.content_type)
-                    .header(
-                        axum::http::header::CACHE_CONTROL,
-                        "private, max-age=86400, immutable",
-                    )
-                    .header("x-content-type-options", "nosniff");
-                if let Some(tag) = tag {
-                    builder = builder.header(axum::http::header::ETAG, format!("\"{tag}\""));
-                }
-                let body = if method == Method::HEAD {
-                    axum::body::Body::empty()
-                } else {
-                    axum::body::Body::from(image.bytes)
-                };
-                builder
-                    .body(body)
-                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-            }
-            Err(crate::application::virtual_catalog::VirtualImageError::Unauthorized) => {
-                StatusCode::UNAUTHORIZED.into_response()
-            }
-            Err(crate::application::virtual_catalog::VirtualImageError::NotFound) => {
-                StatusCode::NOT_FOUND.into_response()
-            }
-            Err(crate::application::virtual_catalog::VirtualImageError::Upstream) => {
-                StatusCode::BAD_GATEWAY.into_response()
-            }
-        };
+        let response = serve_virtual_image_with_etag(
+            &state,
+            &headers,
+            &method,
+            virtual_id,
+            &image_type,
+            image_index,
+            require_tag,
+        )
+        .await;
         return record_served_image(&diagnostics, ServedImage::uncached(response));
     }
     let is_poster = normalized_type == Some("POSTER");

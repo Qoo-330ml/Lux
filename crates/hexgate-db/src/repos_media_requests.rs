@@ -300,13 +300,14 @@ impl Store {
         kind: &str,
         tmdb_id: i64,
     ) -> Result<Option<MediaRequestRow>> {
+        let kind = kind.trim().to_ascii_lowercase();
         let row: Option<MediaRequestRow> = sqlx::query_as(
             r#"SELECT * FROM media_requests
-               WHERE LOWER(kind) = LOWER(?) AND tmdb_id = ?
+               WHERE kind = ? AND tmdb_id = ?
                  AND status IN ('pending', 'approved', 'subscribed')
                ORDER BY id DESC LIMIT 1"#,
         )
-        .bind(kind.trim())
+        .bind(&kind)
         .bind(tmdb_id)
         .fetch_optional(self.pool())
         .await
@@ -319,17 +320,59 @@ impl Store {
         kind: &str,
         tmdb_id: i64,
     ) -> Result<Option<MediaRequestRow>> {
+        let kind = kind.trim().to_ascii_lowercase();
         let row: Option<MediaRequestRow> = sqlx::query_as(
             r#"SELECT * FROM media_requests
-               WHERE LOWER(kind) = LOWER(?) AND tmdb_id = ?
+               WHERE kind = ? AND tmdb_id = ?
                ORDER BY id DESC LIMIT 1"#,
         )
-        .bind(kind.trim())
+        .bind(&kind)
         .bind(tmdb_id)
         .fetch_optional(self.pool())
         .await
         .map_err(db_err)?;
         Ok(row)
+    }
+
+    /// Batch-fetch the latest `media_requests` row (by `id DESC`) for each `(kind, tmdb_id)` pair.
+    /// Keys in the returned map are normalized `(kind.trim().to_ascii_lowercase(), tmdb_id)`.
+    pub async fn find_latest_media_requests_batch(
+        &self,
+        keys: &[(String, i64)],
+    ) -> Result<HashMap<(String, i64), MediaRequestRow>> {
+        let mut by_kind: HashMap<String, BTreeSet<i64>> = HashMap::new();
+        for (raw_kind, tmdb_id) in keys {
+            let norm_kind = raw_kind.trim().to_ascii_lowercase();
+            if !norm_kind.is_empty() && *tmdb_id > 0 {
+                by_kind.entry(norm_kind).or_default().insert(*tmdb_id);
+            }
+        }
+        let mut out: HashMap<(String, i64), MediaRequestRow> = HashMap::new();
+        for (kind, id_set) in by_kind {
+            let ids: Vec<i64> = id_set.into_iter().collect();
+            for chunk in ids.chunks(400) {
+                let mut qb: QueryBuilder<Sqlite> =
+                    QueryBuilder::new("SELECT * FROM media_requests WHERE kind = ");
+                qb.push_bind(kind.as_str());
+                qb.push(" AND tmdb_id IN (");
+                {
+                    let mut sep = qb.separated(", ");
+                    for &id in chunk {
+                        sep.push_bind(id);
+                    }
+                }
+                qb.push(") ORDER BY id DESC");
+                let rows: Vec<MediaRequestRow> = qb
+                    .build_query_as()
+                    .fetch_all(self.pool())
+                    .await
+                    .map_err(db_err)?;
+                for row in rows {
+                    out.entry((kind.clone(), row.tmdb_id)).or_insert(row);
+                }
+            }
+        }
+        Ok(out)
     }
 
     pub async fn find_user_vote_for_request(
@@ -627,7 +670,7 @@ impl Store {
 
         let existing: Option<MediaRequestRow> = sqlx::query_as(
             r#"SELECT * FROM media_requests
-               WHERE LOWER(kind) = LOWER(?) AND tmdb_id = ?
+               WHERE kind = ? AND tmdb_id = ?
                  AND status IN ('pending', 'approved', 'subscribed')
                ORDER BY id DESC LIMIT 1"#,
         )
@@ -777,13 +820,14 @@ impl Store {
         let now = now_iso();
         let mut tx = self.begin_immediate().await?;
 
+        let kind = kind.trim().to_ascii_lowercase();
         let Some(req) = sqlx::query_as::<_, MediaRequestRow>(
             r#"SELECT * FROM media_requests
-               WHERE LOWER(kind) = LOWER(?) AND tmdb_id = ?
+               WHERE kind = ? AND tmdb_id = ?
                  AND status IN ('pending', 'approved', 'subscribed')
                ORDER BY id DESC LIMIT 1"#,
         )
-        .bind(kind.trim())
+        .bind(&kind)
         .bind(tmdb_id)
         .fetch_optional(&mut *tx)
         .await

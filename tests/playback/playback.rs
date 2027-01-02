@@ -258,6 +258,7 @@ async fn local_file_stream_supports_full_head_range_acl_and_path_safety()
     .bind(admin.id.to_string())
     .execute(database.pool())
     .await?;
+    database.invalidate_auth_rule_cache();
     let blacklisted_direct_stream = client
         .get(format!("{base_url}{generic_direct_url}"))
         .send()
@@ -288,6 +289,7 @@ async fn local_file_stream_supports_full_head_range_acl_and_path_safety()
         .bind("direct-ticket-client-rule")
         .execute(database.pool())
         .await?;
+    database.invalidate_auth_rule_cache();
     let revoked_direct_stream = client
         .get(format!("{base_url}{generic_direct_url}"))
         .send()
@@ -351,6 +353,7 @@ async fn local_file_stream_supports_full_head_range_acl_and_path_safety()
     .bind(admin.id.to_string())
     .execute(database.pool())
     .await?;
+    database.invalidate_auth_rule_cache();
     let blacklisted_device_stream = client
         .get(format!("{base_url}{device_direct_url}"))
         .send()
@@ -363,6 +366,7 @@ async fn local_file_stream_supports_full_head_range_acl_and_path_safety()
         .bind("direct-ticket-device-rule")
         .execute(database.pool())
         .await?;
+    database.invalidate_auth_rule_cache();
     let revoked_device_stream = client
         .get(format!("{base_url}{device_direct_url}"))
         .send()
@@ -399,6 +403,7 @@ async fn local_file_stream_supports_full_head_range_acl_and_path_safety()
     .bind(admin.id.to_string())
     .execute(database.pool())
     .await?;
+    database.invalidate_auth_rule_cache();
     let blacklisted_ip_stream = client
         .get(format!("{base_url}{ip_direct_url}"))
         .send()
@@ -408,6 +413,7 @@ async fn local_file_stream_supports_full_head_range_acl_and_path_safety()
         .bind("direct-ticket-ip-rule")
         .execute(database.pool())
         .await?;
+    database.invalidate_auth_rule_cache();
     let revoked_ip_stream = client
         .get(format!("{base_url}{ip_direct_url}"))
         .send()
@@ -2428,6 +2434,7 @@ printf 'segment-%s' \"$next_number\" > \"$next_segment_path\"
     .bind(&user_id)
     .execute(database.pool())
     .await?;
+    database.invalidate_auth_rule_cache();
     let blocked_hls_manifest = client
         .get(format!("{base_url}{blacklisted_hls_url}"))
         .send()
@@ -2447,6 +2454,7 @@ printf 'segment-%s' \"$next_number\" > \"$next_segment_path\"
         .bind("playback-emby-hls-client-rule")
         .execute(database.pool())
         .await?;
+    database.invalidate_auth_rule_cache();
 
     sqlx::query(
         "UPDATE users SET allow_remux = 0, allow_audio_transcode = 0,

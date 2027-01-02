@@ -1091,12 +1091,14 @@ impl StrmProbeService {
                 HOST_RATE_LIMIT_COOLDOWN,
                 HOST_SERVER_ERROR_BACKOFF,
                 || {
-                    self.plugins.probe_media_with_options(
+                    self.plugins.probe_media_with_hints(
                         &url,
                         media_info_needed,
                         thumbnail_needed,
                         options.thumbnail_position_percent,
                         user_agent,
+                        source.content_sha1.as_deref(),
+                        source.source_size,
                     )
                 },
             )
@@ -2010,6 +2012,8 @@ mod tests {
                     poster_fallback_required: false,
                     has_media_info: false,
                     external_url: Some("gone.mkv".to_owned()),
+                    content_sha1: None,
+                    source_size: None,
                     root_path: root.to_string_lossy().into_owned(),
                     relative_path: "Movie.strm".to_owned(),
                     thumbnail_path: None,

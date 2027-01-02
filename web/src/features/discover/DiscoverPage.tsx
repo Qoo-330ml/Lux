@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  memo,
   useCallback,
   useEffect,
   useMemo,
@@ -18,6 +19,7 @@ import {
   useState,
   type CSSProperties,
   type KeyboardEvent,
+  type RefObject,
 } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { HorizontalScrollRail } from "../../components/layout/HorizontalScrollRail";
@@ -62,24 +64,13 @@ interface PreviousHeroBackdrop {
 }
 
 export function DiscoverPage({ user }: { user: LuxUser }) {
-  const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const theme = useDocumentTheme();
+  const discoverRootRef = useRef<HTMLDivElement>(null);
   const [kindFilter, setKindFilter] = useState<KindFilter>("all");
   const [activeCnPlatform, setActiveCnPlatform] = useState<string>("cn_all");
-  const [heroIndex, setHeroIndex] = useState(0);
-  const [heroHovered, setHeroHovered] = useState(false);
-  const [heroFocusWithin, setHeroFocusWithin] = useState(false);
-  const [pausedByDot, setPausedByDot] = useState(false);
   const [expandedSections, setExpandedSections] = useState<Record<string, boolean>>({});
   const [selectedItem, setSelectedItem] = useState<DiscoverChartItem | null>(null);
   const [refreshing, setRefreshing] = useState(false);
-  const [heroTint, setHeroTint] = useState<LuxRgb | undefined>(undefined);
-  const [failedHeroImages, setFailedHeroImages] = useState<ReadonlySet<string>>(() => new Set());
-  const [previousBackdrop, setPreviousBackdrop] = useState<PreviousHeroBackdrop | null>(null);
-  const backdropRef = useRef<HTMLImageElement>(null);
-  const backdropTokenRef = useRef(0);
-  const touchStartXRef = useRef<number | null>(null);
 
   const chartsQuery = useQuery({
     queryKey: queryKeys.discoverCharts("zh-CN"),
@@ -129,112 +120,15 @@ export function DiscoverPage({ user }: { user: LuxUser }) {
     return filterItems(listsById.get("cn_all")?.items).slice(0, 5);
   }, [trendingItems, listsById, filterItems]);
 
-  const safeHeroIndex = heroSlides.length ? heroIndex % heroSlides.length : 0;
-  const currentHero = heroSlides[safeHeroIndex] ?? heroSlides[0] ?? null;
-  const rawHeroImage = currentHero ? (currentHero.backdropUrl || currentHero.posterUrl || undefined) : undefined;
-  const heroImage = rawHeroImage && !failedHeroImages.has(rawHeroImage) ? rawHeroImage : undefined;
-
-  useEffect(() => {
-    setHeroIndex(0);
-    setPausedByDot(false);
-    setPreviousBackdrop(null);
-  }, [kindFilter, heroSlides.length]);
-
-  const goToSlide = useCallback(
-    (targetIndex: number) => {
-      if (!heroSlides.length) return;
-      const wrapped = (targetIndex + heroSlides.length) % heroSlides.length;
-      if (wrapped === safeHeroIndex) return;
-      if (heroImage && currentHero) {
-        backdropTokenRef.current += 1;
-        setPreviousBackdrop({
-          id: currentHero.id,
-          src: heroImage,
-          token: backdropTokenRef.current,
-        });
-      }
-      setPausedByDot(false);
-      setHeroIndex(wrapped);
-    },
-    [currentHero, heroImage, heroSlides.length, safeHeroIndex],
-  );
-
-  useEffect(() => {
-    if (!previousBackdrop) return undefined;
-    const timer = window.setTimeout(() => {
-      setPreviousBackdrop((current) => (current?.token === previousBackdrop.token ? null : current));
-    }, HERO_FADE_MS);
-    return () => window.clearTimeout(timer);
-  }, [previousBackdrop]);
-
-  // Preload adjacent hero slides so transitions stay instant without flashes.
-  useEffect(() => {
-    if (heroSlides.length <= 1 || typeof Image === "undefined") return;
-    const nextSlide = heroSlides[(safeHeroIndex + 1) % heroSlides.length];
-    const prevSlide = heroSlides[(safeHeroIndex - 1 + heroSlides.length) % heroSlides.length];
-    for (const slide of [nextSlide, prevSlide]) {
-      const url = slide?.backdropUrl || slide?.posterUrl;
-      if (!url || failedHeroImages.has(url)) continue;
-      const img = new Image();
-      img.decoding = "async";
-      img.src = url;
-    }
-  }, [failedHeroImages, heroSlides, safeHeroIndex]);
-
-  const heroPaused = heroHovered || heroFocusWithin || pausedByDot || selectedItem !== null;
-
-  useEffect(() => {
-    if (heroSlides.length <= 1 || heroPaused) return undefined;
-    if (typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
-      return undefined;
-    }
-    const timer = window.setInterval(() => {
-      if (typeof document !== "undefined" && document.hidden) return;
-      goToSlide(safeHeroIndex + 1);
-    }, HERO_AUTOPLAY_MS);
-    return () => window.clearInterval(timer);
-  }, [goToSlide, heroPaused, heroSlides.length, safeHeroIndex]);
-
-  // Sample vivid tint from the current hero artwork, matching HomePage's adaptive light/dark ambient tint.
-  useEffect(() => {
-    if (!heroImage) {
-      setHeroTint(undefined);
-      return;
-    }
-    const cached = cachedPosterTint(heroImage);
-    if (cached !== undefined) {
-      setHeroTint(cached);
-      return;
-    }
-    const element = backdropRef.current;
-    if (element && element.complete && element.naturalWidth > 0 && imageElementMatchesUrl(element, heroImage)) {
-      setHeroTint(sampleImageElementTint(element, heroImage));
-    }
-  }, [heroImage]);
-
-  const discoverTintStyle = useMemo(() => {
-    const palette = resolvePosterTintPalette(heroTint, theme);
-    return {
-      "--lux-hero-tint-top": rgbToHex(palette.top),
-      "--lux-hero-tint-bottom": rgbToHex(palette.bottom),
-      "--lux-hero-tint-glow": rgbToHex(palette.glow),
-    } as CSSProperties;
-  }, [heroTint, theme]);
-
-  const markHeroImageFailed = useCallback((url: string) => {
-    setFailedHeroImages((current) => {
-      if (current.has(url)) return current;
-      const next = new Set(current);
-      next.add(url);
-      return next;
-    });
+  const toggleExpand = useCallback((sectionId: string) => {
+    setExpandedSections((prev) => ({ ...prev, [sectionId]: !prev[sectionId] }));
   }, []);
 
-  const toggleExpand = (sectionId: string) => {
-    setExpandedSections((prev) => ({ ...prev, [sectionId]: !prev[sectionId] }));
-  };
+  const handleCloseModal = useCallback(() => {
+    setSelectedItem(null);
+  }, []);
 
-  const handleRefresh = async () => {
+  const handleRefresh = useCallback(async () => {
     if (refreshing) return;
     setRefreshing(true);
     try {
@@ -245,9 +139,9 @@ export function DiscoverPage({ user }: { user: LuxUser }) {
     } finally {
       setRefreshing(false);
     }
-  };
+  }, [chartsQuery, queryClient, refreshing]);
 
-  const handleSubscribed = (
+  const handleSubscribed = useCallback((
     tmdbId: number,
     kind: DiscoverChartItem["kind"],
     subscriptionId?: number,
@@ -296,248 +190,27 @@ export function DiscoverPage({ user }: { user: LuxUser }) {
           }
         : current,
     );
-  };
-
-  const handleHeroKeyDown = (event: KeyboardEvent<HTMLElement>) => {
-    if (heroSlides.length < 2) return;
-    if (event.target instanceof Element && event.target.closest("input, textarea, select")) return;
-    if (event.key === "ArrowLeft") {
-      event.preventDefault();
-      goToSlide(safeHeroIndex - 1);
-    } else if (event.key === "ArrowRight") {
-      event.preventDefault();
-      goToSlide(safeHeroIndex + 1);
-    }
-  };
+  }, [queryClient]);
 
   const updatedLabel = formatUpdatedTime(chartsQuery.data?.updatedAt);
   const isInitialLoading = chartsQuery.isPending && !chartsQuery.data;
 
-  const heroTitleClassName = currentHero
-    ? `lux-hero-title lux-hero-title--${discoverHeroTitleScale(currentHero.title)}`
-    : "lux-hero-title";
-  const heroGenreSummary = currentHero?.genres?.filter(Boolean).slice(0, 2).join(" / ");
-  const heroTypeLabel = currentHero ? (currentHero.kind === "movie" ? "电影" : "剧集") : "";
-  const heroTypeWithGenres = heroGenreSummary ? `${heroTypeLabel} · ${heroGenreSummary}` : heroTypeLabel;
-  const heroRatingText =
-    typeof currentHero?.rating === "number" && Number.isFinite(currentHero.rating) && currentHero.rating > 0
-      ? currentHero.rating.toFixed(1)
-      : undefined;
-
   return (
-    <div className="lux-discover" style={discoverTintStyle}>
+    <div ref={discoverRootRef} className="lux-discover">
       <div className="lux-home-tint-bg" aria-hidden="true" />
 
       {isInitialLoading ? (
         <div className="lux-discover-skeleton-hero" aria-busy="true" aria-label="正在加载发现榜单" />
-      ) : currentHero ? (
-        <section
-          className="lux-hero lux-discover-hero"
-          aria-label="精选热门榜单"
-          aria-roledescription="carousel"
-          onPointerEnter={(event) => {
-            if (event.pointerType === "mouse") setHeroHovered(true);
-          }}
-          onPointerLeave={(event) => {
-            if (event.pointerType === "mouse") setHeroHovered(false);
-          }}
-          onFocus={(event) => {
-            setHeroFocusWithin(isKeyboardFocus(event.target));
-          }}
-          onBlur={(event) => {
-            const nextFocus = event.relatedTarget;
-            if (!(nextFocus instanceof Node) || !event.currentTarget.contains(nextFocus)) {
-              setHeroFocusWithin(false);
-            }
-          }}
-          onKeyDown={handleHeroKeyDown}
-          onTouchStart={(event) => {
-            touchStartXRef.current = event.touches[0]?.clientX ?? null;
-          }}
-          onTouchEnd={(event) => {
-            const startX = touchStartXRef.current;
-            const endX = event.changedTouches[0]?.clientX ?? null;
-            touchStartXRef.current = null;
-            if (startX == null || endX == null || heroSlides.length <= 1) return;
-            const delta = endX - startX;
-            if (delta < -42) {
-              goToSlide(safeHeroIndex + 1);
-            } else if (delta > 42) {
-              goToSlide(safeHeroIndex - 1);
-            }
-          }}
-        >
-          <div className="lux-hero-art-stage" aria-hidden="true">
-            {previousBackdrop && !failedHeroImages.has(previousBackdrop.src) ? (
-              <img
-                key={`prev-${previousBackdrop.id}-${previousBackdrop.token}`}
-                src={previousBackdrop.src}
-                alt=""
-                aria-hidden="true"
-                decoding="async"
-                className="lux-hero-backdrop lux-hero-backdrop-previous"
-                onError={() => markHeroImageFailed(previousBackdrop.src)}
-              />
-            ) : null}
-            {heroImage ? (
-              <img
-                ref={backdropRef}
-                key={`backdrop-${currentHero.id}-${heroImage}`}
-                src={heroImage}
-                alt=""
-                decoding="async"
-                fetchPriority="high"
-                className="lux-hero-backdrop lux-hero-backdrop-animated"
-                onLoad={(event) => {
-                  if (!imageElementMatchesUrl(event.currentTarget, heroImage)) return;
-                  setHeroTint(sampleImageElementTint(event.currentTarget, heroImage));
-                }}
-                onError={() => {
-                  markHeroImageFailed(heroImage);
-                  setHeroTint(undefined);
-                }}
-              />
-            ) : (
-              <div className="lux-hero-backdrop lux-hero-backdrop-empty" />
-            )}
-          </div>
-          <div className="lux-hero-overlay" aria-hidden="true" />
-
-          <button
-            type="button"
-            className="lux-hero-card-link lux-discover-hero-surface-btn"
-            aria-label={`查看 ${currentHero.title} 详情`}
-            onClick={() => setSelectedItem(currentHero)}
-          />
-
-          {heroSlides.length > 1 ? (
-            <div className="lux-hero-arrows">
-              <button
-                type="button"
-                className="lux-hero-arrow lux-hero-arrow--prev"
-                aria-label="上一部推荐"
-                onClick={() => goToSlide(safeHeroIndex - 1)}
-              >
-                <ChevronLeft size={20} aria-hidden="true" />
-              </button>
-              <button
-                type="button"
-                className="lux-hero-arrow lux-hero-arrow--next"
-                aria-label="下一部推荐"
-                onClick={() => goToSlide(safeHeroIndex + 1)}
-              >
-                <ChevronRight size={20} aria-hidden="true" />
-              </button>
-            </div>
-          ) : null}
-
-          <div
-            key={currentHero.id}
-            className="lux-hero-copy lux-hero-copy-animated lux-discover-hero-copy"
-            role="group"
-            aria-roledescription="slide"
-            aria-label={`第 ${safeHeroIndex + 1} 条热门，共 ${heroSlides.length} 条：${currentHero.title}`}
-          >
-            <div className="lux-eyebrow lux-discover-hero-kicker">
-              <span className="lux-discover-hero-rank-dot" aria-hidden="true" />
-              <span>本周热门 TOP {currentHero.rank}</span>
-            </div>
-
-            <h1 className={heroTitleClassName}>
-              <span className="lux-hero-title-text">{currentHero.title}</span>
-            </h1>
-
-            <div className="lux-hero-meta">
-              {currentHero.year ? <span>{currentHero.year}</span> : null}
-              {heroTypeWithGenres ? <span>{heroTypeWithGenres}</span> : null}
-            </div>
-
-            {heroRatingText ? (
-              <div className="lux-hero-ratings" aria-label={`评分 ${heroRatingText}`}>
-                <span className="lux-rating-badge">
-                  <i className="lux-hero-rating-star" aria-hidden="true">★</i>
-                  <strong>{heroRatingText}</strong>
-                  <small>{currentHero.tmdbId ? "TMDB" : "评分"}</small>
-                </span>
-              </div>
-            ) : null}
-
-            {currentHero.overview ? <p>{currentHero.overview}</p> : null}
-
-            <div className="lux-discover-hero-actions">
-              {currentHero.localItemId ? (
-                <button
-                  type="button"
-                  className="lux-button lux-button-compact lux-button-primary lux-discover-hero-action"
-                  onClick={() => navigate(`/items/${encodeURIComponent(currentHero.localItemId!)}`)}
-                >
-                  <Play size={13} fill="currentColor" aria-hidden="true" />
-                  <span>立即查看</span>
-                </button>
-              ) : user.canManageServer ? (
-                <button
-                  type="button"
-                  className="lux-button lux-button-compact lux-button-primary lux-discover-hero-action"
-                  onClick={() => setSelectedItem(currentHero)}
-                >
-                  {currentHero.subscribed ? (
-                    <Check size={14} aria-hidden="true" />
-                  ) : (
-                    <Plus size={14} aria-hidden="true" />
-                  )}
-                  <span>{currentHero.subscribed ? "已订阅" : "订阅追更"}</span>
-                </button>
-              ) : null}
-
-              <button
-                type="button"
-                className="lux-button lux-button-compact lux-button-glass lux-discover-hero-action"
-                onClick={() => setSelectedItem(currentHero)}
-              >
-                <Info size={14} aria-hidden="true" />
-                <span>查看详情</span>
-              </button>
-            </div>
-          </div>
-
-          {heroSlides.length > 1 ? (
-            <div className="lux-hero-carousel-controls" aria-label="热门轮播切换">
-              <div className="lux-hero-dots">
-                {heroSlides.map((slide, index) => {
-                  const isActive = index === safeHeroIndex;
-                  const dotSize = `${discoverDotDiameterPx(index - safeHeroIndex)}px`;
-                  return (
-                    <button
-                      key={slide.id}
-                      type="button"
-                      aria-current={isActive ? "true" : undefined}
-                      aria-pressed={isActive ? pausedByDot : undefined}
-                      aria-label={`切换到 ${slide.title}`}
-                      style={{ "--lux-hero-dot-size": dotSize } as CSSProperties}
-                      className={
-                        isActive
-                          ? heroPaused
-                            ? "lux-hero-dot is-active is-paused"
-                            : "lux-hero-dot is-active"
-                          : "lux-hero-dot"
-                      }
-                      onClick={() => {
-                        if (isActive) {
-                          setPausedByDot((current) => !current);
-                        } else {
-                          goToSlide(index);
-                        }
-                      }}
-                    >
-                      <span className="lux-hero-dot-circle" aria-hidden="true" />
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          ) : null}
-        </section>
-      ) : null}
+      ) : (
+        <DiscoverHero
+          heroSlides={heroSlides}
+          kindFilter={kindFilter}
+          canManageServer={user.canManageServer === true}
+          modalOpen={selectedItem !== null}
+          tintTargetRef={discoverRootRef}
+          onSelectItem={setSelectedItem}
+        />
+      )}
 
       <div className="lux-home-content lux-discover-body">
         <div className="lux-discover-toolbar">
@@ -811,12 +484,374 @@ export function DiscoverPage({ user }: { user: LuxUser }) {
       <DiscoverDetailModal
         item={selectedItem}
         canManageServer={user.canManageServer === true}
-        onClose={() => setSelectedItem(null)}
+        onClose={handleCloseModal}
         onSubscribed={handleSubscribed}
       />
     </div>
   );
 }
+
+const DiscoverHero = memo(function DiscoverHero({
+  heroSlides,
+  kindFilter,
+  canManageServer,
+  modalOpen,
+  tintTargetRef,
+  onSelectItem,
+}: {
+  heroSlides: DiscoverChartItem[];
+  kindFilter: KindFilter;
+  canManageServer: boolean;
+  modalOpen: boolean;
+  tintTargetRef: RefObject<HTMLDivElement | null>;
+  onSelectItem: (item: DiscoverChartItem) => void;
+}) {
+  const navigate = useNavigate();
+  const theme = useDocumentTheme();
+  const [heroIndex, setHeroIndex] = useState(0);
+  const [heroHovered, setHeroHovered] = useState(false);
+  const [heroFocusWithin, setHeroFocusWithin] = useState(false);
+  const [pausedByDot, setPausedByDot] = useState(false);
+  const [heroTint, setHeroTint] = useState<LuxRgb | undefined>(undefined);
+  const [failedHeroImages, setFailedHeroImages] = useState<ReadonlySet<string>>(() => new Set());
+  const [previousBackdrop, setPreviousBackdrop] = useState<PreviousHeroBackdrop | null>(null);
+  const backdropRef = useRef<HTMLImageElement>(null);
+  const backdropTokenRef = useRef(0);
+  const touchStartXRef = useRef<number | null>(null);
+
+  const safeHeroIndex = heroSlides.length ? heroIndex % heroSlides.length : 0;
+  const currentHero = heroSlides[safeHeroIndex] ?? heroSlides[0] ?? null;
+  const rawHeroImage = currentHero ? (currentHero.backdropUrl || currentHero.posterUrl || undefined) : undefined;
+  const heroImage = rawHeroImage && !failedHeroImages.has(rawHeroImage) ? rawHeroImage : undefined;
+
+  useEffect(() => {
+    setHeroIndex(0);
+    setPausedByDot(false);
+    setPreviousBackdrop(null);
+  }, [kindFilter, heroSlides.length]);
+
+  const goToSlide = useCallback(
+    (targetIndex: number) => {
+      if (!heroSlides.length) return;
+      const wrapped = (targetIndex + heroSlides.length) % heroSlides.length;
+      if (wrapped === safeHeroIndex) return;
+      if (heroImage && currentHero) {
+        backdropTokenRef.current += 1;
+        setPreviousBackdrop({
+          id: currentHero.id,
+          src: heroImage,
+          token: backdropTokenRef.current,
+        });
+      }
+      setPausedByDot(false);
+      setHeroIndex(wrapped);
+    },
+    [currentHero, heroImage, heroSlides.length, safeHeroIndex],
+  );
+
+  useEffect(() => {
+    if (!previousBackdrop) return undefined;
+    const timer = window.setTimeout(() => {
+      setPreviousBackdrop((current) => (current?.token === previousBackdrop.token ? null : current));
+    }, HERO_FADE_MS);
+    return () => window.clearTimeout(timer);
+  }, [previousBackdrop]);
+
+  // Preload adjacent hero slides so transitions stay instant without flashes.
+  useEffect(() => {
+    if (heroSlides.length <= 1 || typeof Image === "undefined") return;
+    const nextSlide = heroSlides[(safeHeroIndex + 1) % heroSlides.length];
+    const prevSlide = heroSlides[(safeHeroIndex - 1 + heroSlides.length) % heroSlides.length];
+    for (const slide of [nextSlide, prevSlide]) {
+      const url = slide?.backdropUrl || slide?.posterUrl;
+      if (!url || failedHeroImages.has(url)) continue;
+      const img = new Image();
+      img.decoding = "async";
+      img.src = url;
+    }
+  }, [failedHeroImages, heroSlides, safeHeroIndex]);
+
+  const heroPaused = heroHovered || heroFocusWithin || pausedByDot || modalOpen;
+
+  useEffect(() => {
+    if (heroSlides.length <= 1 || heroPaused) return undefined;
+    if (typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
+      return undefined;
+    }
+    const timer = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      goToSlide(safeHeroIndex + 1);
+    }, HERO_AUTOPLAY_MS);
+    return () => window.clearInterval(timer);
+  }, [goToSlide, heroPaused, heroSlides.length, safeHeroIndex]);
+
+  // Sample vivid tint from the current hero artwork, matching HomePage's adaptive light/dark ambient tint.
+  useEffect(() => {
+    if (!heroImage) {
+      setHeroTint(undefined);
+      return;
+    }
+    const cached = cachedPosterTint(heroImage);
+    if (cached !== undefined) {
+      setHeroTint(cached);
+      return;
+    }
+    const element = backdropRef.current;
+    if (element && element.complete && element.naturalWidth > 0 && imageElementMatchesUrl(element, heroImage)) {
+      setHeroTint(sampleImageElementTint(element, heroImage));
+    }
+  }, [heroImage]);
+
+  useEffect(() => {
+    const target = tintTargetRef.current;
+    if (!target) return;
+    const palette = resolvePosterTintPalette(heroTint, theme);
+    target.style.setProperty("--lux-hero-tint-top", rgbToHex(palette.top));
+    target.style.setProperty("--lux-hero-tint-bottom", rgbToHex(palette.bottom));
+    target.style.setProperty("--lux-hero-tint-glow", rgbToHex(palette.glow));
+  }, [heroTint, theme, tintTargetRef]);
+
+  const markHeroImageFailed = useCallback((url: string) => {
+    setFailedHeroImages((current) => {
+      if (current.has(url)) return current;
+      const next = new Set(current);
+      next.add(url);
+      return next;
+    });
+  }, []);
+
+  const handleHeroKeyDown = useCallback((event: KeyboardEvent<HTMLElement>) => {
+    if (heroSlides.length < 2) return;
+    if (event.target instanceof Element && event.target.closest("input, textarea, select")) return;
+    if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      goToSlide(safeHeroIndex - 1);
+    } else if (event.key === "ArrowRight") {
+      event.preventDefault();
+      goToSlide(safeHeroIndex + 1);
+    }
+  }, [goToSlide, heroSlides.length, safeHeroIndex]);
+
+  if (!currentHero) return null;
+
+  const heroTitleClassName = `lux-hero-title lux-hero-title--${discoverHeroTitleScale(currentHero.title)}`;
+  const heroGenreSummary = currentHero.genres?.filter(Boolean).slice(0, 2).join(" / ");
+  const heroTypeLabel = currentHero.kind === "movie" ? "电影" : "剧集";
+  const heroTypeWithGenres = heroGenreSummary ? `${heroTypeLabel} · ${heroGenreSummary}` : heroTypeLabel;
+  const heroRatingText =
+    typeof currentHero.rating === "number" && Number.isFinite(currentHero.rating) && currentHero.rating > 0
+      ? currentHero.rating.toFixed(1)
+      : undefined;
+
+  return (
+    <section
+      className="lux-hero lux-discover-hero"
+      aria-label="精选热门榜单"
+      aria-roledescription="carousel"
+      onPointerEnter={(event) => {
+        if (event.pointerType === "mouse") setHeroHovered(true);
+      }}
+      onPointerLeave={(event) => {
+        if (event.pointerType === "mouse") setHeroHovered(false);
+      }}
+      onFocus={(event) => {
+        setHeroFocusWithin(isKeyboardFocus(event.target));
+      }}
+      onBlur={(event) => {
+        const nextFocus = event.relatedTarget;
+        if (!(nextFocus instanceof Node) || !event.currentTarget.contains(nextFocus)) {
+          setHeroFocusWithin(false);
+        }
+      }}
+      onKeyDown={handleHeroKeyDown}
+      onTouchStart={(event) => {
+        touchStartXRef.current = event.touches[0]?.clientX ?? null;
+      }}
+      onTouchEnd={(event) => {
+        const startX = touchStartXRef.current;
+        const endX = event.changedTouches[0]?.clientX ?? null;
+        touchStartXRef.current = null;
+        if (startX == null || endX == null || heroSlides.length <= 1) return;
+        const delta = endX - startX;
+        if (delta < -42) {
+          goToSlide(safeHeroIndex + 1);
+        } else if (delta > 42) {
+          goToSlide(safeHeroIndex - 1);
+        }
+      }}
+    >
+      <div className="lux-hero-art-stage" aria-hidden="true">
+        {previousBackdrop && !failedHeroImages.has(previousBackdrop.src) ? (
+          <img
+            key={`prev-${previousBackdrop.id}-${previousBackdrop.token}`}
+            src={previousBackdrop.src}
+            alt=""
+            aria-hidden="true"
+            decoding="async"
+            className="lux-hero-backdrop lux-hero-backdrop-previous"
+            onError={() => markHeroImageFailed(previousBackdrop.src)}
+          />
+        ) : null}
+        {heroImage ? (
+          <img
+            ref={backdropRef}
+            key={`backdrop-${currentHero.id}-${heroImage}`}
+            src={heroImage}
+            alt=""
+            decoding="async"
+            fetchPriority="high"
+            className="lux-hero-backdrop lux-hero-backdrop-animated"
+            onLoad={(event) => {
+              if (!imageElementMatchesUrl(event.currentTarget, heroImage)) return;
+              setHeroTint(sampleImageElementTint(event.currentTarget, heroImage));
+            }}
+            onError={() => {
+              markHeroImageFailed(heroImage);
+              setHeroTint(undefined);
+            }}
+          />
+        ) : (
+          <div className="lux-hero-backdrop lux-hero-backdrop-empty" />
+        )}
+      </div>
+      <div className="lux-hero-overlay" aria-hidden="true" />
+
+      <button
+        type="button"
+        className="lux-hero-card-link lux-discover-hero-surface-btn"
+        aria-label={`查看 ${currentHero.title} 详情`}
+        onClick={() => onSelectItem(currentHero)}
+      />
+
+      {heroSlides.length > 1 ? (
+        <div className="lux-hero-arrows">
+          <button
+            type="button"
+            className="lux-hero-arrow lux-hero-arrow--prev"
+            aria-label="上一部推荐"
+            onClick={() => goToSlide(safeHeroIndex - 1)}
+          >
+            <ChevronLeft size={20} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className="lux-hero-arrow lux-hero-arrow--next"
+            aria-label="下一部推荐"
+            onClick={() => goToSlide(safeHeroIndex + 1)}
+          >
+            <ChevronRight size={20} aria-hidden="true" />
+          </button>
+        </div>
+      ) : null}
+
+      <div
+        key={currentHero.id}
+        className="lux-hero-copy lux-hero-copy-animated lux-discover-hero-copy"
+        role="group"
+        aria-roledescription="slide"
+        aria-label={`第 ${safeHeroIndex + 1} 条热门，共 ${heroSlides.length} 条：${currentHero.title}`}
+      >
+        <div className="lux-eyebrow lux-discover-hero-kicker">
+          <span className="lux-discover-hero-rank-dot" aria-hidden="true" />
+          <span>本周热门 TOP {currentHero.rank}</span>
+        </div>
+
+        <h1 className={heroTitleClassName}>
+          <span className="lux-hero-title-text">{currentHero.title}</span>
+        </h1>
+
+        <div className="lux-hero-meta">
+          {currentHero.year ? <span>{currentHero.year}</span> : null}
+          {heroTypeWithGenres ? <span>{heroTypeWithGenres}</span> : null}
+        </div>
+
+        {heroRatingText ? (
+          <div className="lux-hero-ratings" aria-label={`评分 ${heroRatingText}`}>
+            <span className="lux-rating-badge">
+              <i className="lux-hero-rating-star" aria-hidden="true">★</i>
+              <strong>{heroRatingText}</strong>
+              <small>{currentHero.tmdbId ? "TMDB" : "评分"}</small>
+            </span>
+          </div>
+        ) : null}
+
+        {currentHero.overview ? <p>{currentHero.overview}</p> : null}
+
+        <div className="lux-discover-hero-actions">
+          {currentHero.localItemId ? (
+            <button
+              type="button"
+              className="lux-button lux-button-compact lux-button-primary lux-discover-hero-action"
+              onClick={() => navigate(`/items/${encodeURIComponent(currentHero.localItemId!)}`)}
+            >
+              <Play size={13} fill="currentColor" aria-hidden="true" />
+              <span>立即查看</span>
+            </button>
+          ) : canManageServer ? (
+            <button
+              type="button"
+              className="lux-button lux-button-compact lux-button-primary lux-discover-hero-action"
+              onClick={() => onSelectItem(currentHero)}
+            >
+              {currentHero.subscribed ? (
+                <Check size={14} aria-hidden="true" />
+              ) : (
+                <Plus size={14} aria-hidden="true" />
+              )}
+              <span>{currentHero.subscribed ? "已订阅" : "订阅追更"}</span>
+            </button>
+          ) : null}
+
+          <button
+            type="button"
+            className="lux-button lux-button-compact lux-button-glass lux-discover-hero-action"
+            onClick={() => onSelectItem(currentHero)}
+          >
+            <Info size={14} aria-hidden="true" />
+            <span>查看详情</span>
+          </button>
+        </div>
+      </div>
+
+      {heroSlides.length > 1 ? (
+        <div className="lux-hero-carousel-controls" aria-label="热门轮播切换">
+          <div className="lux-hero-dots">
+            {heroSlides.map((slide, index) => {
+              const isActive = index === safeHeroIndex;
+              const dotSize = `${discoverDotDiameterPx(index - safeHeroIndex)}px`;
+              return (
+                <button
+                  key={slide.id}
+                  type="button"
+                  aria-current={isActive ? "true" : undefined}
+                  aria-pressed={isActive ? pausedByDot : undefined}
+                  aria-label={`切换到 ${slide.title}`}
+                  style={{ "--lux-hero-dot-size": dotSize } as CSSProperties}
+                  className={
+                    isActive
+                      ? heroPaused
+                        ? "lux-hero-dot is-active is-paused"
+                        : "lux-hero-dot is-active"
+                      : "lux-hero-dot"
+                  }
+                  onClick={() => {
+                    if (isActive) {
+                      setPausedByDot((current) => !current);
+                    } else {
+                      goToSlide(index);
+                    }
+                  }}
+                >
+                  <span className="lux-hero-dot-circle" aria-hidden="true" />
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
+    </section>
+  );
+});
 
 type DiscoverCardProps = {
   item: DiscoverChartItem;
@@ -826,7 +861,7 @@ type DiscoverCardProps = {
   onSelect: (item: DiscoverChartItem) => void;
 };
 
-function DiscoverCard({
+const DiscoverCard = memo(function DiscoverCard({
   item,
   variant,
   showPlatformCount = false,
@@ -918,7 +953,7 @@ function DiscoverCard({
       </div>
     </button>
   );
-}
+});
 
 function discoverHeroTitleScale(title: string): "default" | "compact" | "small" {
   const length = title.trim().length;

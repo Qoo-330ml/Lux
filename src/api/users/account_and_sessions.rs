@@ -964,6 +964,35 @@ pub(super) async fn require_web_user_observing_device(
     }
 }
 
+pub(in super::super) async fn require_web_request(
+    headers: &HeaderMap,
+    state: &ReadyAppState,
+) -> Result<AuthenticatedWebRequest, Box<Response>> {
+    match resolve_web_principal_observing_device(headers, state, true).await? {
+        ResolvedWebPrincipal::SharedAdminApiKey(_) => Err(Box::new(
+            api_error(
+                headers,
+                StatusCode::UNAUTHORIZED,
+                lux::ApiErrorCode::AuthenticationRequired,
+                "需要用户身份",
+            )
+            .into_response(),
+        )),
+        ResolvedWebPrincipal::ClientTokenUser { user, client_ip } => Ok(AuthenticatedWebRequest {
+            user,
+            session_device_id: None,
+            client_ip,
+            is_client_token: true,
+        }),
+        ResolvedWebPrincipal::CookieSession { session, client_ip } => Ok(AuthenticatedWebRequest {
+            user: session.user,
+            session_device_id: session.device_id,
+            client_ip,
+            is_client_token: false,
+        }),
+    }
+}
+
 pub(in super::super) async fn require_web_request_with_csrf(
     headers: &HeaderMap,
     state: &ReadyAppState,

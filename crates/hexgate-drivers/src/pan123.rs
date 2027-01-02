@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -929,23 +929,15 @@ impl StorageDriver for Pan123Driver {
     ) -> Result<Vec<VfsFile>> {
         let start_id = self.resolve_ref_to_id(dir_id).await?;
         let start_path = normalize_cloud_path(root_path);
-        let mut queue = VecDeque::from([(start_id, start_path)]);
-        let mut out = Vec::new();
-        while let Some((cid, cpath)) = queue.pop_front() {
-            for mut entry in self.list_all_raw(cid, &cpath).await? {
-                if entry.path.is_empty() {
-                    entry.path = normalize_cloud_path(&format!("{cpath}/{}", entry.name));
-                }
-                if entry.is_dir {
-                    if let Ok(next_id) = parse_file_id(&entry.id) {
-                        queue.push_back((next_id, entry.path));
-                    }
-                } else {
-                    out.push(entry);
-                }
-            }
-        }
-        Ok(out)
+        crate::util::walk_flat_tree_concurrent(
+            start_id,
+            start_path,
+            crate::util::FLAT_TREE_CONCURRENCY_CLOUD,
+            crate::util::FLAT_TREE_DEFAULT_MAX_DEPTH,
+            |cid, cpath| async move { self.list_all_raw(cid, &cpath).await },
+            |entry| parse_file_id(&entry.id).ok(),
+        )
+        .await
     }
 
     async fn resolve_download(&self, pick_code: &str, _user_agent: &str) -> Result<DownloadInfo> {

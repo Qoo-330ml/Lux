@@ -17,7 +17,7 @@ impl Database {
         )
         .bind(user_id)
         .bind(item_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.read_pool())
         .await
         .map(|row| row.map(UserItemStateRow::into_state))
         .map_err(self.sqlx_err())
@@ -69,7 +69,7 @@ impl Database {
              WHERE is_enabled = 1 AND system_kind IS NULL
              ORDER BY name, id",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(self.read_pool())
         .await
         .map_err(self.sqlx_err())
     }
@@ -88,7 +88,7 @@ impl Database {
         )
         .bind(user_id)
         .bind(person_id)
-        .fetch_one(&self.pool)
+        .fetch_one(self.read_pool())
         .await
         .map(|value: i64| value != 0)
         .map_err(self.sqlx_err())
@@ -122,7 +122,7 @@ impl Database {
     ) -> Result<Option<bool>, StorageError> {
         self.query_scalar("SELECT is_enabled FROM installed_plugins WHERE plugin_id = ?")
             .bind(plugin_id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.read_pool())
             .await
             .map(|value: Option<i64>| value.map(|value| value != 0))
             .map_err(self.sqlx_err())
@@ -233,7 +233,7 @@ impl Database {
                 "SELECT key, value FROM server_settings
              WHERE key IN ('resume_played_percent', 'resume_min_ticks')",
             )
-            .fetch_all(&self.pool)
+            .fetch_all(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
         let percent = values
@@ -257,7 +257,7 @@ impl Database {
              WHERE user_id = ?",
         )
         .bind(user_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.read_pool())
         .await
         .map(|value: Option<i64>| value.unwrap_or(DEFAULT_PLAYED_PERCENT).clamp(1, 100))
         .map_err(self.sqlx_err())
@@ -274,7 +274,7 @@ impl Database {
                      (SELECT value FROM server_settings WHERE key = 'resume_min_ticks')",
             )
             .bind(user_id)
-            .fetch_one(&self.pool)
+            .fetch_one(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
         let played_percent = played_percent
@@ -292,7 +292,7 @@ impl Database {
             "SELECT value FROM server_settings
              WHERE key = 'force_admin_library_order'",
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.read_pool())
         .await
         .map(|value: Option<String>| value.as_deref() == Some("1"))
         .map_err(self.sqlx_err())
@@ -323,7 +323,7 @@ impl Database {
                 "SELECT value FROM server_settings
                  WHERE key = 'user_activity_retention_days'",
             )
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
         Ok(normalize_user_activity_retention_days(value))
@@ -372,7 +372,7 @@ impl Database {
                      ) THEN 1 ELSE 0 END",
                 )
                 .bind(library_id)
-                .fetch_one(&self.pool)
+                .fetch_one(self.read_pool())
                 .await
                 .map_err(self.sqlx_err())?;
             if enabled == 0 {
@@ -391,7 +391,7 @@ impl Database {
              WHERE user_id = ?",
         )
         .bind(user_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.read_pool())
         .await
         .map(|value: Option<i64>| value.unwrap_or(1) != 0)
         .map_err(self.sqlx_err())
@@ -413,7 +413,7 @@ impl Database {
                  ORDER BY tags.tag_kind, tags.tag",
             )
             .bind(user_id)
-            .fetch_all(&self.pool)
+            .fetch_all(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
         let Some(row) = rows.first() else {
@@ -969,7 +969,7 @@ impl Database {
                  FROM user_account_preferences WHERE user_id = ?",
             )
             .bind(user_id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
         let Some(row) = row else {
@@ -1135,7 +1135,7 @@ impl Database {
              ORDER BY created_at, id
              LIMIT 1",
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.read_pool())
         .await
         .map_err(self.sqlx_err())
     }
@@ -1174,7 +1174,7 @@ impl Database {
              ORDER BY position, library_id",
         )
         .bind(user_id)
-        .fetch_all(&self.pool)
+        .fetch_all(self.read_pool())
         .await
         .map_err(self.sqlx_err())
     }

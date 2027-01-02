@@ -122,10 +122,10 @@ const MediaRequestPosterCard = memo(function MediaRequestPosterCard({
           </div>
         )}
 
-        {/* Top-Left Status Glass Pill */}
+        {/* Top-Left Status Pill */}
         <span
           className={cn(
-            "pointer-events-none absolute left-1.5 top-1.5 sm:left-2 sm:top-2 inline-flex items-center rounded-full px-1.5 py-[2px] text-[10px] font-semibold leading-tight backdrop-blur-md shadow-sm",
+            "pointer-events-none absolute left-1.5 top-1.5 sm:left-2 sm:top-2 inline-flex items-center rounded-full px-1.5 py-[2px] text-[10px] font-semibold leading-tight shadow-sm",
             meta.pillClass,
           )}
         >
@@ -133,7 +133,7 @@ const MediaRequestPosterCard = memo(function MediaRequestPosterCard({
         </span>
 
         {/* Top-Right Heat / Requester Pill */}
-        <span className="pointer-events-none absolute right-1.5 top-1.5 sm:right-2 sm:top-2 inline-flex items-center gap-0.5 rounded-full bg-black/58 px-1.5 py-[2px] text-[10px] font-semibold leading-tight text-white/95 backdrop-blur-md tabular-nums">
+        <span className="pointer-events-none absolute right-1.5 top-1.5 sm:right-2 sm:top-2 inline-flex items-center gap-0.5 rounded-full bg-black/78 px-1.5 py-[2px] text-[10px] font-semibold leading-tight text-white/95 tabular-nums">
           {item.requester_count > 1 && <Flame className="h-2.5 w-2.5 text-amber-400" />}
           <span>{item.requester_count}人</span>
         </span>
@@ -143,7 +143,7 @@ const MediaRequestPosterCard = memo(function MediaRequestPosterCard({
           className="absolute inset-0 hidden sm:flex items-center justify-center bg-black/28 opacity-0 transition-opacity duration-150 group-hover:opacity-100"
           onClick={e => e.stopPropagation()}
         >
-          <div className="flex items-center gap-1 rounded-full border border-white/18 bg-black/65 p-1 backdrop-blur-md shadow-lg">
+          <div className="flex items-center gap-1 rounded-full border border-white/18 bg-black/82 p-1 shadow-lg">
             {canApprove && (
               <button
                 type="button"

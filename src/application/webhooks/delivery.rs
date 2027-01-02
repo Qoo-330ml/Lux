@@ -188,7 +188,17 @@ impl WebhookService {
         if deliveries.is_empty() {
             return Ok(0);
         }
-        let secrets = Arc::new(self.read_secrets().await?);
+        let secrets = self.read_secrets().await?;
+        // Share enrichment across all destinations of the same `event_id` in this batch so DB
+        // lookups, TMDB metadata hydration, and template rendering run once per event instead of
+        // once per destination.
+        let mut enriched_by_event: HashMap<String, Arc<tokio::sync::OnceCell<Arc<String>>>> =
+            HashMap::with_capacity(deliveries.len());
+        for delivery in &deliveries {
+            enriched_by_event
+                .entry(delivery.event_id.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new()));
+        }
         let mut pending = deliveries.into_iter();
         let mut processed = 0usize;
         let mut workers = JoinSet::new();
@@ -210,7 +220,15 @@ impl WebhookService {
             processed += 1;
             let service = self.clone();
             let secrets = Arc::clone(&secrets);
-            workers.spawn(async move { service.process_delivery(delivery, secrets).await });
+            let enriched_cell = enriched_by_event
+                .get(&delivery.event_id)
+                .cloned()
+                .unwrap_or_else(|| Arc::new(tokio::sync::OnceCell::new()));
+            workers.spawn(async move {
+                service
+                    .process_delivery(delivery, secrets, enriched_cell)
+                    .await
+            });
         }
         let mut first_error = None;
         while let Some(result) = workers.join_next().await {
@@ -241,7 +259,15 @@ impl WebhookService {
                 processed += 1;
                 let service = self.clone();
                 let secrets = Arc::clone(&secrets);
-                workers.spawn(async move { service.process_delivery(delivery, secrets).await });
+                let enriched_cell = enriched_by_event
+                    .get(&delivery.event_id)
+                    .cloned()
+                    .unwrap_or_else(|| Arc::new(tokio::sync::OnceCell::new()));
+                workers.spawn(async move {
+                    service
+                        .process_delivery(delivery, secrets, enriched_cell)
+                        .await
+                });
             }
         }
         if let Some(error) = first_error {
@@ -254,10 +280,16 @@ impl WebhookService {
         &self,
         delivery: StoredNotificationDelivery,
         secrets: Arc<BTreeMap<String, String>>,
+        enriched_cell: Arc<tokio::sync::OnceCell<Arc<String>>>,
     ) -> Result<(), WebhookError> {
         let secret = secrets.get(&delivery.destination_id).cloned();
-        let effective_payload = self
-            .enrich_delivery_payload_if_needed(&delivery.event_type, &delivery.payload_json)
+        let effective_payload = enriched_cell
+            .get_or_init(|| async {
+                let enriched = self
+                    .enrich_delivery_payload_if_needed(&delivery.event_type, &delivery.payload_json)
+                    .await;
+                Arc::new(enriched.into_owned())
+            })
             .await;
         let result = if delivery.provider_plugin_id == BUILTIN_WEBHOOK_PROVIDER_ID {
             match secret.as_deref() {
@@ -275,7 +307,7 @@ impl WebhookService {
                 None => Err(WebhookError::SecretUnavailable),
             }
         } else {
-            self.send_plugin(&delivery, &effective_payload, secret.as_ref())
+            self.send_plugin(&delivery, effective_payload.as_str(), secret.as_ref())
                 .await
         };
         match result {
@@ -1081,6 +1113,34 @@ mod tests {
         assert_eq!(parsed["image"], expected_image);
         assert_eq!(parsed["detailUrl"], expected_detail);
         assert_eq!(parsed["link"], expected_detail);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn secret_cache_reuses_arc_until_file_changes() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let temp_dir = tempfile::tempdir()?;
+        let config_dir = temp_dir.path().join("config");
+        let database = crate::storage::Database::connect(&crate::config::Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: config_dir.clone(),
+        })
+        .await?;
+        let service = WebhookService::new(database, config_dir)?;
+
+        service.set_secret("dest-1", Some("secret-v1")).await?;
+        let first = service.read_secrets().await?;
+        let second = service.read_secrets().await?;
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "unchanged secret file must reuse cached Arc without re-parsing disk"
+        );
+        assert_eq!(first.get("dest-1").map(String::as_str), Some("secret-v1"));
+
+        service.set_secret("dest-1", Some("secret-v2")).await?;
+        let third = service.read_secrets().await?;
+        assert!(!Arc::ptr_eq(&first, &third));
+        assert_eq!(third.get("dest-1").map(String::as_str), Some("secret-v2"));
         Ok(())
     }
 }

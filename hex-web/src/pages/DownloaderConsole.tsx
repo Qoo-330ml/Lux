@@ -29,20 +29,10 @@ import type {
   LandingCheckResult,
   PluginInstance,
 } from "@/pages/subscriptions/types"
-import AddTorrentDialog from "@/pages/downloaders/AddTorrentDialog"
-import GlobalLimitsDialog from "@/pages/downloaders/GlobalLimitsDialog"
-import TorrentDetailDrawer from "@/pages/downloaders/TorrentDetailDrawer"
-import AnalyticsPanel, { type SpeedPoint } from "@/pages/downloaders/AnalyticsPanel"
+import type { SpeedPoint } from "@/pages/downloaders/AnalyticsPanel"
 import ConsoleMetricsCards from "@/pages/downloaders/ConsoleMetricsCards"
 import { TorrentBatchActionBar, TorrentFilterBar } from "@/pages/downloaders/TorrentFilterBar"
 import TorrentTaskList from "@/pages/downloaders/TorrentTaskList"
-import {
-  BatchStrategyDialog,
-  DeleteTasksDialog,
-  MoveLocationDialog,
-  OrganizeTasksDialog,
-  ReplaceTrackerDialog,
-} from "@/pages/downloaders/ActionDialogs"
 import {
   ALL_VALUE,
   computeTaskSummary,
@@ -54,6 +44,25 @@ import { useDownloaderActions } from "@/pages/downloaders/useDownloaderActions"
 import { isTaskPaused } from "@/pages/downloaders/utils"
 
 const DownloadersPanel = lazy(() => import("@/pages/subscriptions/DownloadersPanel"))
+const AddTorrentDialog = lazy(() => import("@/pages/downloaders/AddTorrentDialog"))
+const GlobalLimitsDialog = lazy(() => import("@/pages/downloaders/GlobalLimitsDialog"))
+const TorrentDetailDrawer = lazy(() => import("@/pages/downloaders/TorrentDetailDrawer"))
+const AnalyticsPanel = lazy(() => import("@/pages/downloaders/AnalyticsPanel"))
+const MoveLocationDialog = lazy(() =>
+  import("@/pages/downloaders/ActionDialogs").then(m => ({ default: m.MoveLocationDialog })),
+)
+const OrganizeTasksDialog = lazy(() =>
+  import("@/pages/downloaders/ActionDialogs").then(m => ({ default: m.OrganizeTasksDialog })),
+)
+const DeleteTasksDialog = lazy(() =>
+  import("@/pages/downloaders/ActionDialogs").then(m => ({ default: m.DeleteTasksDialog })),
+)
+const ReplaceTrackerDialog = lazy(() =>
+  import("@/pages/downloaders/ActionDialogs").then(m => ({ default: m.ReplaceTrackerDialog })),
+)
+const BatchStrategyDialog = lazy(() =>
+  import("@/pages/downloaders/ActionDialogs").then(m => ({ default: m.BatchStrategyDialog })),
+)
 
 type DownloaderTab = "tasks" | "config"
 
@@ -634,19 +643,21 @@ export default function DownloaderConsole({ embedded = false }: { embedded?: boo
 
       {/* Collapsible Live Speed Chart & Site/Category Breakdown */}
       {showAnalytics && (
-        <AnalyticsPanel
-          tasks={tasks}
-          history={speedHistory}
-          isQB={isQB}
-          onSelectTracker={host => {
-            setTrackerFilter(host)
-            setPage(1)
-          }}
-          onSelectCategory={cat => {
-            setCategoryFilter(cat)
-            setPage(1)
-          }}
-        />
+        <Suspense fallback={<div className="h-44 animate-pulse rounded-[14px] bg-[var(--hg-settings-group)]" />}>
+          <AnalyticsPanel
+            tasks={tasks}
+            history={speedHistory}
+            isQB={isQB}
+            onSelectTracker={host => {
+              setTrackerFilter(host)
+              setPage(1)
+            }}
+            onSelectCategory={cat => {
+              setCategoryFilter(cat)
+              setPage(1)
+            }}
+          />
+        </Suspense>
       )}
 
       {/* Filter Pills + Search + Facets + Sort */}
@@ -711,8 +722,8 @@ export default function DownloaderConsole({ embedded = false }: { embedded?: boo
       />
 
       {/* Modals & Detail Drawer */}
-      {activeInstance && (
-        <>
+      {activeInstance && addOpen && (
+        <Suspense fallback={null}>
           <AddTorrentDialog
             open={addOpen}
             onOpenChange={setAddOpen}
@@ -723,7 +734,11 @@ export default function DownloaderConsole({ embedded = false }: { embedded?: boo
             existingCategories={summary.categories}
             onSubmitted={refreshActiveSilent}
           />
+        </Suspense>
+      )}
 
+      {activeInstance && limitsOpen && (
+        <Suspense fallback={null}>
           <GlobalLimitsDialog
             open={limitsOpen}
             onOpenChange={setLimitsOpen}
@@ -733,7 +748,11 @@ export default function DownloaderConsole({ embedded = false }: { embedded?: boo
             initialLimits={limits}
             onSaved={next => setLimits(next)}
           />
+        </Suspense>
+      )}
 
+      {activeInstance && inspectedTask && (
+        <Suspense fallback={null}>
           <TorrentDetailDrawer
             open={Boolean(inspectedTask)}
             onClose={() => setInspectedHash(null)}
@@ -745,92 +764,112 @@ export default function DownloaderConsole({ embedded = false }: { embedded?: boo
             onRequestMove={t => setMoveTargets([t])}
             onRequestDelete={t => setDeleteTargets([t])}
           />
-        </>
+        </Suspense>
       )}
 
-      <MoveLocationDialog
-        open={Boolean(moveTargets && moveTargets.length > 0)}
-        onOpenChange={open => {
-          if (!open) setMoveTargets(null)
-        }}
-        count={moveTargets?.length || 0}
-        initialPath={moveTargets?.[0]?.save_path || status?.default_save_path || ""}
-        busy={actions.busyAction === "move"}
-        onConfirm={async savePath => {
-          if (!moveTargets) return
-          const ok = await actions.moveTasks(moveTargets.map(t => t.info_hash), savePath)
-          if (ok) setMoveTargets(null)
-        }}
-      />
+      {moveTargets && moveTargets.length > 0 && (
+        <Suspense fallback={null}>
+          <MoveLocationDialog
+            open={Boolean(moveTargets && moveTargets.length > 0)}
+            onOpenChange={open => {
+              if (!open) setMoveTargets(null)
+            }}
+            count={moveTargets.length}
+            initialPath={moveTargets[0]?.save_path || status?.default_save_path || ""}
+            busy={actions.busyAction === "move"}
+            onConfirm={async savePath => {
+              if (!moveTargets) return
+              const ok = await actions.moveTasks(moveTargets.map(t => t.info_hash), savePath)
+              if (ok) setMoveTargets(null)
+            }}
+          />
+        </Suspense>
+      )}
 
-      <OrganizeTasksDialog
-        open={organizeOpen}
-        onOpenChange={setOrganizeOpen}
-        count={selectedHashes.size}
-        isQB={isQB}
-        existingCategories={summary.categories}
-        existingTags={summary.tags}
-        busy={actions.busyAction === "organize"}
-        onApplyCategory={async category => {
-          const ok = await actions.applyBatchCategory(Array.from(selectedHashes), category)
-          if (ok) setOrganizeOpen(false)
-        }}
-        onApplyTags={async (tags, mode) => {
-          const ok = await actions.applyBatchTags(Array.from(selectedHashes), tags, mode)
-          if (ok) setOrganizeOpen(false)
-        }}
-      />
+      {organizeOpen && (
+        <Suspense fallback={null}>
+          <OrganizeTasksDialog
+            open={organizeOpen}
+            onOpenChange={setOrganizeOpen}
+            count={selectedHashes.size}
+            isQB={isQB}
+            existingCategories={summary.categories}
+            existingTags={summary.tags}
+            busy={actions.busyAction === "organize"}
+            onApplyCategory={async category => {
+              const ok = await actions.applyBatchCategory(Array.from(selectedHashes), category)
+              if (ok) setOrganizeOpen(false)
+            }}
+            onApplyTags={async (tags, mode) => {
+              const ok = await actions.applyBatchTags(Array.from(selectedHashes), tags, mode)
+              if (ok) setOrganizeOpen(false)
+            }}
+          />
+        </Suspense>
+      )}
 
-      <DeleteTasksDialog
-        open={Boolean(deleteTargets && deleteTargets.length > 0)}
-        onOpenChange={open => {
-          if (!open) setDeleteTargets(null)
-        }}
-        names={(deleteTargets || []).map(t => t.name)}
-        busy={actions.busyAction === "delete"}
-        onConfirm={async deleteFiles => {
-          if (!deleteTargets) return
-          const hashes = deleteTargets.map(t => t.info_hash)
-          const ok = await actions.deleteTasks(hashes, deleteFiles)
-          if (ok) {
-            setDeleteTargets(null)
-            setSelectedHashes(prev => {
-              const next = new Set(prev)
-              for (const h of hashes) next.delete(h)
-              return next
-            })
-            if (inspectedHash && hashes.includes(inspectedHash)) {
-              setInspectedHash(null)
-            }
-          }
-        }}
-      />
+      {deleteTargets && deleteTargets.length > 0 && (
+        <Suspense fallback={null}>
+          <DeleteTasksDialog
+            open={Boolean(deleteTargets && deleteTargets.length > 0)}
+            onOpenChange={open => {
+              if (!open) setDeleteTargets(null)
+            }}
+            names={deleteTargets.map(t => t.name)}
+            busy={actions.busyAction === "delete"}
+            onConfirm={async deleteFiles => {
+              if (!deleteTargets) return
+              const hashes = deleteTargets.map(t => t.info_hash)
+              const ok = await actions.deleteTasks(hashes, deleteFiles)
+              if (ok) {
+                setDeleteTargets(null)
+                setSelectedHashes(prev => {
+                  const next = new Set(prev)
+                  for (const h of hashes) next.delete(h)
+                  return next
+                })
+                if (inspectedHash && hashes.includes(inspectedHash)) {
+                  setInspectedHash(null)
+                }
+              }
+            }}
+          />
+        </Suspense>
+      )}
 
-      <ReplaceTrackerDialog
-        open={replaceTrackerOpen}
-        onOpenChange={setReplaceTrackerOpen}
-        allTasks={tasks}
-        selectedHashes={Array.from(selectedHashes)}
-        busy={actions.busyAction === "replace-tracker"}
-        onConfirm={async params => {
-          const ok = await actions.replaceTrackers(params)
-          if (ok) setReplaceTrackerOpen(false)
-        }}
-      />
+      {replaceTrackerOpen && (
+        <Suspense fallback={null}>
+          <ReplaceTrackerDialog
+            open={replaceTrackerOpen}
+            onOpenChange={setReplaceTrackerOpen}
+            allTasks={tasks}
+            selectedHashes={Array.from(selectedHashes)}
+            busy={actions.busyAction === "replace-tracker"}
+            onConfirm={async params => {
+              const ok = await actions.replaceTrackers(params)
+              if (ok) setReplaceTrackerOpen(false)
+            }}
+          />
+        </Suspense>
+      )}
 
-      <BatchStrategyDialog
-        open={strategyOpen}
-        onOpenChange={setStrategyOpen}
-        count={selectedHashes.size}
-        isQB={isQB}
-        busy={actions.busyAction === "strategy"}
-        onApplyOption={patch => actions.applyBatchOption(Array.from(selectedHashes), patch)}
-        onQueueAction={action => actions.batchQueueAction(Array.from(selectedHashes), action)}
-        onApplyShareLimits={async (ratioLimit, seedingTimeMin) => {
-          const ok = await actions.applyBatchShareLimits(Array.from(selectedHashes), ratioLimit, seedingTimeMin)
-          if (ok) setStrategyOpen(false)
-        }}
-      />
+      {strategyOpen && (
+        <Suspense fallback={null}>
+          <BatchStrategyDialog
+            open={strategyOpen}
+            onOpenChange={setStrategyOpen}
+            count={selectedHashes.size}
+            isQB={isQB}
+            busy={actions.busyAction === "strategy"}
+            onApplyOption={patch => actions.applyBatchOption(Array.from(selectedHashes), patch)}
+            onQueueAction={action => actions.batchQueueAction(Array.from(selectedHashes), action)}
+            onApplyShareLimits={async (ratioLimit, seedingTimeMin) => {
+              const ok = await actions.applyBatchShareLimits(Array.from(selectedHashes), ratioLimit, seedingTimeMin)
+              if (ok) setStrategyOpen(false)
+            }}
+          />
+        </Suspense>
+      )}
     </div>
   )
 }

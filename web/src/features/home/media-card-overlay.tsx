@@ -20,7 +20,7 @@ type MediaCardOverlayProps = {
   onScrapeDanmaku: () => void;
   contextPoint?: { x: number; y: number } | null;
   onDelete: () => void;
-  onRefreshMetadata: () => void;
+  onRefreshMetadata: (mode?: MetadataRefreshMode) => void;
   refreshMode?: MetadataRefreshMode;
   onScanFolder: () => void;
   onLockMetadata: () => void;

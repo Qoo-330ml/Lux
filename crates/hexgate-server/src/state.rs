@@ -5,7 +5,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use dashmap::{DashMap, DashSet};
@@ -42,8 +42,9 @@ use hexgate_p115::{
     open115_binding_fingerprint, set_debug_115_enabled, set_debug_115_event_hook,
 };
 use hexgate_services::{
-    NotificationChannel, NotificationMessage, NotificationService, RichNotificationMessage,
-    ServicesHub, canonical_notification_event, is_notification_event_enabled, normalize_storage_id,
+    EmbyClientCache, EmbyHttpClient, NotificationChannel, NotificationMessage, NotificationService,
+    RichNotificationMessage, ServicesHub, canonical_notification_event,
+    is_notification_event_enabled, normalize_storage_id,
 };
 use hexgate_sources::ptadapter::{AdapterPackage, parse_package_json};
 use hexgate_sources::ptcatalog::DRIVER_CUSTOM_SCRIPT;
@@ -199,6 +200,27 @@ pub struct HexPoolSyncTelemetry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ws_last_event_at: Option<String>,
 }
+
+/// Short-TTL cached Emby playback access status + full group membership list (H-2).
+#[derive(Debug, Clone)]
+pub(crate) struct CachedEmbyUserAccess {
+    pub(crate) status: crate::auth::EmbyUserAccessStatus,
+    pub(crate) group_ids: Vec<String>,
+    pub(crate) cached_at: Instant,
+}
+
+/// Precomputed per-target Emby proxy policy (`allowed_hosts`, `no_redirect_policy`) keyed by
+/// a fast config digest (H-12).
+#[derive(Debug, Clone)]
+pub(crate) struct CachedEmbyProxyPolicy {
+    pub(crate) config_digest: u64,
+    pub(crate) allowed_hosts: Arc<[String]>,
+    pub(crate) no_redirect_policy: bool,
+}
+
+pub(crate) const EMBY_USER_ACCESS_CACHE_TTL: Duration = Duration::from_secs(10);
+pub(crate) const EMBY_USER_ACCESS_CACHE_MAX_ENTRIES: usize = 4096;
+pub(crate) const PATH_PICKCODE_L1_MAX_ENTRIES: usize = 16_384;
 
 /// Pending OAuth2 PKCE state for third-party cloud storage plugin authorization flows.
 #[derive(Debug, Clone)]
@@ -743,6 +765,11 @@ pub struct AppState {
     pub(crate) emby_source_cache: Arc<DashMap<String, (String, Instant)>>,
     pub(crate) emby_item_user_cache: Arc<DashMap<String, (String, Instant)>>,
     pub(crate) emby_host_dns_cache: Arc<DashMap<String, (Vec<std::net::IpAddr>, Instant)>>,
+    pub(crate) emby_client_cache: EmbyClientCache,
+    pub(crate) emby_user_access_cache: Arc<DashMap<String, CachedEmbyUserAccess>>,
+    pub(crate) binding_generation_cache: Arc<AtomicI64>,
+    pub(crate) path_pickcode_cache: Arc<DashMap<String, (String, i64)>>,
+    pub(crate) emby_proxy_policy_cache: Arc<DashMap<String, CachedEmbyProxyPolicy>>,
     pub(crate) p115_avatar_cache: Arc<DashMap<String, CachedP115Avatar>>,
     pub(crate) plugin_stream_modes: Arc<DashMap<String, String>>,
     pub(crate) proxy_http: reqwest::Client,
@@ -3406,6 +3433,11 @@ impl AppState {
             emby_source_cache: Arc::new(DashMap::new()),
             emby_item_user_cache: Arc::new(DashMap::new()),
             emby_host_dns_cache: Arc::new(DashMap::new()),
+            emby_client_cache: EmbyClientCache::new(),
+            emby_user_access_cache: Arc::new(DashMap::new()),
+            binding_generation_cache: Arc::new(AtomicI64::new(0)),
+            path_pickcode_cache: Arc::new(DashMap::new()),
+            emby_proxy_policy_cache: Arc::new(DashMap::new()),
             p115_avatar_cache: Arc::new(DashMap::new()),
             plugin_stream_modes: Arc::new(DashMap::new()),
             proxy_http,
@@ -5677,6 +5709,7 @@ impl AppState {
             for baseline_key in &bumped_baseline_keys {
                 let _ = self.store.delete_strm_baseline(baseline_key).await;
             }
+            self.set_cached_binding_generation(high_water);
             self.pool115.clear_direct_cache();
 
             let scopes_text = bumped
@@ -5712,9 +5745,148 @@ impl AppState {
                 "playback",
                 json!({ "binding_generation": high_water, "reason": reason }),
             );
+        } else {
+            let current_gen = self
+                .store
+                .get_binding_generation(BINDING_GENERATION_GLOBAL_SCOPE)
+                .await
+                .unwrap_or(1)
+                .max(1);
+            self.set_cached_binding_generation(current_gen);
         }
 
         bumped
+    }
+
+    /// Return a cached `Arc<EmbyHttpClient>` for the active `config.emby` (rebuilt only when
+    /// `(base_url, api_key)` changes).
+    pub fn shared_emby_client(&self) -> Option<Arc<EmbyHttpClient>> {
+        let emby_cfg = self.config.read().emby.clone();
+        self.emby_client_cache.get_or_build(&emby_cfg)
+    }
+
+    /// Return a cached `Arc<EmbyHttpClient>` for an explicit `EmbyConfig` snapshot.
+    pub fn shared_emby_client_for(
+        &self,
+        cfg: &hexgate_core::config::EmbyConfig,
+    ) -> Option<Arc<EmbyHttpClient>> {
+        self.emby_client_cache.get_or_build(cfg)
+    }
+
+    /// Invalidate cached `(EmbyUserAccessStatus, group_ids)` entries (specific user or all users).
+    pub fn invalidate_emby_user_access_cache(&self, user_key: Option<&str>) {
+        let Some(raw) = user_key.map(str::trim).filter(|s| !s.is_empty()) else {
+            self.emby_user_access_cache.clear();
+            return;
+        };
+        let needle_lower = raw.to_ascii_lowercase();
+        self.emby_user_access_cache.retain(|k, entry| {
+            if k.eq_ignore_ascii_case(&needle_lower) {
+                return false;
+            }
+            let (uid, uname) = match &entry.status {
+                crate::auth::EmbyUserAccessStatus::Allowed {
+                    user_id, user_name, ..
+                }
+                | crate::auth::EmbyUserAccessStatus::Banned {
+                    user_id, user_name, ..
+                }
+                | crate::auth::EmbyUserAccessStatus::Expired {
+                    user_id, user_name, ..
+                } => (user_id.as_str(), user_name.as_str()),
+            };
+            !uid.eq_ignore_ascii_case(raw) && !uname.eq_ignore_ascii_case(raw)
+        });
+    }
+
+    /// Read the cached global 115 binding generation (falling back to SQLite once on cold start).
+    pub(crate) async fn cached_binding_generation(&self) -> i64 {
+        let cached = self.binding_generation_cache.load(Ordering::Acquire);
+        if cached > 0 {
+            return cached;
+        }
+        let fresh = self
+            .store
+            .get_binding_generation(BINDING_GENERATION_GLOBAL_SCOPE)
+            .await
+            .unwrap_or(1)
+            .max(1);
+        self.binding_generation_cache
+            .store(fresh, Ordering::Release);
+        fresh
+    }
+
+    /// Update the cached global 115 binding generation and invalidate the L1 `path_pickcode` cache
+    /// whenever the generation advances.
+    pub(crate) fn set_cached_binding_generation(&self, next_gen: i64) {
+        let clean = next_gen.max(1);
+        let prev = self.binding_generation_cache.swap(clean, Ordering::AcqRel);
+        if prev != 0 && prev != clean {
+            self.path_pickcode_cache.clear();
+        }
+    }
+
+    /// Look up `path_pickcode` via the bounded L1 `DashMap` before querying SQLite.
+    pub(crate) async fn get_pickcode_by_path_cached(
+        &self,
+        normalized_path: &str,
+        binding_gen: i64,
+    ) -> Option<String> {
+        if normalized_path.is_empty() {
+            return None;
+        }
+        if let Some(entry) = self.path_pickcode_cache.get(normalized_path) {
+            if entry.1 >= binding_gen && !entry.0.is_empty() {
+                return Some(entry.0.clone());
+            }
+            drop(entry);
+            self.path_pickcode_cache.remove(normalized_path);
+        }
+        if let Ok(Some(pc)) = self
+            .store
+            .get_pickcode_by_path(normalized_path, binding_gen)
+            .await
+        {
+            self.put_path_pickcode_cache(normalized_path.to_owned(), pc.clone(), binding_gen);
+            return Some(pc);
+        }
+        None
+    }
+
+    /// Insert or refresh a bounded L1 `path_pickcode` entry.
+    pub(crate) fn put_path_pickcode_cache(
+        &self,
+        normalized_path: String,
+        pick_code: String,
+        binding_gen: i64,
+    ) {
+        if normalized_path.is_empty() || pick_code.is_empty() {
+            return;
+        }
+        if self.path_pickcode_cache.len() >= PATH_PICKCODE_L1_MAX_ENTRIES
+            && !self.path_pickcode_cache.contains_key(&normalized_path)
+        {
+            let to_drop: Vec<String> = self
+                .path_pickcode_cache
+                .iter()
+                .take(PATH_PICKCODE_L1_MAX_ENTRIES / 4)
+                .map(|e| e.key().clone())
+                .collect();
+            for k in to_drop {
+                self.path_pickcode_cache.remove(&k);
+            }
+        }
+        self.path_pickcode_cache
+            .insert(normalized_path, (pick_code, binding_gen));
+    }
+
+    /// Invalidate a single path or all entries in the L1 `path_pickcode` cache.
+    pub(crate) fn invalidate_path_pickcode_cache(&self, normalized_path: Option<&str>) {
+        if let Some(path) = normalized_path {
+            self.path_pickcode_cache.remove(path);
+        } else {
+            self.path_pickcode_cache.clear();
+        }
     }
 
     /// Drain newly auto-disabled 115 accounts from `Pool115` and atomically persist `enabled = false`
@@ -6178,6 +6350,8 @@ impl AppState {
     pub fn sync_runtime_from_config(&self) -> Result<usize> {
         let _sync_guard = self.runtime_sync_lock.lock();
         self.runtime_sync_count.fetch_add(1, Ordering::Relaxed);
+        self.emby_proxy_policy_cache.clear();
+        self.emby_client_cache.clear();
         let cfg = self.config.read().clone();
         let proxy = (!cfg.system.proxy.trim().is_empty()).then(|| cfg.system.proxy.clone());
 

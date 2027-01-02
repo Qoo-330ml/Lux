@@ -98,20 +98,16 @@ pub(in crate::storage::repository) fn catalog_filter_where_clause<'a>(
         if provider_id_equals.is_empty() {
             where_clause.push_str(" AND 1 = 0");
         } else {
-            let predicates = std::iter::repeat_n(
-                "(provider_filter.provider = ? AND provider_filter.provider_id = ?)",
+            let branches = std::iter::repeat_n(
+                "SELECT provider_filter.media_item_id
+                 FROM media_item_provider_ids provider_filter
+                 WHERE provider_filter.provider = ?
+                   AND provider_filter.provider_id = ?",
                 provider_id_equals.len(),
             )
             .collect::<Vec<_>>()
-            .join(" OR ");
-            where_clause.push_str(&format!(
-                " AND EXISTS (
-                     SELECT 1
-                     FROM media_item_provider_ids provider_filter
-                     WHERE provider_filter.media_item_id = mi.id
-                       AND ({predicates})
-                 )"
-            ));
+            .join(" UNION ALL ");
+            where_clause.push_str(&format!(" AND mi.id IN ({branches})"));
             for (provider, provider_id) in provider_id_equals {
                 binds.push(CatalogBind::Text(provider.as_str()));
                 binds.push(CatalogBind::Text(provider_id.as_str()));
@@ -251,10 +247,10 @@ pub(in crate::storage::repository) fn catalog_filter_where_clause<'a>(
             continue;
         }
         where_clause.push_str(&format!(
-            " AND EXISTS (
-                SELECT 1 FROM media_item_facets facet_filter
-                WHERE facet_filter.item_id = mi.id
-                  AND facet_filter.kind = '{kind}'
+            " AND mi.id IN (
+                SELECT facet_filter.item_id
+                FROM media_item_facets facet_filter
+                WHERE facet_filter.kind = '{kind}'
                   AND facet_filter.name_key IN ({})
             )",
             sql_placeholders(keys.len())
@@ -308,21 +304,22 @@ pub(in crate::storage::repository) fn catalog_filter_where_clause<'a>(
         binds.push(CatalogBind::Integer(1));
     }
     if let Some(resume) = is_resumable {
-        // Same decision as `Items/Resume`, expressed as a correlated existence check so the list
-        // keeps its one-row-per-item projection and its filtered `TotalRecordCount`.
+        // Same decision as `Items/Resume`, expressed as an uncorrelated `mi.id IN (...)` driver
+        // backed by `idx_user_item_state_next_up` so SQLite and PostgreSQL drive from the user's
+        // in-progress state rows instead of scanning every item in the library.
         where_clause.push_str(&format!(
-            " AND EXISTS (
-                SELECT 1
+            " AND mi.id IN (
+                SELECT resumable_state.item_id
                 FROM user_item_state resumable_state
+                JOIN media_items resumable_mi ON resumable_mi.id = resumable_state.item_id
                 WHERE resumable_state.user_id = ?
-                  AND resumable_state.item_id = mi.id
                   AND {}
                   AND {}
             )",
             resumable_state_predicate("resumable_state"),
             resumable_progress_predicate(
                 "resumable_state.position_ticks",
-                resume_runtime_ticks_sql()
+                &resume_runtime_ticks_sql_for("resumable_mi"),
             ),
         ));
         binds.push(CatalogBind::Text(user_id));
@@ -331,10 +328,10 @@ pub(in crate::storage::repository) fn catalog_filter_where_clause<'a>(
     }
     if metadata_pending {
         where_clause.push_str(
-            " AND EXISTS (
-                SELECT 1 FROM metadata_candidates pending_metadata
-                WHERE pending_metadata.item_id = mi.id
-                  AND pending_metadata.status = 'PENDING'
+            " AND mi.id IN (
+                SELECT pending_metadata.item_id
+                FROM metadata_candidates pending_metadata
+                WHERE pending_metadata.status = 'PENDING'
             )",
         );
     }
@@ -638,6 +635,37 @@ pub(in crate::storage::repository) fn resume_runtime_ticks_sql() -> &'static str
             LIMIT 1
         )
     )"
+}
+
+fn resume_runtime_ticks_sql_for(item_alias: &str) -> String {
+    format!(
+        "COALESCE(
+            NULLIF({item_alias}.runtime_ticks, 0),
+            (
+                SELECT ms_default.duration_ticks
+                FROM media_sources ms_default
+                JOIN filesystem_entries fe_default
+                  ON fe_default.id = ms_default.filesystem_entry_id
+                 AND fe_default.is_missing = 0
+                WHERE ms_default.item_id = {item_alias}.id
+                  AND ms_default.is_default = 1
+                  AND ms_default.duration_ticks > 0
+                ORDER BY ms_default.id
+                LIMIT 1
+            ),
+            (
+                SELECT ms_first.duration_ticks
+                FROM media_sources ms_first
+                JOIN filesystem_entries fe_first
+                  ON fe_first.id = ms_first.filesystem_entry_id
+                 AND fe_first.is_missing = 0
+                WHERE ms_first.item_id = {item_alias}.id
+                  AND ms_first.duration_ticks > 0
+                ORDER BY ms_first.id
+                LIMIT 1
+            )
+        )"
+    )
 }
 
 /// The user-state half of the continue-watching decision.
@@ -1071,6 +1099,216 @@ mod tests {
         }
         assert_eq!(content_rating_order("BBFC", "UNKNOWN"), None);
         assert_eq!(content_rating_order("UNKNOWN", "PG"), None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn catalog_filter_semi_joins_avoid_media_items_full_scan()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp, database) = test_database().await?;
+        let library_ids = vec!["semi-lib".to_owned()];
+        database
+            .query("INSERT INTO libraries (id, name, kind, is_enabled) VALUES ('semi-lib', 'Movies', 'MOVIE', 1)")
+            .execute(database.pool())
+            .await?;
+        database
+            .insert_user("semi-user", "semi-user", "Semi User", "hash", false, true)
+            .await?;
+        database
+            .query(
+                "INSERT INTO media_items (
+                     id, library_id, item_type, title, sort_title, runtime_ticks,
+                     provider_ids_json, identification_status, has_available_source
+                 ) VALUES
+                     ('semi-1', 'semi-lib', 'MOVIE', 'Alpha', 'alpha', 1000000,
+                      '{\"tmdb\":\"101\",\"imdb\":\"tt0000101\"}', 'LOCAL_CONFIRMED', 1),
+                     ('semi-2', 'semi-lib', 'MOVIE', 'Beta', 'beta', 1000000,
+                      '{\"tmdb\":\"202\"}', 'LOCAL_CONFIRMED', 1)",
+            )
+            .execute(database.pool())
+            .await?;
+        database
+            .query(
+                "INSERT INTO media_item_facets (item_id, kind, name_key, name) VALUES
+                     ('semi-1', 'GENRE', 'sci-fi', 'Sci-Fi'),
+                     ('semi-1', 'STUDIO', 'a24', 'A24')",
+            )
+            .execute(database.pool())
+            .await?;
+        database
+            .query(
+                "INSERT INTO user_item_state (user_id, item_id, position_ticks, is_played, is_favorite, hide_from_resume)
+                 VALUES ('semi-user', 'semi-1', 250000, 0, 0, 0)",
+            )
+            .execute(database.pool())
+            .await?;
+        database
+            .query(
+                "INSERT INTO metadata_candidates (id, item_id, provider, provider_id, score, status, candidate_json)
+                 VALUES ('cand-1', 'semi-2', 'tmdb', '202', 90, 'PENDING', '{}')",
+            )
+            .execute(database.pool())
+            .await?;
+
+        fn explain_filter<'a>(
+            filter: &CatalogFilterQuery<'a>,
+        ) -> (String, String, Vec<CatalogBind<'a>>) {
+            let (where_clause, binds) = catalog_filter_where_clause(filter);
+            let explain_sql = format!(
+                "EXPLAIN QUERY PLAN
+                 SELECT mi.id FROM media_items mi
+                 JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
+                 {where_clause}"
+            );
+            let select_sql = format!(
+                "SELECT mi.id FROM media_items mi
+                 JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
+                 {where_clause} ORDER BY mi.id"
+            );
+            (explain_sql, select_sql, binds)
+        }
+
+        let base_filter = || CatalogFilterQuery {
+            library_ids: &library_ids,
+            user_id: "semi-user",
+            item_types: &[],
+            excluded_item_types: &[],
+            item_ids: None,
+            person_id: None,
+            media_source_ids: None,
+            provider_id_equals: None,
+            years: &[],
+            genre_keys: &[],
+            studio_keys: &[],
+            is_played: None,
+            is_favorite: None,
+            is_resumable: None,
+            min_date_last_saved: None,
+            metadata_pending: false,
+            parent_id_scope: None,
+            content_restrictions: None,
+            sort_by: CatalogSort::SortName,
+            descending: false,
+            offset: 0,
+            limit: 20,
+            include_total: false,
+        };
+
+        // 1. AnyProviderIdEquals (multi-pair UNION ALL using covering index)
+        let pairs = vec![
+            ("tmdb".to_owned(), "101".to_owned()),
+            ("imdb".to_owned(), "tt0000101".to_owned()),
+        ];
+        let mut f_provider = base_filter();
+        f_provider.provider_id_equals = Some(&pairs);
+        let (exp, sel, binds) = explain_filter(&f_provider);
+        let plan: Vec<String> = bind_catalog_values(
+            database.query_dynamic(sqlx::AssertSqlSafe(exp)),
+            binds.iter().copied(),
+        )
+        .fetch_all(database.pool())
+        .await?
+        .into_iter()
+        .map(|row| row.get("detail"))
+        .collect();
+        assert!(
+            plan.iter().all(|d| !d.contains("SCAN mi")),
+            "AnyProviderIdEquals must not SCAN mi: {plan:?}"
+        );
+        assert!(
+            plan.iter()
+                .any(|d| d.contains("idx_media_item_provider_ids_provider_lookup")),
+            "AnyProviderIdEquals must use idx_media_item_provider_ids_provider_lookup: {plan:?}"
+        );
+        let ids: Vec<String> = bind_catalog_values(
+            database.query_scalar_dynamic(sqlx::AssertSqlSafe(sel)),
+            binds,
+        )
+        .fetch_all(database.pool())
+        .await?;
+        assert_eq!(ids, vec!["semi-1"]);
+
+        // 2. Genres / Studios
+        let genres = vec!["sci-fi".to_owned()];
+        let studios = vec!["a24".to_owned()];
+        let mut f_facets = base_filter();
+        f_facets.genre_keys = &genres;
+        f_facets.studio_keys = &studios;
+        let (exp, sel, binds) = explain_filter(&f_facets);
+        let plan: Vec<String> = bind_catalog_values(
+            database.query_dynamic(sqlx::AssertSqlSafe(exp)),
+            binds.iter().copied(),
+        )
+        .fetch_all(database.pool())
+        .await?
+        .into_iter()
+        .map(|row| row.get("detail"))
+        .collect();
+        assert!(
+            plan.iter().all(|d| !d.contains("SCAN mi")),
+            "Genres/Studios must not SCAN mi: {plan:?}"
+        );
+        let ids: Vec<String> = bind_catalog_values(
+            database.query_scalar_dynamic(sqlx::AssertSqlSafe(sel)),
+            binds,
+        )
+        .fetch_all(database.pool())
+        .await?;
+        assert_eq!(ids, vec!["semi-1"]);
+
+        // 3. IsResumable
+        let mut f_resume = base_filter();
+        f_resume.is_resumable = Some(super::ResumeThresholds {
+            minimum_ticks: 100_000,
+            played_percent: 90,
+        });
+        let (exp, sel, binds) = explain_filter(&f_resume);
+        let plan: Vec<String> = bind_catalog_values(
+            database.query_dynamic(sqlx::AssertSqlSafe(exp)),
+            binds.iter().copied(),
+        )
+        .fetch_all(database.pool())
+        .await?
+        .into_iter()
+        .map(|row| row.get("detail"))
+        .collect();
+        assert!(
+            plan.iter().all(|d| !d.contains("SCAN mi")),
+            "IsResumable must not SCAN mi: {plan:?}"
+        );
+        let ids: Vec<String> = bind_catalog_values(
+            database.query_scalar_dynamic(sqlx::AssertSqlSafe(sel)),
+            binds,
+        )
+        .fetch_all(database.pool())
+        .await?;
+        assert_eq!(ids, vec!["semi-1"]);
+
+        // 4. MetadataPending
+        let mut f_pending = base_filter();
+        f_pending.metadata_pending = true;
+        let (exp, sel, binds) = explain_filter(&f_pending);
+        let plan: Vec<String> = bind_catalog_values(
+            database.query_dynamic(sqlx::AssertSqlSafe(exp)),
+            binds.iter().copied(),
+        )
+        .fetch_all(database.pool())
+        .await?
+        .into_iter()
+        .map(|row| row.get("detail"))
+        .collect();
+        assert!(
+            plan.iter().all(|d| !d.contains("SCAN mi")),
+            "MetadataPending must not SCAN mi: {plan:?}"
+        );
+        let ids: Vec<String> = bind_catalog_values(
+            database.query_scalar_dynamic(sqlx::AssertSqlSafe(sel)),
+            binds,
+        )
+        .fetch_all(database.pool())
+        .await?;
+        assert_eq!(ids, vec!["semi-2"]);
+
         Ok(())
     }
 }

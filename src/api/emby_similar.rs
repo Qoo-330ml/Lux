@@ -116,57 +116,23 @@ pub(super) async fn emby_item_similar(
             return StatusCode::NOT_FOUND.into_response();
         }
     };
-    let mut items = match emby_catalog_items_for_user_with_preferred_source(
+    let enabled_image_types = query
+        .enable_image_types
+        .as_deref()
+        .map(parse_emby_image_types)
+        .filter(|types| !types.is_empty());
+    emby_catalog_similar_page_response(
         &state,
         &principal.user_id_string(),
         &page,
         query.fields.as_deref(),
         auth_principal.can_download(),
         auth_principal.can_manage_server(),
-        None,
+        query.enable_user_data != Some(false),
+        query.image_type_limit,
+        enabled_image_types.as_deref(),
     )
     .await
-    {
-        Ok(items) => items,
-        Err(status) => return status.into_response(),
-    };
-    apply_similar_item_options(&mut items, &query);
-    Json(json!({
-        "Items": items,
-        "TotalRecordCount": page.total,
-    }))
-    .into_response()
-}
-
-fn apply_similar_item_options(items: &mut [Value], query: &EmbySimilarQuery) {
-    let enabled_image_types = query
-        .enable_image_types
-        .as_deref()
-        .map(parse_emby_image_types)
-        .filter(|types| !types.is_empty());
-    for item in items {
-        let Some(object) = item.as_object_mut() else {
-            continue;
-        };
-        if query.enable_user_data == Some(false) {
-            object.remove("UserData");
-        }
-        // `ImageTypeLimit=0` means "no images"; negative values keep Emby's "unlimited" meaning.
-        if query.image_type_limit == Some(0) {
-            object.insert("ImageTags".to_owned(), json!({}));
-            object.insert("BackdropImageTags".to_owned(), json!([]));
-            continue;
-        }
-        if let Some(allowed) = enabled_image_types.as_ref() {
-            filter_image_tags(object, allowed);
-        }
-        if let Some(limit) = query.image_type_limit.filter(|limit| *limit > 0)
-            && let Some(Value::Array(backdrops)) = object.get_mut("BackdropImageTags")
-            && backdrops.len() > limit as usize
-        {
-            backdrops.truncate(limit as usize);
-        }
-    }
 }
 
 fn parse_emby_image_types(value: &str) -> Vec<String> {
@@ -176,13 +142,4 @@ fn parse_emby_image_types(value: &str) -> Vec<String> {
         .filter(|value| !value.is_empty())
         .map(|value| value.to_ascii_lowercase())
         .collect()
-}
-
-fn filter_image_tags(object: &mut serde_json::Map<String, Value>, allowed: &[String]) {
-    if let Some(Value::Object(tags)) = object.get_mut("ImageTags") {
-        tags.retain(|key, _| allowed.contains(&key.to_ascii_lowercase()));
-    }
-    if !allowed.iter().any(|allowed| allowed == "backdrop") {
-        object.insert("BackdropImageTags".to_owned(), json!([]));
-    }
 }

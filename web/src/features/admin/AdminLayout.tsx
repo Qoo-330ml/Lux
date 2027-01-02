@@ -1,7 +1,6 @@
 import "./admin.css";
-import "./users-workspace.css";
 import { MoreHorizontal, ShieldCheck } from "lucide-react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { NavLink, Outlet, useLocation } from "react-router-dom";
 import { useShellContext } from "../../components/layout/shell-context";
@@ -14,8 +13,11 @@ import { adminNav } from "./admin-nav-items";
 import { prefetchAdminPage } from "./admin-navigation";
 import { useAdminEvents } from "./useAdminEvents";
 import { HexAdminEventsBridge } from "../hex/HexAdminEventsBridge";
+import { HexBridgeProvider } from "../hex/HexBridgeProvider";
 
 export { adminNav };
+
+const EMPTY_PLUGIN_MOUNTS: PluginUiMountView[] = [];
 
 /** Phone bottom bar shows the first entries; the rest live in the "more" sheet.
  * `/admin/discover` lives in the outer mobile tabbar and is excluded from the console bar/sheet. */
@@ -49,47 +51,16 @@ export function AdminLayout() {
   const moreSheetRef = useRef<HTMLDivElement>(null);
   useAdminEvents();
 
-  const [pluginMounts, setPluginMounts] = useState<PluginUiMountView[]>(
-    () => queryClient.getQueryData<{ mounts?: PluginUiMountView[] }>(queryKeys.adminPluginUiMounts)?.mounts ?? [],
-  );
-
-  useEffect(() => {
-    let active = true;
-    const refreshMounts = () => {
-      if (typeof api.adminPluginUiMounts !== "function") return;
-      void api.adminPluginUiMounts()
-        .then((data) => {
-          if (active && Array.isArray(data?.mounts)) {
-            setPluginMounts(data.mounts);
-          }
-        })
-        .catch(() => {});
-    };
-
-    refreshMounts();
-    const unsubscribe = queryClient.getQueryCache().subscribe((event) => {
-      if (!event.query) return;
-      const key = event.query.queryKey;
-      const isPluginMountKey = key[0] === "admin" && key[1] === "plugins" && key[2] === "ui-mounts";
-      const isPluginsKey = key[0] === "admin" && key[1] === "plugins" && key.length <= 3;
-      if (isPluginMountKey && event.type === "removed") {
-        setPluginMounts([]);
-        return;
-      }
-      if (
-        isPluginsKey
-        && event.type === "updated"
-        && (event.action.type === "invalidate" || event.action.type === "success")
-      ) {
-        refreshMounts();
-      }
-    });
-
-    return () => {
-      active = false;
-      unsubscribe();
-    };
-  }, [queryClient]);
+  const pluginMountsQuery = useQuery({
+    queryKey: queryKeys.adminPluginUiMounts,
+    queryFn: () =>
+      typeof api.adminPluginUiMounts === "function"
+        ? api.adminPluginUiMounts()
+        : Promise.resolve({ mounts: EMPTY_PLUGIN_MOUNTS }),
+    staleTime: 60_000,
+    retry: false,
+  });
+  const pluginMounts = pluginMountsQuery.data?.mounts ?? EMPTY_PLUGIN_MOUNTS;
 
   const dynamicAdminNav = useMemo(
     () =>
@@ -177,8 +148,9 @@ export function AdminLayout() {
   ].filter(Boolean).join(" ");
 
   return (
-    <section className={layoutClassName}>
-      <HexAdminEventsBridge />
+    <HexBridgeProvider>
+      <section className={layoutClassName}>
+        <HexAdminEventsBridge />
       {!hasUnifiedSidebar ? (
         <aside className="lux-admin-sidebar" aria-label="管理员导航">
           <div className="lux-admin-sidebar-heading">
@@ -311,7 +283,8 @@ export function AdminLayout() {
           ) : null}
         </>
       ) : null}
-    </section>
+      </section>
+    </HexBridgeProvider>
   );
 }
 

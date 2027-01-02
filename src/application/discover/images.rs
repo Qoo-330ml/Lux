@@ -1,18 +1,23 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::Duration;
 
 use reqwest::{Client, Url};
 use sha2::{Digest, Sha256};
 use tokio::fs;
+use tokio::sync::{Notify, futures::OwnedNotified};
 
 use super::cn_hotlists::CN_BROWSER_UA;
 
 const ALLOWED_TMDB_SIZES: &[&str] = &["w185", "w300", "w342", "w500", "w780", "w1280"];
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_REMOTE_REGISTRY_ENTRIES: usize = 4096;
+const MAX_INFLIGHT_IMAGE_FETCHES: usize = 256;
 const IMAGE_FETCH_TIMEOUT: Duration = Duration::from_secs(12);
+const DEFAULT_IMAGE_BUFFER_CAPACITY: usize = 16 * 1024;
 
 /// Allowed CDN host suffixes for server-registered domestic chart posters.
 const ALLOWED_REMOTE_HOST_SUFFIXES: &[&str] = &[
@@ -49,6 +54,59 @@ pub enum DiscoverImageError {
     UpstreamFailed,
 }
 
+struct ImageInflightSlot {
+    notify: Arc<Notify>,
+    outcome: StdMutex<Option<Result<CachedDiscoverImage, DiscoverImageError>>>,
+}
+
+impl ImageInflightSlot {
+    fn new() -> Self {
+        Self {
+            notify: Arc::new(Notify::new()),
+            outcome: StdMutex::new(None),
+        }
+    }
+
+    fn set_outcome(&self, result: Result<CachedDiscoverImage, DiscoverImageError>) {
+        let mut guard = self
+            .outcome
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(result);
+    }
+
+    fn get_outcome(&self) -> Option<Result<CachedDiscoverImage, DiscoverImageError>> {
+        self.outcome
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+struct ImageInflightGuard {
+    in_flight: Arc<StdMutex<HashMap<String, Arc<ImageInflightSlot>>>>,
+    key: String,
+    slot: Arc<ImageInflightSlot>,
+}
+
+impl Drop for ImageInflightGuard {
+    fn drop(&mut self) {
+        {
+            let mut guard = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard
+                .get(&self.key)
+                .is_some_and(|current| Arc::ptr_eq(current, &self.slot))
+            {
+                guard.remove(&self.key);
+            }
+        }
+        self.slot.notify.notify_waiters();
+    }
+}
+
 /// Safe, SSRF-hardened image proxy and disk cache for Discover charts.
 ///
 /// - TMDb images only accept allowlisted sizes and single-segment image filenames.
@@ -58,6 +116,7 @@ pub enum DiscoverImageError {
 pub(crate) struct DiscoverImageProxy {
     cache_dir: Option<PathBuf>,
     remote_registry: Arc<RwLock<HashMap<String, RemoteImageTarget>>>,
+    in_flight: Arc<StdMutex<HashMap<String, Arc<ImageInflightSlot>>>>,
 }
 
 impl DiscoverImageProxy {
@@ -66,6 +125,67 @@ impl DiscoverImageProxy {
         Self {
             cache_dir,
             remote_registry: Arc::new(RwLock::new(HashMap::new())),
+            in_flight: Arc::new(StdMutex::new(HashMap::new())),
+        }
+    }
+
+    async fn coalesce_fetch<F, Fut>(
+        &self,
+        key: String,
+        mut fetch: F,
+    ) -> Result<CachedDiscoverImage, DiscoverImageError>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<CachedDiscoverImage, DiscoverImageError>>,
+    {
+        enum CoalesceRole {
+            Leader(ImageInflightGuard),
+            Follower {
+                slot: Arc<ImageInflightSlot>,
+                notified: Pin<Box<OwnedNotified>>,
+            },
+            Bypass,
+        }
+
+        loop {
+            let role = {
+                let mut guard = self
+                    .in_flight
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(existing) = guard.get(&key) {
+                    let slot = Arc::clone(existing);
+                    let mut notified = Box::pin(Arc::clone(&slot.notify).notified_owned());
+                    notified.as_mut().enable();
+                    CoalesceRole::Follower { slot, notified }
+                } else if guard.len() >= MAX_INFLIGHT_IMAGE_FETCHES {
+                    CoalesceRole::Bypass
+                } else {
+                    let slot = Arc::new(ImageInflightSlot::new());
+                    guard.insert(key.clone(), Arc::clone(&slot));
+                    CoalesceRole::Leader(ImageInflightGuard {
+                        in_flight: Arc::clone(&self.in_flight),
+                        key: key.clone(),
+                        slot,
+                    })
+                }
+            };
+
+            match role {
+                CoalesceRole::Follower { slot, notified } => {
+                    notified.await;
+                    if let Some(outcome) = slot.get_outcome() {
+                        return outcome;
+                    }
+                }
+                CoalesceRole::Leader(guard) => {
+                    let result = fetch().await;
+                    guard.slot.set_outcome(result.clone());
+                    drop(guard);
+                    return result;
+                }
+                CoalesceRole::Bypass => return fetch().await,
+            }
         }
     }
 
@@ -100,13 +220,18 @@ impl DiscoverImageProxy {
         Some(format!("/api/v1/discover/images/remote/{token}"))
     }
 
-    /// Fetches (or serves from disk cache) a TMDb image via the outbound proxy-aware HTTP client.
-    pub(crate) async fn fetch_tmdb_image(
+    /// Fetches (or serves from disk cache) a TMDb image, acquiring the outbound proxy-aware HTTP
+    /// client lazily only on a disk cache miss (and coalescing concurrent identical fetches).
+    pub(crate) async fn fetch_tmdb_image_with<F, Fut>(
         &self,
-        client: &Client,
         size: &str,
         raw_path: &str,
-    ) -> Result<CachedDiscoverImage, DiscoverImageError> {
+        mut get_client: F,
+    ) -> Result<CachedDiscoverImage, DiscoverImageError>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<Client, DiscoverImageError>>,
+    {
         let clean_name = validate_tmdb_size_and_path(size, raw_path)
             .ok_or(DiscoverImageError::InvalidRequest)?;
         let cache_path = self
@@ -120,26 +245,46 @@ impl DiscoverImageProxy {
             return Ok(cached);
         }
 
+        let flight_key = format!("tmdb:{size}:{clean_name}");
         let upstream_url = format!("https://image.tmdb.org/t/p/{size}/{clean_name}");
-        let bytes = fetch_image_bytes(client, &upstream_url, None).await?;
-        let content_type =
-            detect_image_content_type(&bytes).ok_or(DiscoverImageError::UpstreamFailed)?;
+        self.coalesce_fetch(flight_key, || {
+            let cache_path = cache_path.clone();
+            let upstream_url = upstream_url.clone();
+            let client_fut = get_client();
+            async move {
+                if let Some(ref path) = cache_path
+                    && let Some(cached) = read_cached_image(path).await
+                {
+                    return Ok(cached);
+                }
+                let client = client_fut.await?;
+                let bytes = fetch_image_bytes(&client, &upstream_url, None).await?;
+                let content_type =
+                    detect_image_content_type(&bytes).ok_or(DiscoverImageError::UpstreamFailed)?;
 
-        if let Some(ref path) = cache_path {
-            let _ = write_cached_image_atomic(path, &bytes).await;
-        }
-        Ok(CachedDiscoverImage {
-            bytes,
-            content_type,
+                if let Some(ref path) = cache_path {
+                    let _ = write_cached_image_atomic(path, &bytes).await;
+                }
+                Ok(CachedDiscoverImage {
+                    bytes,
+                    content_type,
+                })
+            }
         })
+        .await
     }
 
-    /// Fetches (or serves from disk cache) a registered domestic CDN poster image.
-    pub(crate) async fn fetch_remote_image(
+    /// Fetches (or serves from disk cache) a registered domestic CDN poster image, acquiring the
+    /// direct HTTP client lazily only on a disk cache miss (and coalescing concurrent fetches).
+    pub(crate) async fn fetch_remote_image_with<F, Fut>(
         &self,
-        direct_client: &Client,
         token: &str,
-    ) -> Result<CachedDiscoverImage, DiscoverImageError> {
+        mut get_client: F,
+    ) -> Result<CachedDiscoverImage, DiscoverImageError>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<Client, DiscoverImageError>>,
+    {
         if !is_valid_token(token) {
             return Err(DiscoverImageError::InvalidRequest);
         }
@@ -164,18 +309,34 @@ impl DiscoverImageProxy {
         }
         .ok_or(DiscoverImageError::NotFound)?;
 
-        let bytes =
-            fetch_image_bytes(direct_client, &target.url, target.referer.as_deref()).await?;
-        let content_type =
-            detect_image_content_type(&bytes).ok_or(DiscoverImageError::UpstreamFailed)?;
+        let flight_key = format!("remote:{token}");
+        self.coalesce_fetch(flight_key, || {
+            let cache_path = cache_path.clone();
+            let target = target.clone();
+            let client_fut = get_client();
+            async move {
+                if let Some(ref path) = cache_path
+                    && let Some(cached) = read_cached_image(path).await
+                {
+                    return Ok(cached);
+                }
+                let direct_client = client_fut.await?;
+                let bytes =
+                    fetch_image_bytes(&direct_client, &target.url, target.referer.as_deref())
+                        .await?;
+                let content_type =
+                    detect_image_content_type(&bytes).ok_or(DiscoverImageError::UpstreamFailed)?;
 
-        if let Some(ref path) = cache_path {
-            let _ = write_cached_image_atomic(path, &bytes).await;
-        }
-        Ok(CachedDiscoverImage {
-            bytes,
-            content_type,
+                if let Some(ref path) = cache_path {
+                    let _ = write_cached_image_atomic(path, &bytes).await;
+                }
+                Ok(CachedDiscoverImage {
+                    bytes,
+                    content_type,
+                })
+            }
         })
+        .await
     }
 }
 
@@ -284,13 +445,19 @@ async fn fetch_image_bytes(
     if !resp.status().is_success() {
         return Err(DiscoverImageError::UpstreamFailed);
     }
-    if let Some(len) = resp.content_length()
-        && len as usize > MAX_IMAGE_BYTES
-    {
-        return Err(DiscoverImageError::UpstreamFailed);
-    }
+    let initial_cap = match resp.content_length() {
+        Some(len) => {
+            if len > MAX_IMAGE_BYTES as u64 {
+                return Err(DiscoverImageError::UpstreamFailed);
+            }
+            usize::try_from(len)
+                .unwrap_or(DEFAULT_IMAGE_BUFFER_CAPACITY)
+                .min(MAX_IMAGE_BYTES)
+        }
+        None => DEFAULT_IMAGE_BUFFER_CAPACITY,
+    };
 
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(initial_cap);
     while let Some(chunk) = resp
         .chunk()
         .await
@@ -372,5 +539,82 @@ mod tests {
             Some("image/webp")
         );
         assert_eq!(detect_image_content_type(b"<svg></svg>"), None);
+    }
+
+    #[tokio::test]
+    async fn disk_cache_hit_skips_client_builder_and_coalesce_runs_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config_dir = temp.path().to_path_buf();
+        let proxy = DiscoverImageProxy::new(Some(&config_dir));
+        let cached_path = config_dir
+            .join("cache")
+            .join("discover")
+            .join("images")
+            .join("tmdb")
+            .join("w500")
+            .join("cached.jpg");
+        let jpeg_bytes = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        write_cached_image_atomic(&cached_path, &jpeg_bytes)
+            .await
+            .expect("write cached image");
+
+        let client_builds = Arc::new(AtomicUsize::new(0));
+        let builds_clone = Arc::clone(&client_builds);
+        let hit = proxy
+            .fetch_tmdb_image_with("w500", "/cached.jpg", move || {
+                let builds = Arc::clone(&builds_clone);
+                async move {
+                    builds.fetch_add(1, Ordering::SeqCst);
+                    Err(DiscoverImageError::UpstreamFailed)
+                }
+            })
+            .await
+            .expect("disk cache hit should succeed without building client");
+        assert_eq!(hit.bytes, jpeg_bytes);
+        assert_eq!(hit.content_type, "image/jpeg");
+        assert_eq!(client_builds.load(Ordering::SeqCst), 0);
+
+        let fetch_calls = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let p1 = proxy.clone();
+        let p2 = proxy.clone();
+        let c1 = Arc::clone(&fetch_calls);
+        let c2 = Arc::clone(&fetch_calls);
+        let b1 = Arc::clone(&barrier);
+        let b2 = Arc::clone(&barrier);
+        let (r1, r2) = tokio::join!(
+            p1.coalesce_fetch("tmdb:w500:same.jpg".to_owned(), move || {
+                let calls = Arc::clone(&c1);
+                let _b = Arc::clone(&b1);
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    Ok(CachedDiscoverImage {
+                        bytes: vec![0xFF, 0xD8, 0xFF, 0xE0],
+                        content_type: "image/jpeg",
+                    })
+                }
+            }),
+            async move {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let _ = b2;
+                p2.coalesce_fetch("tmdb:w500:same.jpg".to_owned(), move || {
+                    let calls = Arc::clone(&c2);
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Ok(CachedDiscoverImage {
+                            bytes: vec![0xFF, 0xD8, 0xFF, 0xE0],
+                            content_type: "image/jpeg",
+                        })
+                    }
+                })
+                .await
+            }
+        );
+        assert!(r1.is_ok());
+        assert!(r2.is_ok());
+        assert_eq!(fetch_calls.load(Ordering::SeqCst), 1);
     }
 }

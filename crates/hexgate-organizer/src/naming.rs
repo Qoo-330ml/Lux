@@ -1,11 +1,12 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::{OnceLock, RwLock};
 
 use hexgate_core::{
     CategoryPolicyConfig, CategoryRuleConfig, HexError, NamingPolicyConfig, OrganizerTaskConfig,
     Result, normalize_cloud_path,
 };
-use regex::RegexBuilder;
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 
 use crate::parser::{MediaKind, ParsedMedia, should_archive_to_extras};
@@ -667,6 +668,30 @@ fn normalize_resolution_token(raw: &str) -> String {
     }
 }
 
+const MAX_KEYWORD_REGEX_CACHE_ENTRIES: usize = 2048;
+
+fn cached_keyword_regex(pattern: &str) -> Option<Regex> {
+    static CACHE: OnceLock<RwLock<HashMap<String, Option<Regex>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(guard) = cache.read()
+        && let Some(cached) = guard.get(pattern)
+    {
+        return cached.clone();
+    }
+    let compiled = RegexBuilder::new(pattern)
+        .case_insensitive(true)
+        .size_limit(1 << 18)
+        .build()
+        .ok();
+    if let Ok(mut guard) = cache.write() {
+        if guard.len() >= MAX_KEYWORD_REGEX_CACHE_ENTRIES && !guard.contains_key(pattern) {
+            guard.clear();
+        }
+        guard.insert(pattern.to_owned(), compiled.clone());
+    }
+    compiled
+}
+
 fn matches_keyword_token(token: &str, haystacks: &[&str]) -> bool {
     let trimmed = token.trim();
     if trimmed.is_empty() {
@@ -681,11 +706,8 @@ fn matches_keyword_token(token: &str, haystacks: &[&str]) -> bool {
                 .chars()
                 .all(|c| matches!(c, 'i' | 'I' | 'm' | 'M' | 's' | 'S'));
             if flags_valid && !pattern.is_empty() {
-                return RegexBuilder::new(pattern)
-                    .case_insensitive(true)
-                    .size_limit(1 << 18)
-                    .build()
-                    .is_ok_and(|re| haystacks.iter().any(|h| re.is_match(h)));
+                return cached_keyword_regex(pattern)
+                    .is_some_and(|re| haystacks.iter().any(|h| re.is_match(h)));
             }
         }
     }

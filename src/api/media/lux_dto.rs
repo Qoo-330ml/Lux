@@ -838,6 +838,83 @@ impl<'a> LuxCatalogPageView<'a> {
     }
 }
 
+pub(in super::super) struct LuxCatalogItemsWithVirtualListView<'a> {
+    items: &'a [CatalogItem],
+    projection_state: &'a LuxCatalogProjectionState,
+    projection: crate::application::catalog::CatalogItemProjection,
+    virtual_items: &'a [Value],
+}
+
+impl Serialize for LuxCatalogItemsWithVirtualListView<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq =
+            serializer.serialize_seq(Some(self.items.len() + self.virtual_items.len()))?;
+        for item in self.items {
+            let view =
+                LuxCatalogProjectedItemView::for_list(item, self.projection_state, self.projection);
+            seq.serialize_element(&view)?;
+        }
+        for virtual_item in self.virtual_items {
+            seq.serialize_element(virtual_item)?;
+        }
+        seq.end()
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(in super::super) struct LuxCatalogPageWithVirtualItemsView<'a> {
+    has_next: bool,
+    items: LuxCatalogItemsWithVirtualListView<'a>,
+    page: i64,
+    page_size: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    total: Option<i64>,
+}
+
+impl<'a> LuxCatalogPageWithVirtualItemsView<'a> {
+    pub(in super::super) fn new(
+        page: &'a CatalogPage,
+        projection_state: &'a LuxCatalogProjectionState,
+        projection: crate::application::catalog::CatalogItemProjection,
+        virtual_items: &'a [Value],
+    ) -> Self {
+        Self {
+            has_next: page.has_next,
+            items: LuxCatalogItemsWithVirtualListView {
+                items: &page.items,
+                projection_state,
+                projection,
+                virtual_items,
+            },
+            page: page.offset / page.limit + 1,
+            page_size: page.limit,
+            total: page
+                .total_included
+                .then_some(page.total + virtual_items.len() as i64),
+        }
+    }
+}
+
+pub(in super::super) async fn lux_catalog_page_with_virtual_items_response_for_user(
+    catalog: &CatalogService,
+    user_id: &str,
+    page: &CatalogPage,
+    virtual_items: &[Value],
+) -> Result<Response, StorageError> {
+    if virtual_items.is_empty() {
+        return lux_catalog_page_response_for_user(catalog, user_id, page).await;
+    }
+    let projection_state = load_lux_catalog_projection_state(catalog, user_id, &page.items).await?;
+    Ok(Json(LuxCatalogPageWithVirtualItemsView::new(
+        page,
+        &projection_state,
+        crate::application::catalog::CatalogItemProjection::Full,
+        virtual_items,
+    ))
+    .into_response())
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(in super::super) struct LuxGlobalCollectionCardView<'a, T: Serialize> {

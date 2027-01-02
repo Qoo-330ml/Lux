@@ -801,7 +801,11 @@ mod tests {
             .map(|entry| entry.id.clone())
             .collect();
         database.reset_query_count();
-        assert!(database.remove_playlist_entries(&created.id, &to_remove).await?);
+        assert!(
+            database
+                .remove_playlist_entries(&created.id, &to_remove)
+                .await?
+        );
         assert!(
             database.query_count() <= 6,
             "remove_playlist_entries must chunk deletes + single renumber, got {} queries",

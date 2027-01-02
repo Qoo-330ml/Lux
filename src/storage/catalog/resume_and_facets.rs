@@ -1,6 +1,40 @@
 use super::*;
 use crate::storage::sql_helpers::{CatalogRepo, DEFAULT_SQL_IN_CHUNK_SIZE};
 
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Debug, Eq, PartialEq, sqlx::FromRow)]
+pub(crate) struct StoredCatalogItemKindAndParent {
+    pub(crate) id: String,
+    pub(crate) item_type: String,
+    pub(crate) parent_id: Option<String>,
+}
+
+fn next_iso_date_lower_bound(after_iso_date: &str) -> String {
+    let trimmed = after_iso_date.trim();
+    if trimmed.len() == 10 {
+        let bytes = trimmed.as_bytes();
+        if bytes[4] == b'-'
+            && bytes[7] == b'-'
+            && let (Ok(year), Ok(month_num), Ok(day)) = (
+                trimmed[0..4].parse::<i32>(),
+                trimmed[5..7].parse::<u8>(),
+                trimmed[8..10].parse::<u8>(),
+            )
+            && let Ok(month) = time::Month::try_from(month_num)
+            && let Ok(date) = time::Date::from_calendar_date(year, month, day)
+            && let Some(next_day) = date.next_day()
+        {
+            return format!(
+                "{:04}-{:02}-{:02}",
+                next_day.year(),
+                u8::from(next_day.month()),
+                next_day.day()
+            );
+        }
+    }
+    format!("{trimmed}\u{7f}")
+}
+
 /// Joins available `media_sources` and their `filesystem_entries` once per row in `selected_items`,
 /// avoiding the redundant `EXISTS` + `LEFT JOIN` double-probe on `filesystem_entries`.
 const SELECTED_ITEMS_AVAILABLE_SOURCE_JOIN: &str = "LEFT JOIN (
@@ -846,6 +880,10 @@ impl Database {
 
     /// Upcoming unplayed episodes whose ISO `premiere_date` is strictly after `after_iso_date`
     /// (`YYYY-MM-DD`, UTC), ordered soonest first.
+    ///
+    /// Uses a sargable `premiere_date >= next_day` predicate with literal `mi.item_type = 'EPISODE'`
+    /// so SQLite and PostgreSQL range-scan `idx_media_items_episode_premiere`, and computes the
+    /// filtered total in the same pass via `COUNT(*) OVER ()`.
     pub(crate) async fn list_upcoming_episode_ids(
         &self,
         filter: &CatalogFilterQuery<'_>,
@@ -857,47 +895,64 @@ impl Database {
             return Ok((Vec::new(), 0));
         }
         let (where_clause, filter_binds) = catalog_filter_where_clause(filter);
-        let count_sql = format!(
-            "SELECT COUNT(*)
-             FROM media_items mi
-             JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
-             {where_clause}
-               AND NULLIF(TRIM(mi.premiere_date), '') IS NOT NULL
-               AND SUBSTR(TRIM(mi.premiere_date), 1, 10) > ?"
-        );
-        let mut count_query = self.query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(count_sql));
-        count_query = bind_catalog_values(count_query, filter_binds.iter().copied());
-        let total = count_query
-            .bind(after_iso_date)
-            .fetch_one(self.read_pool())
-            .await
-            .map_err(self.sqlx_err())?;
-        if total <= 0 || offset >= total {
-            return Ok((Vec::new(), total.max(0)));
-        }
-        let page_sql = format!(
-            "SELECT mi.id
-             FROM media_items mi
-             JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
-             {where_clause}
-               AND NULLIF(TRIM(mi.premiere_date), '') IS NOT NULL
-               AND SUBSTR(TRIM(mi.premiere_date), 1, 10) > ?
-             ORDER BY SUBSTR(TRIM(mi.premiere_date), 1, 10) ASC,
-                      COALESCE(mi.season_number, 0) ASC,
-                      COALESCE(mi.episode_number, 0) ASC,
-                      mi.id ASC
-             LIMIT ? OFFSET ?"
-        );
-        let mut page_query = self.query_scalar_dynamic::<String>(sqlx::AssertSqlSafe(page_sql));
-        page_query = bind_catalog_values(page_query, filter_binds.iter().copied());
-        let ids = page_query
-            .bind(after_iso_date)
-            .bind(limit.clamp(1, 1000))
-            .bind(offset.max(0))
-            .fetch_all(self.read_pool())
-            .await
-            .map_err(self.sqlx_err())?;
-        Ok((ids, total))
+        let lower_bound = next_iso_date_lower_bound(after_iso_date);
+        let upcoming_predicate = "AND mi.item_type = 'EPISODE'
+               AND mi.premiere_date IS NOT NULL
+               AND mi.premiere_date <> ''
+               AND mi.premiere_date >= ?
+               AND SUBSTR(mi.premiere_date, 1, 10) > ?";
+        let effective_offset = offset.max(0);
+        let effective_limit = limit.clamp(0, 1000);
+        let rows = if effective_limit == 0 {
+            Vec::new()
+        } else {
+            let page_sql = format!(
+                "SELECT mi.id, COUNT(*) OVER () AS total_count
+                 FROM media_items mi
+                 JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
+                 {where_clause}
+                   {upcoming_predicate}
+                 ORDER BY SUBSTR(mi.premiere_date, 1, 10) ASC,
+                          COALESCE(mi.season_number, 0) ASC,
+                          COALESCE(mi.episode_number, 0) ASC,
+                          mi.id ASC
+                 LIMIT ? OFFSET ?"
+            );
+            let mut page_query =
+                self.query_as_dynamic::<(String, i64)>(sqlx::AssertSqlSafe(page_sql));
+            page_query = bind_catalog_values(page_query, filter_binds.iter().copied());
+            page_query
+                .bind(&lower_bound)
+                .bind(after_iso_date)
+                .bind(effective_limit)
+                .bind(effective_offset)
+                .fetch_all(self.read_pool())
+                .await
+                .map_err(self.sqlx_err())?
+        };
+        let total = if let Some((_, total_count)) = rows.first() {
+            *total_count
+        } else if effective_limit == 0 || effective_offset > 0 {
+            let count_sql = format!(
+                "SELECT COUNT(*)
+                 FROM media_items mi
+                 JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
+                 {where_clause}
+                   {upcoming_predicate}"
+            );
+            let mut count_query = self.query_scalar_dynamic::<i64>(sqlx::AssertSqlSafe(count_sql));
+            count_query = bind_catalog_values(count_query, filter_binds.iter().copied());
+            count_query
+                .bind(&lower_bound)
+                .bind(after_iso_date)
+                .fetch_one(self.read_pool())
+                .await
+                .map_err(self.sqlx_err())?
+        } else {
+            0
+        };
+        let ids = rows.into_iter().map(|(id, _)| id).collect();
+        Ok((ids, total.max(0)))
     }
 
     /// Distinct production years of the items the filter can see (newest first) with item
@@ -1382,10 +1437,46 @@ impl Database {
             .map_err(self.sqlx_err())
     }
 
+    /// Lightweight visibility + kind/parent probe for container routes (such as
+    /// `list_series_episodes`), avoiding `item_images`, `media_sources`, `filesystem_entries`,
+    /// and `media_streams` joins when only `item_type` and `parent_id` are needed.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn find_catalog_item_kind_and_parent(
+        &self,
+        item_id: &str,
+    ) -> Result<Option<StoredCatalogItemKindAndParent>, StorageError> {
+        let query = format!(
+            "SELECT mi.id, mi.item_type, mi.parent_id
+             FROM media_items mi
+             JOIN libraries l ON l.id = mi.library_id AND l.is_enabled = 1
+             WHERE mi.id = ? AND mi.removed_at IS NULL{CATALOG_VISIBLE_PREDICATE}
+             LIMIT 1"
+        );
+        self.query_as::<StoredCatalogItemKindAndParent>(sqlx::AssertSqlSafe(query))
+            .bind(item_id)
+            .fetch_optional(self.read_pool())
+            .await
+            .map_err(self.sqlx_err())
+    }
+
     pub(crate) async fn list_catalog_rows_by_ids(
         &self,
         item_ids: &[String],
     ) -> Result<Vec<StoredCatalogRow>, StorageError> {
+        self.list_catalog_rows_by_ids_with_projection(item_ids, CatalogRowProjection::Full)
+            .await
+    }
+
+    /// Hydrates a set of catalog item IDs with an explicit row projection so summary/card paths
+    /// can skip `media_streams` and `details_json`.
+    pub(crate) async fn list_catalog_rows_by_ids_with_projection(
+        &self,
+        item_ids: &[String],
+        projection: CatalogRowProjection,
+    ) -> Result<Vec<StoredCatalogRow>, StorageError> {
+        let stream_columns = catalog_stream_columns(projection);
+        let stream_join = catalog_stream_join(projection);
+        let stream_order = catalog_stream_order(projection);
         let mut rows = Vec::new();
         for item_ids in item_ids.chunks(500) {
             if item_ids.is_empty() {
@@ -1416,16 +1507,11 @@ impl Database {
                         ms.id AS source_id, ms.source_kind, ms.container, ms.size, ms.external_url,
                         ms.edition_name, ms.quality_label,
                         ms.bitrate, ms.duration_ticks, ms.is_default, ms.probe_status,
-                        mt.id AS stream_id, mt.stream_index, mt.stream_type,
-                        mt.codec, mt.language, mt.title AS stream_title,
-                        mt.details_json AS stream_details_json,
-                        mt.is_external AS stream_is_external,
-                        mt.is_default AS stream_is_default,
-                        mt.is_forced AS stream_is_forced
+                        {stream_columns}
                  FROM selected_items si
                  {SELECTED_ITEMS_AVAILABLE_SOURCE_JOIN}
-                 LEFT JOIN media_streams mt ON mt.media_source_id = ms.id
-                 ORDER BY si.sort_title, si.item_id, ms.id, mt.stream_index"
+                 {stream_join}
+                 ORDER BY si.sort_title, si.item_id, ms.id{stream_order}"
             );
             let binds = item_ids
                 .iter()

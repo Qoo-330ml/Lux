@@ -27,12 +27,6 @@ async fn json_response_etag(request: Request<Body>, next: Next) -> Response {
         return response;
     }
     let (mut parts, body) = response.into_parts();
-    // Only buffer bodies whose size is known up front: hyper adds `content-length` while sending, so
-    // the body's own hint is the reliable signal here.
-    match body.size_hint().exact() {
-        Some(length) if length <= JSON_ETAG_MAX_BYTES as u64 => {}
-        _ => return Response::from_parts(parts, body),
-    }
     // A handler that already declared a cache policy keeps it, and `no-store` responses are never
     // tagged: the middleware must not rewrite an explicit policy.
     let existing_cache_control = parts
@@ -45,6 +39,43 @@ async fn json_response_etag(request: Request<Body>, next: Next) -> Response {
         .is_some_and(|value| value.contains("no-store"))
     {
         return Response::from_parts(parts, body);
+    }
+    // If the handler already computed an ETag, reuse it directly without buffering or hashing
+    // the response body a second time.
+    if let Some(existing_etag) = parts.headers.get(header::ETAG).cloned() {
+        if let Ok(etag_str) = existing_etag.to_str()
+            && if_none_match
+                .as_ref()
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| if_none_match_value_matches(value, etag_str))
+        {
+            let mut not_modified = Response::new(Body::empty());
+            *not_modified.status_mut() = StatusCode::NOT_MODIFIED;
+            let headers = not_modified.headers_mut();
+            headers.insert(header::ETAG, existing_etag);
+            for name in [
+                header::CACHE_CONTROL,
+                header::VARY,
+                header::CONTENT_ENCODING,
+            ] {
+                if let Some(value) = parts.headers.get(&name) {
+                    headers.insert(name, value.clone());
+                }
+            }
+            return not_modified;
+        }
+        if existing_cache_control.is_none() {
+            parts
+                .headers
+                .insert(header::CACHE_CONTROL, header_value("private, no-cache"));
+        }
+        return Response::from_parts(parts, body);
+    }
+    // Only buffer bodies whose size is known up front: hyper adds `content-length` while sending, so
+    // the body's own hint is the reliable signal here.
+    match body.size_hint().exact() {
+        Some(length) if length <= JSON_ETAG_MAX_BYTES as u64 => {}
+        _ => return Response::from_parts(parts, body),
     }
     let bytes = match axum::body::to_bytes(body, JSON_ETAG_MAX_BYTES).await {
         Ok(bytes) => bytes,
@@ -469,9 +500,7 @@ fn apply_common_layers(router: Router, core: &CoreState, slots: RequestSlots) ->
         ))
         .layer(middleware::from_fn(attach_peer_address))
         .layer(middleware::from_fn(normalize_lux_api_key_query))
-        .layer(middleware::from_fn(trace_emby_playback_callback))
-        .layer(middleware::from_fn(trace_emby_playback_info))
-        .layer(middleware::from_fn(trace_emby_media_stream_failure))
+        .layer(middleware::from_fn(trace_emby_playback_routes))
         .layer(middleware::from_fn(
             reject_playback_token_outside_allow_list,
         ))

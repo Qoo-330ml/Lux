@@ -108,13 +108,8 @@ async fn login_background_uses_recent_posters_only_when_enabled()
         .await?;
     let auth = WebAuthService::new(database.clone())?;
     let emby_auth = EmbyAuthService::new(database.clone())?;
-    let app = app_with_state(AppState::ready(
-        config,
-        database.clone(),
-        setup,
-        auth,
-        emby_auth,
-    ));
+    let state = AppState::ready(config, database.clone(), setup, auth, emby_auth);
+    let app = app_with_state(state.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
@@ -320,13 +315,8 @@ for request_line in sys.stdin:
     setup.complete("Admin", "Admin", "correct password").await?;
     let auth = WebAuthService::new(database.clone())?;
     let emby_auth = EmbyAuthService::new(database.clone())?;
-    let app = app_with_state(AppState::ready(
-        config,
-        database.clone(),
-        setup,
-        auth,
-        emby_auth,
-    ));
+    let state = AppState::ready(config, database.clone(), setup, auth, emby_auth);
+    let app = app_with_state(state.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
@@ -397,6 +387,7 @@ for request_line in sys.stdin:
         .bind(plugin_id)
         .execute(database.pool())
         .await?;
+    state.invalidate_plugin_runtime_caches().await;
     let stale_background = client
         .get(format!("{base_url}/api/v1/auth/login-background"))
         .send()
@@ -415,6 +406,7 @@ for request_line in sys.stdin:
         .bind(plugin_id)
         .execute(database.pool())
         .await?;
+    state.invalidate_plugin_runtime_caches().await;
     let disabled_background = client
         .get(format!("{base_url}/api/v1/auth/login-background"))
         .send()
@@ -548,13 +540,8 @@ for request_line in sys.stdin:
     setup.complete("Admin", "Admin", "correct password").await?;
     let auth = WebAuthService::new(database.clone())?;
     let emby_auth = EmbyAuthService::new(database.clone())?;
-    let app = app_with_state(AppState::ready(
-        config.clone(),
-        database.clone(),
-        setup,
-        auth,
-        emby_auth,
-    ));
+    let state = AppState::ready(config.clone(), database.clone(), setup, auth, emby_auth);
+    let app = app_with_state(state.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
@@ -855,6 +842,7 @@ for request_line in sys.stdin:
         .bind(plugin_id)
         .execute(database.pool())
         .await?;
+    state.invalidate_plugin_runtime_caches().await;
     assert_eq!(
         client.get(&custom_image_url).send().await?.status(),
         reqwest::StatusCode::NOT_FOUND

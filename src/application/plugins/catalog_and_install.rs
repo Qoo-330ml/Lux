@@ -19,19 +19,35 @@ impl PluginService {
         limit: i64,
     ) -> Result<PluginPage, PluginServiceError> {
         let catalog = self.catalog_snapshot().await;
-        let notification_plugins = catalog
+        let mut notification_plugins = catalog
             .plugins
             .iter()
             .filter(|plugin| is_notification_plugin(plugin))
             .collect::<Vec<_>>();
-        let plugin_ids = notification_plugins
+        notification_plugins.sort_by(|left, right| left.manifest.id.cmp(&right.manifest.id));
+        let total = i64::try_from(notification_plugins.len()).unwrap_or(i64::MAX);
+        let start = offset.max(0).min(total) as usize;
+        let end = offset.max(0).saturating_add(limit.max(0)).min(total) as usize;
+        let page_plugins = &notification_plugins[start..end];
+        let plugin_ids = page_plugins
             .iter()
             .map(|plugin| plugin.manifest.id.clone())
             .collect::<Vec<_>>();
         let installation_statuses = self.cached_installation_statuses(&plugin_ids).await?;
+        let grant_plugin_ids: Vec<String> = page_plugins
+            .iter()
+            .filter(|plugin| {
+                installation_statuses.contains_key(&plugin.manifest.id)
+                    && !plugin.manifest.permissions.host_api.is_empty()
+            })
+            .map(|plugin| plugin.manifest.id.clone())
+            .collect();
+        if !grant_plugin_ids.is_empty() {
+            let _ = self.cached_granted_host_apis(&grant_plugin_ids).await?;
+        }
         let mut library_options = None;
-        let mut views = Vec::new();
-        for plugin in notification_plugins {
+        let mut views = Vec::with_capacity(page_plugins.len());
+        for plugin in page_plugins {
             let status = installation_statuses.get(&plugin.manifest.id).copied();
             let installed = status.is_some();
             let enabled = status == Some(true);
@@ -45,13 +61,9 @@ impl PluginService {
                 .await?,
             );
         }
-        views.sort_by(|left, right| left.id.cmp(&right.id));
-        let total = i64::try_from(views.len()).unwrap_or(i64::MAX);
-        let start = offset.max(0).min(total) as usize;
-        let end = offset.max(0).saturating_add(limit.max(0)).min(total) as usize;
         Ok(PluginPage {
             edition: self.current_edition().to_owned(),
-            plugins: views[start..end].to_vec(),
+            plugins: views,
             total,
             offset,
             limit,
@@ -64,18 +76,37 @@ impl PluginService {
         limit: i64,
         installed_only: bool,
     ) -> Result<PluginPage, PluginServiceError> {
+        enum ListPluginDescriptor<'a> {
+            Local {
+                plugin: &'a DiscoveredPlugin,
+                store_entry: Option<&'a PluginStoreEntry>,
+                installed: bool,
+                enabled: bool,
+            },
+            Remote {
+                entry: &'a PluginStoreEntry,
+                installed: bool,
+                enabled: bool,
+            },
+        }
+
         let current_edition = self.current_edition();
         let catalog = self.catalog_snapshot().await;
-        let store_index = self.store_index().await;
-        let mut views = Vec::with_capacity(catalog.plugins.len() + store_index.plugins.len() + 1);
+        let store_index = if installed_only {
+            self.cached_store_index_or_fallback().await
+        } else {
+            self.store_index().await
+        };
         let mut status_ids = Vec::with_capacity(catalog.plugins.len() + store_index.plugins.len());
         let mut status_id_set = HashSet::new();
-        for entry in &store_index.plugins {
-            if entry.is_hexgate_vfs() {
-                continue;
-            }
-            if status_id_set.insert(entry.id.clone()) {
-                status_ids.push(entry.id.clone());
+        if !installed_only {
+            for entry in &store_index.plugins {
+                if entry.is_hexgate_vfs() {
+                    continue;
+                }
+                if status_id_set.insert(entry.id.clone()) {
+                    status_ids.push(entry.id.clone());
+                }
             }
         }
         for plugin in &catalog.plugins {
@@ -84,7 +115,8 @@ impl PluginService {
             }
         }
         let installation_statuses = self.cached_installation_statuses(&status_ids).await?;
-        let mut library_options = None;
+        let mut descriptors =
+            Vec::with_capacity(catalog.plugins.len() + store_index.plugins.len() + 1);
         let mut listed_ids = HashSet::new();
         for entry in &store_index.plugins {
             if entry.is_hexgate_vfs() {
@@ -100,42 +132,18 @@ impl PluginService {
                 continue;
             }
             if let Some(plugin) = local_plugin {
-                let mut view = self
-                    .dynamic_view_with_library_options(
-                        plugin,
-                        installed,
-                        enabled,
-                        &mut library_options,
-                    )
-                    .await?;
-                if plugin.is_builtin() {
-                    view.latest_version = None;
-                    view.update_available = false;
-                } else {
-                    view.latest_version = Some(entry.version.clone());
-                    view.update_available = installed
-                        && entry.supports_edition(current_edition)
-                        && is_newer_version(&entry.version, &plugin.manifest.version);
-                    if view.compatible_editions.is_empty() && !entry.compatible_editions.is_empty()
-                    {
-                        view.compatible_editions = entry.compatible_editions.clone();
-                        view.compatible = entry.supports_edition(current_edition);
-                    }
-                    if view.icon_url.is_none() && entry.icon_url.is_some() {
-                        view.icon_url = Some(plugin_icon_endpoint_url(
-                            &view.id,
-                            view.version.as_deref().or(Some(entry.version.as_str())),
-                        ));
-                    }
-                }
-                views.push(view);
-            } else {
-                views.push(remote_plugin_view(
-                    entry,
-                    current_edition,
+                descriptors.push(ListPluginDescriptor::Local {
+                    plugin,
+                    store_entry: Some(entry),
                     installed,
                     enabled,
-                ));
+                });
+            } else {
+                descriptors.push(ListPluginDescriptor::Remote {
+                    entry,
+                    installed,
+                    enabled,
+                });
             }
             listed_ids.insert(entry.id.clone());
         }
@@ -147,23 +155,94 @@ impl PluginService {
             let (installed, enabled) =
                 effective_plugin_installation_state(plugin.is_builtin(), status);
             if !installed_only || installed {
-                views.push(
-                    self.dynamic_view_with_library_options(
-                        plugin,
-                        installed,
-                        enabled,
-                        &mut library_options,
-                    )
-                    .await?,
-                );
+                descriptors.push(ListPluginDescriptor::Local {
+                    plugin,
+                    store_entry: None,
+                    installed,
+                    enabled,
+                });
             }
         }
-        let total = i64::try_from(views.len()).unwrap_or(i64::MAX);
+        let total = i64::try_from(descriptors.len()).unwrap_or(i64::MAX);
         let start = offset.max(0).min(total) as usize;
         let end = (offset.max(0).saturating_add(limit.max(0))).min(total) as usize;
+        let page_descriptors = &descriptors[start..end];
+        let grant_plugin_ids: Vec<String> = page_descriptors
+            .iter()
+            .filter_map(|descriptor| match descriptor {
+                ListPluginDescriptor::Local {
+                    plugin,
+                    installed: true,
+                    ..
+                } if !plugin.manifest.permissions.host_api.is_empty() => {
+                    Some(plugin.manifest.id.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        if !grant_plugin_ids.is_empty() {
+            let _ = self.cached_granted_host_apis(&grant_plugin_ids).await?;
+        }
+        let mut library_options = None;
+        let mut views = Vec::with_capacity(page_descriptors.len());
+        for descriptor in page_descriptors {
+            match descriptor {
+                ListPluginDescriptor::Local {
+                    plugin,
+                    store_entry,
+                    installed,
+                    enabled,
+                } => {
+                    let mut view = self
+                        .dynamic_view_with_library_options(
+                            plugin,
+                            *installed,
+                            *enabled,
+                            &mut library_options,
+                        )
+                        .await?;
+                    if let Some(entry) = store_entry {
+                        if plugin.is_builtin() {
+                            view.latest_version = None;
+                            view.update_available = false;
+                        } else {
+                            view.latest_version = Some(entry.version.clone());
+                            view.update_available = *installed
+                                && entry.supports_edition(current_edition)
+                                && is_newer_version(&entry.version, &plugin.manifest.version);
+                            if view.compatible_editions.is_empty()
+                                && !entry.compatible_editions.is_empty()
+                            {
+                                view.compatible_editions = entry.compatible_editions.clone();
+                                view.compatible = entry.supports_edition(current_edition);
+                            }
+                            if view.icon_url.is_none() && entry.icon_url.is_some() {
+                                view.icon_url = Some(plugin_icon_endpoint_url(
+                                    &view.id,
+                                    view.version.as_deref().or(Some(entry.version.as_str())),
+                                ));
+                            }
+                        }
+                    }
+                    views.push(view);
+                }
+                ListPluginDescriptor::Remote {
+                    entry,
+                    installed,
+                    enabled,
+                } => {
+                    views.push(remote_plugin_view(
+                        entry,
+                        current_edition,
+                        *installed,
+                        *enabled,
+                    ));
+                }
+            }
+        }
         Ok(PluginPage {
             edition: current_edition.to_owned(),
-            plugins: views[start..end].to_vec(),
+            plugins: views,
             total,
             offset,
             limit,
@@ -174,9 +253,10 @@ impl PluginService {
         let requested_id = plugin_id.trim().to_owned();
         let catalog = self.catalog_snapshot().await;
         let plugin_id = self.canonical_plugin_id(&requested_id, &catalog);
+        let mut cached_store_index: Option<Arc<PluginStoreIndex>> = None;
         let plugin_id = if catalog.get(&plugin_id).is_none() {
-            self.store_index()
-                .await
+            let store_index = self.store_index().await;
+            let resolved = store_index
                 .plugins
                 .iter()
                 .filter(|entry| !entry.is_hexgate_vfs())
@@ -188,7 +268,9 @@ impl PluginService {
                             .any(|alias| alias.eq_ignore_ascii_case(&plugin_id))
                 })
                 .map(|entry| entry.id.clone())
-                .unwrap_or(plugin_id)
+                .unwrap_or(plugin_id);
+            cached_store_index = Some(store_index);
+            resolved
         } else {
             plugin_id
         };
@@ -222,11 +304,13 @@ impl PluginService {
                 });
             }
         } else {
-            let entry = self
-                .store_index()
-                .await
+            let store_index = match cached_store_index {
+                Some(index) => index,
+                None => self.store_index().await,
+            };
+            let entry = store_index
                 .plugins
-                .into_iter()
+                .iter()
                 .filter(|entry| !entry.is_hexgate_vfs())
                 .find(|entry| entry.id == plugin_id)
                 .ok_or_else(|| PluginServiceError::UnknownPlugin(plugin_id.clone()))?;
@@ -237,7 +321,7 @@ impl PluginService {
                     required_editions: entry.compatible_editions.clone(),
                 });
             }
-            self.install_remote_package(&entry, false).await?;
+            self.install_remote_package(entry, false).await?;
         }
         let current_catalog = self.catalog_snapshot().await;
         let requires_host_api_approval = current_catalog
@@ -404,6 +488,8 @@ impl PluginService {
             return Ok(false);
         }
         let version = validated_plugin.manifest.version.clone();
+        let validated_extracted_root = validated_plugin.root_path.clone();
+        let validated_manifest = validated_plugin.manifest.clone();
         let _catalog_refresh_guard = self.catalog_refresh_lock.lock().await;
         if self.catalog.read().await.get(plugin_id).is_some() {
             let _ = fs::remove_dir_all(&validation_dir).await;
@@ -421,36 +507,26 @@ impl PluginService {
             let _ = fs::remove_dir_all(&validation_dir).await;
             return Err(PluginServiceError::ConfigIo(error));
         }
-        let catalog = match discover_plugin_catalog(
-            plugin_dir.clone(),
-            Some((plugin_id.to_owned(), version.clone())),
+        let promoted_plugin = match promote_validated_archive_plugin(
+            &plugin_dir,
+            &destination,
+            &validated_extracted_root,
+            validated_manifest,
         )
         .await
         {
-            Ok(catalog) => catalog,
+            Ok(plugin) => plugin,
             Err(error) => {
                 let _ = fs::remove_file(&destination).await;
                 let _ = fs::remove_dir_all(&validation_dir).await;
                 return Err(error);
             }
         };
-        if !catalog
-            .get(plugin_id)
-            .is_some_and(|plugin| plugin.manifest.version == version)
-        {
-            tracing::warn!(
-                plugin_id,
-                expected_version = %version,
-                discovered_version = catalog.get(plugin_id).map(|plugin| plugin.manifest.version.as_str()),
-                failures = ?catalog.failures,
-                "staged bundled plugin archive did not match expected version"
-            );
-            let _ = fs::remove_file(&destination).await;
-            let _ = fs::remove_dir_all(&validation_dir).await;
-            return Err(PluginServiceError::Store(PluginStoreError::InvalidPackage));
-        }
         let _ = fs::remove_dir_all(&validation_dir).await;
-        *self.catalog.write().await = Arc::new(catalog);
+        let mut next_catalog = (**self.catalog.read().await).clone();
+        next_catalog.upsert_plugin(promoted_plugin);
+        next_catalog.merge_builtin_plugins(builtin::builtin_plugins());
+        *self.catalog.write().await = Arc::new(next_catalog);
         self.invalidate_all_runtime_caches().await;
         self.invalidate_scraper_client_cache();
         self.provider_cache.clear_provider(plugin_id).await;
@@ -501,8 +577,10 @@ impl PluginService {
             self.sync_chapter_detection_scheduled_tasks().await?;
         }
         self.sync_manifest_scheduled_tasks().await?;
-        let catalog = discover_plugin_catalog(self.config_dir.join("plugins"), None).await?;
-        *self.catalog.write().await = Arc::new(catalog);
+        let mut next_catalog = (**self.catalog.read().await).clone();
+        next_catalog.remove_plugin(&plugin_id);
+        next_catalog.merge_builtin_plugins(builtin::builtin_plugins());
+        *self.catalog.write().await = Arc::new(next_catalog);
         self.invalidate_all_runtime_caches().await;
         self.invalidate_scraper_client_cache();
         Ok(())
@@ -529,6 +607,7 @@ impl PluginService {
             .collect::<HashSet<_>>();
         let mut changed = false;
         for plugin_id in target_ids {
+            self.invalidate_config_cache(Some(&plugin_id)).await;
             let mut values = self.read_plugin_config(&plugin_id).await?;
             let Some(library_ids) = values.get_mut("libraryIds").and_then(Value::as_array_mut)
             else {
@@ -572,6 +651,7 @@ impl PluginService {
             .collect::<HashSet<_>>();
         let mut changed = false;
         for plugin_id in target_ids {
+            self.invalidate_config_cache(Some(&plugin_id)).await;
             let mut values = self.read_plugin_config(&plugin_id).await?;
             let Some(library_ids) = values.get_mut("libraryIds").and_then(Value::as_array_mut)
             else {
@@ -607,11 +687,10 @@ impl PluginService {
         if !self.database.has_plugin_installation(&plugin_id).await? {
             return Err(PluginServiceError::Unavailable(plugin_id));
         }
-        let entry = self
-            .store_index()
-            .await
+        let store_index = self.store_index_with_refresh(true).await;
+        let entry = store_index
             .plugins
-            .into_iter()
+            .iter()
             .find(|entry| entry.id == plugin_id)
             .ok_or_else(|| PluginServiceError::UnknownPlugin(plugin_id.clone()))?;
         let current_edition = self.current_edition();
@@ -625,7 +704,7 @@ impl PluginService {
         if !is_newer_version(&entry.version, &plugin.manifest.version) {
             return Err(PluginServiceError::NoUpdate);
         }
-        self.install_remote_package(&entry, true).await?;
+        self.install_remote_package(entry, true).await?;
         let current_catalog = self.catalog_snapshot().await;
         if let Some(updated_plugin) = current_catalog.get(&plugin_id)
             && !updated_plugin.manifest.permissions.host_api.is_empty()
@@ -803,22 +882,83 @@ impl PluginService {
                 PluginStoreError::StoreUnavailable,
             ));
         };
-        store
+        let saved = store
             .save_sources(sources)
             .await
-            .map_err(PluginServiceError::Store)
+            .map_err(PluginServiceError::Store)?;
+        *self.store_index_cache.write().await = None;
+        self.icon_cache.lock().await.clear();
+        Ok(saved)
     }
 
-    pub(super) async fn store_index(&self) -> PluginStoreIndex {
+    pub(super) async fn store_index(&self) -> Arc<PluginStoreIndex> {
+        self.store_index_with_refresh(false).await
+    }
+
+    pub(super) async fn store_index_with_refresh(
+        &self,
+        force_refresh: bool,
+    ) -> Arc<PluginStoreIndex> {
+        if !force_refresh {
+            let guard = self.store_index_cache.read().await;
+            if let Some((loaded_at, cached)) = guard.as_ref()
+                && loaded_at.elapsed() < PLUGIN_STORE_INDEX_CACHE_TTL
+            {
+                return Arc::clone(cached);
+            }
+        }
+        let _fetch_guard = self.store_index_fetch_lock.lock().await;
+        if !force_refresh {
+            let guard = self.store_index_cache.read().await;
+            if let Some((loaded_at, cached)) = guard.as_ref()
+                && loaded_at.elapsed() < PLUGIN_STORE_INDEX_CACHE_TTL
+            {
+                return Arc::clone(cached);
+            }
+        }
+        let fetched = Arc::new(self.fetch_store_index_uncached().await);
+        *self.store_index_cache.write().await = Some((Instant::now(), Arc::clone(&fetched)));
+        fetched
+    }
+
+    /// Returns a cached store index immediately for `installed_only` listings so installed-plugin
+    /// management never stalls waiting on outbound HTTPS store availability.
+    async fn cached_store_index_or_fallback(&self) -> Arc<PluginStoreIndex> {
+        let cached_entry = {
+            let guard = self.store_index_cache.read().await;
+            guard
+                .as_ref()
+                .map(|(loaded_at, index)| (*loaded_at, Arc::clone(index)))
+        };
+        if let Some((loaded_at, index)) = cached_entry {
+            if loaded_at.elapsed() >= PLUGIN_STORE_INDEX_CACHE_TTL {
+                self.spawn_store_index_background_refresh(true);
+            }
+            return index;
+        }
+        if self.store.is_none() {
+            return Arc::new(empty_store_index());
+        }
+        self.spawn_store_index_background_refresh(false);
+        Arc::new(PluginStore::default_index().unwrap_or_else(|_| empty_store_index()))
+    }
+
+    fn spawn_store_index_background_refresh(&self, force_refresh: bool) {
+        if self.store.is_none() || tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let service = self.clone();
+        tokio::spawn(async move {
+            let _ = service.store_index_with_refresh(force_refresh).await;
+        });
+    }
+
+    async fn fetch_store_index_uncached(&self) -> PluginStoreIndex {
         let Some(store) = self.store.as_ref() else {
             tracing::warn!(
                 "plugin store client is unavailable; returning empty remote store index"
             );
-            return PluginStoreIndex {
-                format_version: 1,
-                hexgate_registry: None,
-                plugins: Vec::new(),
-            };
+            return empty_store_index();
         };
         let results = store.fetch_catalogs().await;
         let total = results.len();
@@ -915,6 +1055,16 @@ impl PluginService {
             let _ = fs::remove_dir_all(&validation_dir).await;
             return Err(PluginServiceError::Store(PluginStoreError::InvalidPackage));
         };
+        if validated_plugin.manifest.version != entry.version {
+            tracing::warn!(
+                plugin_id = %entry.id,
+                expected_version = %entry.version,
+                discovered_version = %validated_plugin.manifest.version,
+                "installed plugin archive did not match expected catalog version"
+            );
+            let _ = fs::remove_dir_all(&validation_dir).await;
+            return Err(PluginServiceError::Store(PluginStoreError::InvalidPackage));
+        }
         let current_edition = self.current_edition();
         if !validated_plugin.manifest.supports_edition(current_edition) {
             let _ = fs::remove_dir_all(&validation_dir).await;
@@ -924,6 +1074,8 @@ impl PluginService {
                 required_editions: validated_plugin.manifest.compatible_editions.clone(),
             });
         }
+        let validated_extracted_root = validated_plugin.root_path.clone();
+        let validated_manifest = validated_plugin.manifest.clone();
         let _catalog_refresh_guard = self.catalog_refresh_lock.lock().await;
         if stop_running {
             self.supervisor.stop(&entry.id).await;
@@ -940,37 +1092,25 @@ impl PluginService {
             let _ = fs::remove_dir_all(&validation_dir).await;
             return Err(PluginServiceError::ConfigIo(error));
         }
-        // Keep the previous archives until the newly moved archive is visible in a
-        // fresh catalog. This matters for updates: a discovery failure must leave
-        // the old package available for the next attempt.
-        let catalog = match discover_plugin_catalog(
-            plugin_dir.clone(),
-            Some((entry.id.clone(), entry.version.clone())),
+        // Promote the already-validated `.extracted/{id}-{version}` directory directly into
+        // `plugins/.extracted/` and incrementally update the catalog without wiping or
+        // re-extracting untouched plugins.
+        let promoted_plugin = match promote_validated_archive_plugin(
+            &plugin_dir,
+            &destination,
+            &validated_extracted_root,
+            validated_manifest,
         )
         .await
         {
-            Ok(catalog) => catalog,
+            Ok(plugin) => plugin,
             Err(error) => {
                 let _ = fs::remove_file(&destination).await;
                 let _ = fs::remove_dir_all(&validation_dir).await;
                 return Err(error);
             }
         };
-        if !catalog
-            .get(&entry.id)
-            .is_some_and(|plugin| plugin.manifest.version == entry.version)
-        {
-            tracing::warn!(
-                plugin_id = %entry.id,
-                expected_version = %entry.version,
-                discovered_version = catalog.get(&entry.id).map(|plugin| plugin.manifest.version.as_str()),
-                failures = ?catalog.failures,
-                "installed plugin archive did not match expected catalog version"
-            );
-            let _ = fs::remove_file(&destination).await;
-            let _ = fs::remove_dir_all(&validation_dir).await;
-            return Err(PluginServiceError::Store(PluginStoreError::InvalidPackage));
-        }
+        let target_extracted_root = promoted_plugin.root_path.clone();
         let mut entries = fs::read_dir(&plugin_dir)
             .await
             .map_err(PluginServiceError::ConfigIo)?;
@@ -995,8 +1135,25 @@ impl PluginService {
                 let _ = fs::remove_file(path).await;
             }
         }
+        let extracted_base = plugin_dir.join(".extracted");
+        if let Ok(mut extracted_entries) = fs::read_dir(&extracted_base).await {
+            while let Ok(Some(entry_result)) = extracted_entries.next_entry().await {
+                let path = entry_result.path();
+                if path != target_extracted_root
+                    && path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| is_plugin_extracted_dir_name(name, &entry.id))
+                {
+                    let _ = remove_directory_if_present(&path).await;
+                }
+            }
+        }
         let _ = fs::remove_dir_all(&validation_dir).await;
-        *self.catalog.write().await = Arc::new(catalog);
+        let mut next_catalog = (**self.catalog.read().await).clone();
+        next_catalog.upsert_plugin(promoted_plugin);
+        next_catalog.merge_builtin_plugins(builtin::builtin_plugins());
+        *self.catalog.write().await = Arc::new(next_catalog);
         self.invalidate_all_runtime_caches().await;
         self.invalidate_scraper_client_cache();
         self.provider_cache.clear_provider(&entry.id).await;
@@ -1070,6 +1227,19 @@ impl PluginService {
         }
         let needs_config_stamp = !is_notification_plugin(plugin)
             && (!plugin.manifest.config_fields.is_empty() || is_media_probe_plugin(plugin));
+        let fast_ttl = if needs_config_stamp {
+            PLUGIN_CONFIG_STAT_TTL
+        } else {
+            PLUGIN_RUNTIME_CACHE_TTL
+        };
+        {
+            let cache = self.runtime_cache.read().await;
+            if let Some(availability) =
+                cache.get_fresh_availability_without_stat(&plugin.manifest.id, fast_ttl)
+            {
+                return Ok(availability);
+            }
+        }
         let config_stamp = if needs_config_stamp {
             Some(config_file_stamp(&self.config_dir, &plugin.manifest.id).await?)
         } else {
@@ -1078,7 +1248,20 @@ impl PluginService {
         let observed_generations = {
             let cache = self.runtime_cache.read().await;
             match cache.get_availability(&plugin.manifest.id, config_stamp) {
-                Ok(availability) => return Ok(availability),
+                Ok(availability) => {
+                    let generations = (
+                        cache.config_generation,
+                        cache.installation_generation,
+                        cache.grants_generation,
+                    );
+                    drop(cache);
+                    self.runtime_cache.write().await.touch_availability(
+                        &plugin.manifest.id,
+                        config_stamp,
+                        generations,
+                    );
+                    return Ok(availability);
+                }
                 Err(generations) => generations,
             }
         };
@@ -1186,23 +1369,27 @@ impl PluginService {
         let config_fields = self
             .config_fields_for_plugin_with_libraries(plugin, libraries)
             .await?;
-        let mut stored_values = self.read_plugin_config(&plugin.manifest.id).await?;
-        if is_chapter_detector_plugin(plugin) {
-            stored_values.remove("libraryIds");
-        }
-        let config_values = normalize_plugin_config_for_fields(
-            plugin,
-            &config_fields,
-            merge_default_config_values(&config_fields, stored_values),
-        );
-        let public_config_values = public_config_values(&config_fields, &config_values);
-        // Notification fields describe one destination, not the installed provider, so their
-        // requiredness is enforced when an administrator creates or updates a notification
-        // destination. A provider without a destination yet is still selectable.
-        let configured = is_notification_plugin(plugin)
-            || config_fields.is_empty()
-            || (validate_config_values(&config_fields, &config_values).is_ok()
-                && validate_dynamic_plugin_config(plugin, &config_values).is_ok());
+        let (public_config_values, configured) = if config_fields.is_empty() {
+            (Map::new(), true)
+        } else {
+            let mut stored_values = self.read_plugin_config(&plugin.manifest.id).await?;
+            if is_chapter_detector_plugin(plugin) {
+                stored_values.remove("libraryIds");
+            }
+            let config_values = normalize_plugin_config_for_fields(
+                plugin,
+                &config_fields,
+                merge_default_config_values(&config_fields, stored_values),
+            );
+            let public_values = public_config_values(&config_fields, &config_values);
+            // Notification fields describe one destination, not the installed provider, so their
+            // requiredness is enforced when an administrator creates or updates a notification
+            // destination. A provider without a destination yet is still selectable.
+            let configured = is_notification_plugin(plugin)
+                || (validate_config_values(&config_fields, &config_values).is_ok()
+                    && validate_dynamic_plugin_config(plugin, &config_values).is_ok());
+            (public_values, configured)
+        };
         let declared_host_api = plugin.manifest.permissions.host_api.clone();
         let granted_host_api = if installed && !declared_host_api.is_empty() {
             self.cached_granted_host_api(&plugin.manifest.id)
@@ -1453,6 +1640,65 @@ async fn find_bundled_plugin_archives(
     }
     candidates.sort_by(|left, right| right.file_name().cmp(&left.file_name()));
     Ok(candidates)
+}
+
+fn empty_store_index() -> PluginStoreIndex {
+    PluginStoreIndex {
+        format_version: 1,
+        hexgate_registry: None,
+        plugins: Vec::new(),
+    }
+}
+
+async fn promote_validated_archive_plugin(
+    plugin_dir: &Path,
+    destination: &Path,
+    validated_extracted_root: &Path,
+    manifest: crate::application::plugin_protocol::PluginManifest,
+) -> Result<DiscoveredPlugin, PluginServiceError> {
+    let extracted_base = plugin_dir.join(".extracted");
+    fs::create_dir_all(&extracted_base)
+        .await
+        .map_err(PluginServiceError::ConfigIo)?;
+    let target_extracted = extracted_base.join(format!("{}-{}", manifest.id, manifest.version));
+    remove_directory_if_present(&target_extracted)
+        .await
+        .map_err(PluginServiceError::ConfigIo)?;
+    let moved_extracted = fs::rename(validated_extracted_root, &target_extracted)
+        .await
+        .is_ok();
+    let archive_path = destination.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        if moved_extracted {
+            crate::application::plugin_runtime::finalize_promoted_archive_plugin(
+                &archive_path,
+                &target_extracted,
+                manifest,
+            )
+        } else {
+            crate::application::plugin_runtime::discover_single_archive(&archive_path)
+        }
+    })
+    .await
+    .map_err(|error| {
+        PluginServiceError::ConfigIo(io::Error::other(format!(
+            "plugin promotion task failed: {error}"
+        )))
+    })?
+    .map_err(|error| {
+        tracing::warn!(%error, "failed to finalize promoted plugin archive");
+        PluginServiceError::Store(PluginStoreError::InvalidPackage)
+    })
+}
+
+fn is_plugin_extracted_dir_name(dir_name: &str, plugin_id: &str) -> bool {
+    let Some(version) = dir_name
+        .strip_prefix(plugin_id)
+        .and_then(|rest| rest.strip_prefix('-'))
+    else {
+        return false;
+    };
+    is_valid_archive_semver(version)
 }
 
 fn is_plugin_archive_filename(file_name: &str, plugin_id: &str) -> bool {

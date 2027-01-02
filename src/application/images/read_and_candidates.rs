@@ -523,6 +523,149 @@ pub(super) fn conflict_free_image_stem(
     Some(format!("{episode_stem}-{suffix}"))
 }
 
+type ParentStemImageIndex = HashMap<(Option<PathBuf>, String), Vec<(String, i64)>>;
+
+pub(super) struct IndexedImageCanonicalIndex {
+    fallback_exact: HashSet<(String, i64, PathBuf)>,
+    by_exact_path: HashMap<PathBuf, Vec<(String, i64)>>,
+    by_parent_stem: ParentStemImageIndex,
+    non_utf8_fallback: Vec<(String, i64, PathBuf)>,
+}
+
+impl IndexedImageCanonicalIndex {
+    pub(super) async fn build(indexed_images: &[StoredItemImage]) -> Result<Self, ImageWriteError> {
+        let mut fallback_exact = HashSet::new();
+        let mut by_exact_path: HashMap<PathBuf, Vec<(String, i64)>> =
+            HashMap::with_capacity(indexed_images.len());
+        let mut by_parent_stem: ParentStemImageIndex = HashMap::with_capacity(indexed_images.len());
+        let mut non_utf8_fallback = Vec::new();
+
+        for image in indexed_images {
+            let canonical = canonical_path_for_comparison(Path::new(&image.local_path)).await?;
+            let normalized_type = image.image_type.to_ascii_uppercase();
+            if is_fallback_image_source(&image.source) {
+                fallback_exact.insert((
+                    normalized_type.clone(),
+                    image.image_index,
+                    canonical.clone(),
+                ));
+            }
+            by_exact_path
+                .entry(canonical.clone())
+                .or_default()
+                .push((normalized_type.clone(), image.image_index));
+            if let Some(stem) = canonical.file_stem() {
+                if let Some(stem_str) = stem.to_str() {
+                    by_parent_stem
+                        .entry((
+                            canonical.parent().map(Path::to_path_buf),
+                            stem_str.to_ascii_lowercase(),
+                        ))
+                        .or_default()
+                        .push((normalized_type, image.image_index));
+                } else {
+                    non_utf8_fallback.push((normalized_type, image.image_index, canonical));
+                }
+            }
+        }
+
+        Ok(Self {
+            fallback_exact,
+            by_exact_path,
+            by_parent_stem,
+            non_utf8_fallback,
+        })
+    }
+
+    pub(super) fn is_fallback(
+        &self,
+        image_type: &str,
+        image_index: i64,
+        comparable_path: &Path,
+    ) -> bool {
+        self.fallback_exact.contains(&(
+            image_type.to_ascii_uppercase(),
+            image_index,
+            comparable_path.to_path_buf(),
+        ))
+    }
+
+    pub(super) fn is_owned_by_other_row(
+        &self,
+        image_type: &str,
+        image_index: i64,
+        comparable_path: &Path,
+    ) -> bool {
+        let target_type = image_type.to_ascii_uppercase();
+        if let Some(owners) = self.by_exact_path.get(comparable_path)
+            && owners
+                .iter()
+                .any(|(kind, idx)| kind != &target_type || *idx != image_index)
+        {
+            return true;
+        }
+        if let Some(stem) = comparable_path.file_stem() {
+            if let Some(stem_str) = stem.to_str() {
+                let key = (
+                    comparable_path.parent().map(Path::to_path_buf),
+                    stem_str.to_ascii_lowercase(),
+                );
+                if let Some(owners) = self.by_parent_stem.get(&key)
+                    && owners
+                        .iter()
+                        .any(|(kind, idx)| kind != &target_type || *idx != image_index)
+                {
+                    return true;
+                }
+            } else {
+                for (kind, idx, path) in &self.non_utf8_fallback {
+                    if (kind != &target_type || *idx != image_index)
+                        && image_paths_conflict(path, comparable_path)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+pub(super) struct DirectoryImageStemIndex {
+    by_stem: HashMap<String, PathBuf>,
+}
+
+impl DirectoryImageStemIndex {
+    pub(super) fn from_paths(mut paths: Vec<PathBuf>) -> Self {
+        paths.sort_by(|left, right| left.to_string_lossy().cmp(&right.to_string_lossy()));
+        let mut by_stem = HashMap::new();
+        for path in paths {
+            let known_extension = path
+                .extension()
+                .and_then(|value| value.to_str())
+                .is_some_and(|value| {
+                    matches!(
+                        value.to_ascii_lowercase().as_str(),
+                        "jpg" | "jpeg" | "png" | "webp"
+                    )
+                });
+            if !known_extension {
+                continue;
+            }
+            if let Some(stem) = path.file_stem().and_then(|value| value.to_str()) {
+                by_stem.entry(stem.to_ascii_lowercase()).or_insert(path);
+            }
+        }
+        Self { by_stem }
+    }
+
+    pub(super) fn find_first<'a>(&'a self, stems: &[String]) -> Option<&'a PathBuf> {
+        stems
+            .iter()
+            .find_map(|stem| self.by_stem.get(&stem.to_ascii_lowercase()))
+    }
+}
+
 /// Whether `path` is registered to a different image row of the item.
 ///
 /// A path registered by another index of the same type is foreign too, so a read for
@@ -612,41 +755,6 @@ pub(super) async fn find_image_path_at_index(
 ) -> Result<Option<PathBuf>, ImageWriteError> {
     let stems = image_lookup_stems(image_type, movie_stem, episode_stem, image_index)?;
     find_existing_image_path(directory, &stems, None).await
-}
-
-pub(super) fn find_existing_image_path_in_paths(
-    paths: &[PathBuf],
-    stems: &[String],
-) -> Option<PathBuf> {
-    let mut candidates = paths
-        .iter()
-        .filter(|path| {
-            let matches_stem = path
-                .file_stem()
-                .and_then(|value| value.to_str())
-                .is_some_and(|value| stems.iter().any(|stem| value.eq_ignore_ascii_case(stem)));
-            let known_extension = path
-                .extension()
-                .and_then(|value| value.to_str())
-                .is_some_and(|value| {
-                    matches!(
-                        value.to_ascii_lowercase().as_str(),
-                        "jpg" | "jpeg" | "png" | "webp"
-                    )
-                });
-            matches_stem && known_extension
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    candidates.sort_by(|left, right| left.to_string_lossy().cmp(&right.to_string_lossy()));
-    stems.iter().find_map(|stem| {
-        candidates.iter().find_map(|path| {
-            path.file_stem()
-                .and_then(|value| value.to_str())
-                .is_some_and(|value| value.eq_ignore_ascii_case(stem))
-                .then(|| path.clone())
-        })
-    })
 }
 
 pub(super) async fn read_image_directory_entries(
@@ -1376,45 +1484,282 @@ pub(super) fn modified_stamp(metadata: &std::fs::Metadata) -> Option<(u64, u32)>
     })
 }
 
-#[derive(Default)]
-pub(super) struct ImageResolutionCache {
-    entries: HashMap<ImageResolutionKey, ResolvedItemImage>,
-    insertion_order: VecDeque<ImageResolutionKey>,
+struct LruSlot<K, V> {
+    key: K,
+    value: V,
+    prev: Option<usize>,
+    next: Option<usize>,
 }
 
-impl ImageResolutionCache {
-    pub(super) fn get(&self, key: &ImageResolutionKey) -> Option<&ResolvedItemImage> {
-        self.entries.get(key)
-    }
+struct O1LruMap<K, V> {
+    capacity: usize,
+    index: HashMap<K, usize>,
+    slots: Vec<Option<LruSlot<K, V>>>,
+    free: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+}
 
-    pub(super) fn insert(&mut self, key: ImageResolutionKey, image: ResolvedItemImage) {
-        if let Some(existing) = self.entries.get_mut(&key) {
-            *existing = image;
-            return;
-        }
-        while self.entries.len() >= IMAGE_RESOLUTION_CACHE_CAPACITY {
-            let Some(evicted) = self.insertion_order.pop_front() else {
-                break;
-            };
-            self.entries.remove(&evicted);
-        }
-        self.insertion_order.push_back(key.clone());
-        self.entries.insert(key, image);
-    }
-
-    fn remove(&mut self, key: &ImageResolutionKey) {
-        if self.entries.remove(key).is_none() {
-            return;
-        }
-        if let Some(position) = self.insertion_order.iter().position(|entry| entry == key) {
-            self.insertion_order.remove(position);
+impl<K: Eq + std::hash::Hash + Clone, V> O1LruMap<K, V> {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            index: HashMap::new(),
+            slots: Vec::new(),
+            free: Vec::new(),
+            head: None,
+            tail: None,
         }
     }
 
     #[cfg(test)]
-    pub(super) fn len(&self) -> usize {
-        self.entries.len()
+    fn get(&self, key: &K) -> Option<&V> {
+        let &slot_idx = self.index.get(key)?;
+        self.slots
+            .get(slot_idx)
+            .and_then(Option::as_ref)
+            .map(|slot| &slot.value)
     }
+
+    fn get_touch(&mut self, key: &K) -> Option<&V> {
+        let slot_idx = *self.index.get(key)?;
+        self.move_to_front(slot_idx);
+        self.slots
+            .get(slot_idx)
+            .and_then(Option::as_ref)
+            .map(|slot| &slot.value)
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        if let Some(&slot_idx) = self.index.get(&key) {
+            if let Some(Some(slot)) = self.slots.get_mut(slot_idx) {
+                slot.value = value;
+            }
+            self.move_to_front(slot_idx);
+            return;
+        }
+        while self.index.len() >= self.capacity {
+            if !self.pop_tail() {
+                break;
+            }
+        }
+        let old_head = self.head;
+        let new_slot = LruSlot {
+            key: key.clone(),
+            value,
+            prev: None,
+            next: old_head,
+        };
+        let slot_idx = if let Some(reused) = self.free.pop() {
+            if let Some(cell) = self.slots.get_mut(reused) {
+                *cell = Some(new_slot);
+            }
+            reused
+        } else {
+            let idx = self.slots.len();
+            self.slots.push(Some(new_slot));
+            idx
+        };
+        if let Some(head_idx) = old_head
+            && let Some(Some(head_slot)) = self.slots.get_mut(head_idx)
+        {
+            head_slot.prev = Some(slot_idx);
+        }
+        self.head = Some(slot_idx);
+        if self.tail.is_none() {
+            self.tail = Some(slot_idx);
+        }
+        self.index.insert(key, slot_idx);
+    }
+
+    fn remove(&mut self, key: &K) -> Option<V> {
+        let slot_idx = self.index.remove(key)?;
+        self.unlink(slot_idx);
+        let removed = self.slots.get_mut(slot_idx).and_then(Option::take)?;
+        self.free.push(slot_idx);
+        Some(removed.value)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    fn pop_tail(&mut self) -> bool {
+        let Some(tail_idx) = self.tail else {
+            return false;
+        };
+        self.unlink(tail_idx);
+        if let Some(removed) = self.slots.get_mut(tail_idx).and_then(Option::take) {
+            self.index.remove(&removed.key);
+            self.free.push(tail_idx);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn unlink(&mut self, slot_idx: usize) {
+        let (prev, next) = match self.slots.get(slot_idx).and_then(Option::as_ref) {
+            Some(slot) => (slot.prev, slot.next),
+            None => return,
+        };
+        match prev {
+            Some(prev_idx) => {
+                if let Some(Some(prev_slot)) = self.slots.get_mut(prev_idx) {
+                    prev_slot.next = next;
+                }
+            }
+            None => self.head = next,
+        }
+        match next {
+            Some(next_idx) => {
+                if let Some(Some(next_slot)) = self.slots.get_mut(next_idx) {
+                    next_slot.prev = prev;
+                }
+            }
+            None => self.tail = prev,
+        }
+        if let Some(Some(slot)) = self.slots.get_mut(slot_idx) {
+            slot.prev = None;
+            slot.next = None;
+        }
+    }
+
+    fn move_to_front(&mut self, slot_idx: usize) {
+        if self.head == Some(slot_idx) {
+            return;
+        }
+        self.unlink(slot_idx);
+        let old_head = self.head;
+        if let Some(head_idx) = old_head
+            && let Some(Some(head_slot)) = self.slots.get_mut(head_idx)
+        {
+            head_slot.prev = Some(slot_idx);
+        }
+        if let Some(Some(slot)) = self.slots.get_mut(slot_idx) {
+            slot.prev = None;
+            slot.next = old_head;
+        }
+        self.head = Some(slot_idx);
+        if self.tail.is_none() {
+            self.tail = Some(slot_idx);
+        }
+    }
+}
+
+pub(super) struct ImageResolutionCache {
+    lru: O1LruMap<ImageResolutionKey, ResolvedItemImage>,
+}
+
+impl Default for ImageResolutionCache {
+    fn default() -> Self {
+        Self {
+            lru: O1LruMap::with_capacity(IMAGE_RESOLUTION_CACHE_CAPACITY),
+        }
+    }
+}
+
+impl ImageResolutionCache {
+    #[cfg(test)]
+    pub(super) fn get(&self, key: &ImageResolutionKey) -> Option<&ResolvedItemImage> {
+        self.lru.get(key)
+    }
+
+    pub(super) fn get_touch(&mut self, key: &ImageResolutionKey) -> Option<&ResolvedItemImage> {
+        self.lru.get_touch(key)
+    }
+
+    pub(super) fn insert(&mut self, key: ImageResolutionKey, image: ResolvedItemImage) {
+        self.lru.insert(key, image);
+    }
+
+    fn remove(&mut self, key: &ImageResolutionKey) {
+        self.lru.remove(key);
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.lru.len()
+    }
+}
+
+const CANONICAL_PARENT_CACHE_CAPACITY: usize = 512;
+const CANONICAL_PARENT_CACHE_TTL: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Debug)]
+struct CachedCanonicalParent {
+    containing_root: PathBuf,
+    root_device: u64,
+    root_inode: u64,
+    cached_at: Instant,
+}
+
+struct CanonicalParentCache {
+    lru: O1LruMap<PathBuf, CachedCanonicalParent>,
+}
+
+impl Default for CanonicalParentCache {
+    fn default() -> Self {
+        Self {
+            lru: O1LruMap::with_capacity(CANONICAL_PARENT_CACHE_CAPACITY),
+        }
+    }
+}
+
+impl CanonicalParentCache {
+    fn get_fresh(&mut self, parent: &Path) -> Option<CachedCanonicalParent> {
+        let key = parent.to_path_buf();
+        let entry = self.lru.get_touch(&key)?;
+        if entry.cached_at.elapsed() < CANONICAL_PARENT_CACHE_TTL {
+            Some(entry.clone())
+        } else {
+            self.lru.remove(&key);
+            None
+        }
+    }
+
+    fn insert(&mut self, parent: PathBuf, entry: CachedCanonicalParent) {
+        self.lru.insert(parent, entry);
+    }
+
+    fn remove(&mut self, parent: &Path) {
+        self.lru.remove(&parent.to_path_buf());
+    }
+}
+
+/// Verifies that `containing_root` still identifies the exact same real directory and that every
+/// path component from `containing_root` down to `parent` is a real (non-symlink) directory.
+/// This detects symlink escapes at the root, intermediate directories, or direct parent without
+/// calling `std::fs::canonicalize(parent)` from `/` on every warm tile hit.
+fn verify_confined_parent_components(parent: &Path, cached: &CachedCanonicalParent) -> bool {
+    let Ok(relative) = parent.strip_prefix(&cached.containing_root) else {
+        return false;
+    };
+    let Ok(root_meta) = std::fs::symlink_metadata(&cached.containing_root) else {
+        return false;
+    };
+    if root_meta.file_type().is_symlink()
+        || !root_meta.is_dir()
+        || root_meta.dev() != cached.root_device
+        || root_meta.ino() != cached.root_inode
+    {
+        return false;
+    }
+    let mut current = cached.containing_root.clone();
+    for component in relative.components() {
+        let std::path::Component::Normal(segment) = component else {
+            return false;
+        };
+        current.push(segment);
+        let Ok(meta) = std::fs::symlink_metadata(&current) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return false;
+        }
+    }
+    true
 }
 
 /// The canonical metadata root together with the directory identity it was canonicalized from.
@@ -1432,6 +1777,7 @@ pub(super) struct CachedMetadataRoot {
 #[derive(Default)]
 pub(super) struct ImageResolutionState {
     cache: StdMutex<ImageResolutionCache>,
+    canonical_parents: StdMutex<CanonicalParentCache>,
     canonical_metadata_root: StdMutex<Option<CachedMetadataRoot>>,
     #[cfg(test)]
     path_validations: AtomicUsize,
@@ -1575,17 +1921,24 @@ impl ImageService {
     ) -> Option<OpenedResolvedImage> {
         let key = ImageResolutionKey::for_candidate(candidate);
         let cached = {
-            let cache = resolution_lock(&self.resolution.cache);
+            let mut cache = resolution_lock(&self.resolution.cache);
             cache
-                .get(&key)
+                .get_touch(&key)
                 .filter(|image| image.matches(&candidate.local_path, &candidate.root_path))
                 .cloned()
         }?;
+        let cached_parent = cached.canonical_path.parent().and_then(|parent| {
+            resolution_lock(&self.resolution.canonical_parents).get_fresh(parent)
+        });
         let cached_for_check = cached.clone();
         let verified = tokio::task::spawn_blocking(
             move || -> Option<(Option<std::fs::File>, std::fs::Metadata)> {
                 let parent = cached_for_check.canonical_path.parent()?;
-                if std::fs::canonicalize(parent).ok()?.as_path() != parent {
+                let parent_safe = match cached_parent.as_ref() {
+                    Some(entry) => verify_confined_parent_components(parent, entry),
+                    None => std::fs::canonicalize(parent).ok()?.as_path() == parent,
+                };
+                if !parent_safe {
                     return None;
                 }
                 if open_file {
@@ -1609,6 +1962,9 @@ impl ImageService {
         .ok()
         .flatten();
         let Some((file, metadata)) = verified else {
+            if let Some(parent) = cached.canonical_path.parent() {
+                resolution_lock(&self.resolution.canonical_parents).remove(parent);
+            }
             self.forget_resolution(&key);
             return None;
         };
@@ -1852,9 +2208,29 @@ impl ImageService {
             let Some(content_type) = content_type(&canonical_path) else {
                 return Ok(None);
             };
+            let containing_root = if in_media_root {
+                canonical_root.clone()
+            } else {
+                metadata_root.as_ref().and_then(Clone::clone)
+            };
             // Only a candidate that just passed the root containment checks is cached. The entry
             // records the file identity so a later hit can prove the path still resolves to the
             // file that was validated and its parent remains canonical.
+            if let (Some(parent), Some(root)) = (canonical_path.parent(), containing_root)
+                && let Ok(root_meta) = fs::symlink_metadata(&root).await
+                && !root_meta.file_type().is_symlink()
+                && root_meta.is_dir()
+            {
+                resolution_lock(&self.resolution.canonical_parents).insert(
+                    parent.to_path_buf(),
+                    CachedCanonicalParent {
+                        containing_root: root,
+                        root_device: root_meta.dev(),
+                        root_inode: root_meta.ino(),
+                        cached_at: Instant::now(),
+                    },
+                );
+            }
             self.remember_resolution(
                 ImageResolutionKey::for_candidate(&candidate),
                 ResolvedItemImage {

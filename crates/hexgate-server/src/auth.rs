@@ -901,35 +901,110 @@ pub fn verify_playback_hmac(
 }
 
 /// Check local SQLite `emby_user_accounts`, `emby_user_ban_states`, and `emby_user_group_members`
-/// to determine whether an Emby user is allowed to play, expired, or banned.
-pub async fn check_emby_user_playback_access(
+/// (backed by a short-TTL in-memory cache invalidated on user/ban/group writes) to determine
+/// whether an Emby user is allowed to play, expired, or banned, returning both the status and
+/// the user's full group membership list in a single pass.
+pub async fn check_emby_user_playback_access_with_groups(
     state: &AppState,
     user_id_or_name: &str,
-) -> EmbyUserAccessStatus {
+) -> (EmbyUserAccessStatus, Vec<String>) {
     let key = user_id_or_name.trim();
     if key.is_empty() {
-        return EmbyUserAccessStatus::Allowed {
-            user_id: String::new(),
-            user_name: String::new(),
-            group_id: String::new(),
-        };
+        return (
+            EmbyUserAccessStatus::Allowed {
+                user_id: String::new(),
+                user_name: String::new(),
+                group_id: String::new(),
+            },
+            Vec::new(),
+        );
     }
 
+    let cache_key = key.to_ascii_lowercase();
+    if let Some(entry) = state.emby_user_access_cache.get(&cache_key) {
+        if entry.cached_at.elapsed() < crate::state::EMBY_USER_ACCESS_CACHE_TTL {
+            return (entry.status.clone(), entry.group_ids.clone());
+        }
+        drop(entry);
+        state.emby_user_access_cache.remove(&cache_key);
+    }
+
+    let (status, group_ids) = compute_emby_user_playback_access_uncached(state, key).await;
+
+    if state.emby_user_access_cache.len() >= crate::state::EMBY_USER_ACCESS_CACHE_MAX_ENTRIES
+        && !state.emby_user_access_cache.contains_key(&cache_key)
+    {
+        state
+            .emby_user_access_cache
+            .retain(|_, v| v.cached_at.elapsed() < crate::state::EMBY_USER_ACCESS_CACHE_TTL);
+        if state.emby_user_access_cache.len() >= crate::state::EMBY_USER_ACCESS_CACHE_MAX_ENTRIES {
+            let to_drop: Vec<String> = state
+                .emby_user_access_cache
+                .iter()
+                .take(crate::state::EMBY_USER_ACCESS_CACHE_MAX_ENTRIES / 4)
+                .map(|e| e.key().clone())
+                .collect();
+            for k in to_drop {
+                state.emby_user_access_cache.remove(&k);
+            }
+        }
+    }
+    let cached = crate::state::CachedEmbyUserAccess {
+        status: status.clone(),
+        group_ids: group_ids.clone(),
+        cached_at: Instant::now(),
+    };
+    state
+        .emby_user_access_cache
+        .insert(cache_key.clone(), cached.clone());
+    let resolved_uid = match &status {
+        EmbyUserAccessStatus::Allowed { user_id, .. }
+        | EmbyUserAccessStatus::Banned { user_id, .. }
+        | EmbyUserAccessStatus::Expired { user_id, .. } => user_id.trim(),
+    };
+    if !resolved_uid.is_empty() {
+        let uid_key = resolved_uid.to_ascii_lowercase();
+        if uid_key != cache_key {
+            state.emby_user_access_cache.insert(uid_key, cached);
+        }
+    }
+
+    (status, group_ids)
+}
+
+async fn compute_emby_user_playback_access_uncached(
+    state: &AppState,
+    key: &str,
+) -> (EmbyUserAccessStatus, Vec<String>) {
     let pool = state.store.pool();
 
-    // 1. Lookup account by emby_user_id or emby_user_name (case-insensitive)
-    let account_row: Option<(String, String, i64, Option<String>, i64)> = sqlx::query_as(
+    // 1. Lookup account by PK/UNIQUE `emby_user_id` first, falling back to indexed
+    //    `emby_user_name COLLATE NOCASE` only on miss (eliminates unindexed `OR LOWER(...)` scan).
+    let mut account_row: Option<(String, String, i64, Option<String>, i64)> = sqlx::query_as(
         "SELECT emby_user_id, emby_user_name, enabled, expires_at, never_expires \
          FROM emby_user_accounts \
-         WHERE emby_user_id = ? OR LOWER(emby_user_name) = LOWER(?) \
+         WHERE emby_user_id = ? \
          LIMIT 1",
     )
-    .bind(key)
     .bind(key)
     .fetch_optional(pool)
     .await
     .ok()
     .flatten();
+
+    if account_row.is_none() {
+        account_row = sqlx::query_as(
+            "SELECT emby_user_id, emby_user_name, enabled, expires_at, never_expires \
+             FROM emby_user_accounts \
+             WHERE emby_user_name = ? COLLATE NOCASE \
+             LIMIT 1",
+        )
+        .bind(key)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten();
+    }
 
     let (mut resolved_uid, mut resolved_name, enabled, expires_at, never_expires) =
         match account_row {
@@ -965,33 +1040,50 @@ pub async fn check_emby_user_playback_access(
                 if reason.eq_ignore_ascii_case("expired_grace")
                     || reason.to_ascii_lowercase().contains("expired")
                 {
-                    return EmbyUserAccessStatus::Expired {
+                    return (
+                        EmbyUserAccessStatus::Expired {
+                            user_id: resolved_uid,
+                            user_name: resolved_name,
+                            reason: detail,
+                        },
+                        Vec::new(),
+                    );
+                }
+                return (
+                    EmbyUserAccessStatus::Banned {
                         user_id: resolved_uid,
                         user_name: resolved_name,
                         reason: detail,
-                    };
-                }
-                return EmbyUserAccessStatus::Banned {
-                    user_id: resolved_uid,
-                    user_name: resolved_name,
-                    reason: detail,
-                };
+                    },
+                    Vec::new(),
+                );
             }
         }
     } else {
-        // Standalone mode: check active ban state in `emby_user_ban_states`
-        let ban_row: Option<(String, String)> = sqlx::query_as(
+        // Standalone mode: check active ban state by PK first, then indexed `COLLATE NOCASE` fallback.
+        let mut ban_row: Option<(String, String)> = sqlx::query_as(
             "SELECT reason, message FROM emby_user_ban_states \
-             WHERE active = 1 AND (emby_user_id = ? OR (? != '' AND LOWER(emby_user_name) = LOWER(?))) \
+             WHERE emby_user_id = ? AND active = 1 \
              LIMIT 1",
         )
         .bind(&resolved_uid)
-        .bind(&resolved_name)
-        .bind(&resolved_name)
         .fetch_optional(pool)
         .await
         .ok()
         .flatten();
+
+        if ban_row.is_none() && !resolved_name.is_empty() {
+            ban_row = sqlx::query_as(
+                "SELECT reason, message FROM emby_user_ban_states \
+                 WHERE emby_user_name = ? COLLATE NOCASE AND active = 1 \
+                 LIMIT 1",
+            )
+            .bind(&resolved_name)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten();
+        }
 
         if let Some((reason, message)) = ban_row {
             let detail = if !message.trim().is_empty() {
@@ -1004,26 +1096,35 @@ pub async fn check_emby_user_playback_access(
             if reason.eq_ignore_ascii_case("expired_grace")
                 || reason.to_ascii_lowercase().contains("expired")
             {
-                return EmbyUserAccessStatus::Expired {
+                return (
+                    EmbyUserAccessStatus::Expired {
+                        user_id: resolved_uid,
+                        user_name: resolved_name,
+                        reason: detail,
+                    },
+                    Vec::new(),
+                );
+            }
+            return (
+                EmbyUserAccessStatus::Banned {
                     user_id: resolved_uid,
                     user_name: resolved_name,
                     reason: detail,
-                };
-            }
-            return EmbyUserAccessStatus::Banned {
-                user_id: resolved_uid,
-                user_name: resolved_name,
-                reason: detail,
-            };
+                },
+                Vec::new(),
+            );
         }
 
         // Standalone mode: check disabled account flag
         if enabled == 0 {
-            return EmbyUserAccessStatus::Banned {
-                user_id: resolved_uid,
-                user_name: resolved_name,
-                reason: "account disabled".to_owned(),
-            };
+            return (
+                EmbyUserAccessStatus::Banned {
+                    user_id: resolved_uid,
+                    user_name: resolved_name,
+                    reason: "account disabled".to_owned(),
+                },
+                Vec::new(),
+            );
         }
     }
 
@@ -1034,29 +1135,45 @@ pub async fn check_emby_user_playback_access(
         chrono::Local::now(),
     ) {
         let exp_str = expires_at.as_deref().unwrap_or("");
-        return EmbyUserAccessStatus::Expired {
-            user_id: resolved_uid,
-            user_name: resolved_name,
-            reason: format!("account expired at {exp_str}"),
-        };
+        return (
+            EmbyUserAccessStatus::Expired {
+                user_id: resolved_uid,
+                user_name: resolved_name,
+                reason: format!("account expired at {exp_str}"),
+            },
+            Vec::new(),
+        );
     }
 
-    // 5. Lookup group membership for V2 4-tier routing
-    let group_id: String = sqlx::query_scalar(
-        "SELECT group_id FROM emby_user_group_members WHERE user_id = ? ORDER BY id ASC LIMIT 1",
+    // 5. Fetch ALL group memberships in one query for V2 4-tier routing (avoiding 3x duplicate queries).
+    let group_ids: Vec<String> = sqlx::query_scalar(
+        "SELECT group_id FROM emby_user_group_members WHERE user_id = ? ORDER BY id ASC",
     )
     .bind(&resolved_uid)
-    .fetch_optional(pool)
+    .fetch_all(pool)
     .await
-    .ok()
-    .flatten()
     .unwrap_or_default();
+    let group_id = group_ids.first().cloned().unwrap_or_default();
 
-    EmbyUserAccessStatus::Allowed {
-        user_id: resolved_uid,
-        user_name: resolved_name,
-        group_id,
-    }
+    (
+        EmbyUserAccessStatus::Allowed {
+            user_id: resolved_uid,
+            user_name: resolved_name,
+            group_id,
+        },
+        group_ids,
+    )
+}
+
+/// Check local SQLite `emby_user_accounts`, `emby_user_ban_states`, and `emby_user_group_members`
+/// to determine whether an Emby user is allowed to play, expired, or banned.
+pub async fn check_emby_user_playback_access(
+    state: &AppState,
+    user_id_or_name: &str,
+) -> EmbyUserAccessStatus {
+    check_emby_user_playback_access_with_groups(state, user_id_or_name)
+        .await
+        .0
 }
 
 /// Determine whether an Emby user account has expired:

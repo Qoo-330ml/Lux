@@ -1,4 +1,4 @@
-import { createContext, memo, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { createContext, memo, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { Check, Columns3, LayoutGrid, List, Play } from "lucide-react";
 import type { MediaItem } from "../../lib/api/types";
@@ -40,6 +40,10 @@ export const MediaEpisodesSection = memo(function MediaEpisodesSection({ item: m
   const isSeason = media.itemType === "SEASON";
   const isEpisode = media.itemType === "EPISODE";
   const hasMultiSeasons = isSeries && seasonItems.length > 1;
+  const { fetchNextPage } = episodes;
+  const handleLoadMore = useCallback(() => {
+    void fetchNextPage();
+  }, [fetchNextPage]);
   return <>
     {(!isSeries || singleSeason) ? (
       <div className="lux-detail-hierarchy">
@@ -54,7 +58,7 @@ export const MediaEpisodesSection = memo(function MediaEpisodesSection({ item: m
             isFetchingNextPage={episodes.isFetchingNextPage}
             isFetchNextPageError={episodes.isFetchNextPageError}
             error={episodes.error}
-            onLoadMore={() => void episodes.fetchNextPage()}
+            onLoadMore={handleLoadMore}
           />
         ) : null}
         {isSeason ? (
@@ -68,7 +72,7 @@ export const MediaEpisodesSection = memo(function MediaEpisodesSection({ item: m
             isFetchingNextPage={episodes.isFetchingNextPage}
             isFetchNextPageError={episodes.isFetchNextPageError}
             error={episodes.error}
-            onLoadMore={() => void episodes.fetchNextPage()}
+            onLoadMore={handleLoadMore}
           />
         ) : null}
         {isEpisode ? <EpisodeRail episodes={episodeItems} currentEpisodeId={media.id} seasonNumber={media.parentIndexNumber} episodesPending={episodes.isPending} /> : null}
@@ -94,7 +98,7 @@ export const MediaEpisodesSection = memo(function MediaEpisodesSection({ item: m
             isFetchingNextPage={episodes.isFetchingNextPage}
             isFetchNextPageError={episodes.isFetchNextPageError}
             error={episodes.error}
-            onLoadMore={() => void episodes.fetchNextPage()}
+            onLoadMore={handleLoadMore}
             seasons={seasonItems}
             selectedSeasonId={selectedSeasonId}
             onSelectSeason={selectSeason}
@@ -135,7 +139,7 @@ export function MediaEpisodePlayButton({ item, onNotice }: { item: MediaItem; on
   );
 }
 
-function SeriesChildren({
+const SeriesChildren = memo(function SeriesChildren({
   seasons,
   series,
   selectedSeasonId,
@@ -169,7 +173,7 @@ function SeriesChildren({
                 to={`/items/${season.id}`}
               >
                 <span className="lux-season-card-art">
-                  {poster ? <img src={poster} alt={`${mediaTitle(season)} 海报`} loading="lazy" /> : <span className="lux-season-card-placeholder">{mediaTitle(season)}</span>}
+                  {poster ? <img src={poster} alt={`${mediaTitle(season)} 海报`} loading="lazy" decoding="async" /> : <span className="lux-season-card-placeholder">{mediaTitle(season)}</span>}
                   <Rating value={season.rating} placement="card" />
                   <EpisodeCount item={season} />
                 </span>
@@ -190,7 +194,7 @@ function SeriesChildren({
                 onClick={() => onSelectSeason(season.id)}
               >
                 <span className="lux-season-card-art">
-                  {poster ? <img src={poster} alt={`${mediaTitle(season)} 海报`} loading="lazy" /> : <span className="lux-season-card-placeholder">{mediaTitle(season)}</span>}
+                  {poster ? <img src={poster} alt={`${mediaTitle(season)} 海报`} loading="lazy" decoding="async" /> : <span className="lux-season-card-placeholder">{mediaTitle(season)}</span>}
                   <Rating value={season.rating} placement="card" />
                   <EpisodeCount item={season} />
                 </span>
@@ -205,9 +209,9 @@ function SeriesChildren({
       </div>
     </section>
   );
-}
+});
 
-function SeasonEpisodes({
+const SeasonEpisodes = memo(function SeasonEpisodes({
   episodes,
   total,
   seasonNumber,
@@ -416,7 +420,7 @@ function SeasonEpisodes({
       ) : null}
     </section>
   );
-}
+});
 
 function episodeRuntimeTicks(episode: MediaItem) {
   return episode.runtimeTicks
@@ -425,7 +429,7 @@ function episodeRuntimeTicks(episode: MediaItem) {
     ?? undefined;
 }
 
-function SeasonEpisodeRow({
+const SeasonEpisodeRow = memo(function SeasonEpisodeRow({
   episode,
   seasonNumber,
   fallbackNumber,
@@ -459,7 +463,7 @@ function SeasonEpisodeRow({
       data-episode-id={episode.id}
     >
       <Link className="lux-season-episode-thumb lux-season-episode-play" to={detailHref} aria-label={`查看 ${mediaTitle(episode)}`}>
-        {image ? <img src={image} alt="" loading="lazy" /> : <span className="lux-season-episode-placeholder">{mediaTitle(episode)}</span>}
+        {image ? <img src={image} alt="" loading="lazy" decoding="async" /> : <span className="lux-season-episode-placeholder">{mediaTitle(episode)}</span>}
         {isPlayed ? (
           <span className="lux-season-episode-watched">
             <Check size={11} strokeWidth={2.8} aria-hidden="true" /> 已看
@@ -488,9 +492,9 @@ function SeasonEpisodeRow({
       </Link>
     </article>
   );
-}
+});
 
-function EpisodeRail({
+const EpisodeRail = memo(function EpisodeRail({
   episodes,
   currentEpisodeId,
   seasonNumber,
@@ -522,7 +526,7 @@ function EpisodeRail({
           return (
             <article className="lux-episode-card" role="listitem" key={episode.id}>
               <Link className="lux-episode-card-art lux-episode-card-play" to={detailHref} aria-label={`查看 ${mediaTitle(episode)}`}>
-                {image ? <img src={image} alt="" loading="lazy" /> : <span className="lux-episode-card-placeholder">{mediaTitle(episode)}</span>}
+                {image ? <img src={image} alt="" loading="lazy" decoding="async" /> : <span className="lux-episode-card-placeholder">{mediaTitle(episode)}</span>}
                 <span className="lux-episode-card-play-icon" aria-hidden="true"><Play size={22} fill="currentColor" /></span>
               </Link>
               <Link className="lux-episode-card-copy" to={detailHref}><strong>{episodeTitle(episode, seasonNumber)}</strong></Link>
@@ -532,4 +536,4 @@ function EpisodeRail({
       </div>
     </section>
   );
-}
+});

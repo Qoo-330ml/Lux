@@ -315,6 +315,7 @@ impl MetadataSelectionService {
 
         let mut actual_plans = Vec::with_capacity(supported_items.len());
         let mut attempt_item_ids = Vec::new();
+        let mut policy_cache = HashMap::new();
         let page_caches = LocalCompletenessPlanningCaches::new(
             supported_items
                 .iter()
@@ -332,7 +333,8 @@ impl MetadataSelectionService {
                 let Some((library_strategy, global_strategy)) = strategies.get(item_id) else {
                     return Err(MetadataSelectionError::ItemNotFound);
                 };
-                let image_policy = ImageSelectionPolicy::from_json(
+                let image_policy = ImageSelectionPolicy::from_json_cached(
+                    &mut policy_cache,
                     library_strategy.as_deref(),
                     global_strategy.as_deref(),
                 );
@@ -1246,6 +1248,7 @@ impl MetadataSelectionService {
                 },
                 &screenshot_fallback_types,
                 options.prefetch.writeback_context,
+                options.prefetch.local_image_types,
             )
             .await?;
         let has_primary_artwork = if image_types
@@ -1291,27 +1294,46 @@ impl MetadataSelectionService {
             .prefetch
             .writeback_context
             .is_some_and(|context| context.source.is_none())
+            && !image_policy.metadata_write_target.is_metadata_only()
         {
             None
         } else {
+            let expected_identity = replace_conflicting_disk_nfo.then_some(&candidate_identity);
+            let prefetched_write_target = Some(image_policy.metadata_write_target);
             match match current.item_type.as_str() {
-                "MOVIE" if replace_conflicting_disk_nfo => {
+                "MOVIE" => {
                     self.nfo
-                        .write_item_movie_nfo_for_identity(item_id, &movie_nfo, &candidate_identity)
-                        .await
-                }
-                "MOVIE" => self.nfo.write_item_movie_nfo(item_id, &movie_nfo).await,
-                "SERIES" if replace_conflicting_disk_nfo => {
-                    self.nfo
-                        .write_item_series_nfo_for_identity(
+                        .write_item_movie_nfo_with_context(
                             item_id,
                             &movie_nfo,
-                            &candidate_identity,
+                            expected_identity,
+                            options.prefetch.writeback_context,
+                            prefetched_write_target,
                         )
                         .await
                 }
-                "SERIES" => self.nfo.write_item_series_nfo(item_id, &movie_nfo).await,
-                _ => self.nfo.write_item_nfo(item_id, &state.metadata).await,
+                "SERIES" => {
+                    self.nfo
+                        .write_item_series_nfo_with_context(
+                            item_id,
+                            &movie_nfo,
+                            expected_identity,
+                            options.prefetch.writeback_context,
+                            prefetched_write_target,
+                        )
+                        .await
+                }
+                _ => {
+                    self.nfo
+                        .write_item_nfo_with_context(
+                            item_id,
+                            &state.metadata,
+                            options.prefetch.writeback_context,
+                            current.season_number,
+                            prefetched_write_target,
+                        )
+                        .await
+                }
             } {
                 Ok(report) => Some(report),
                 // Items without a sidecar NFO directory (such as a root-level series or an item with
@@ -1801,6 +1823,7 @@ impl MetadataSelectionService {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn write_selected_images(
         &self,
         item_id: &str,
@@ -1809,6 +1832,7 @@ impl MetadataSelectionService {
         context: SelectedImageWrite<'_>,
         screenshot_fallback_types: &BTreeSet<String>,
         writeback_context: Option<&StoredMediaWritebackContext>,
+        prefetched_local_image_types: Option<&BTreeSet<String>>,
     ) -> Result<Vec<&'static str>, MetadataSelectionError> {
         let SelectedImageWrite {
             item_type,
@@ -1956,15 +1980,41 @@ impl MetadataSelectionService {
         if specs.is_empty() && poster_disc_fallback.is_none() {
             return Ok(Vec::new());
         }
-        if writeback_context.is_some_and(|context| context.source.is_none())
-            || !self.images.has_local_writeback_directory(item_id).await?
-        {
+        let has_writeback_dir = match writeback_context {
+            Some(context) => match context.source.as_ref() {
+                None => false,
+                Some(source) => {
+                    if context.item_type == "SERIES" {
+                        crate::application::metadata::series_directory(
+                            std::path::Path::new(&source.root_path),
+                            &source.relative_path,
+                        )
+                        .is_some()
+                            || std::path::Path::new(&source.relative_path)
+                                .parent()
+                                .is_some_and(|parent| !parent.as_os_str().is_empty())
+                    } else {
+                        true
+                    }
+                }
+            },
+            None => self.images.has_local_writeback_directory(item_id).await?,
+        };
+        if !has_writeback_dir {
             return Ok(Vec::new());
         }
         let mut tasks = BoundedTaskPool::new(IMAGE_ITEM_CONCURRENCY);
         let mut image_types = Vec::new();
         let image_crops = Arc::new(payload.image_crops.clone());
         for (index, (image_type, urls, image_index)) in specs.into_iter().enumerate() {
+            let overwrite = image_policy
+                .type_policy_for_item_type(item_type, image_type)
+                .overwrite;
+            if matches!(overwrite, ArtworkOverwrite::Keep)
+                && prefetched_local_image_types.is_some_and(|types| types.contains(image_type))
+            {
+                continue;
+            }
             while let Some(result) = tasks.wait_for_slot().await {
                 collect_selected_image_task(result, &mut image_types)?;
             }
@@ -1972,9 +2022,6 @@ impl MetadataSelectionService {
             let image_crops = Arc::clone(&image_crops);
             let item_id = item_id.to_owned();
             let source = source.to_owned();
-            let overwrite = image_policy
-                .type_policy_for_item_type(item_type, image_type)
-                .overwrite;
             tasks.spawn(async move {
                 if matches!(overwrite, ArtworkOverwrite::Keep) {
                     match images.has_local_image(&item_id, image_type).await {

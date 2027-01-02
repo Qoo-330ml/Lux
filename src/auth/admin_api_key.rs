@@ -44,6 +44,18 @@ impl ApiTokenScope {
             Self::Webhook => "webhook",
         }
     }
+
+    const fn bit(self) -> u8 {
+        match self {
+            Self::Admin => 1 << 0,
+            Self::ShareTransfer => 1 << 1,
+            Self::Webhook => 1 << 2,
+        }
+    }
+}
+
+fn scope_bitmask(scopes: &[ApiTokenScope]) -> u8 {
+    scopes.iter().fold(0_u8, |mask, scope| mask | scope.bit())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,17 +114,18 @@ const fn default_store_version() -> u32 {
     1
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct CachedTokenEntry {
     key_hash: [u8; 32],
-    scopes: Vec<ApiTokenScope>,
+    scope_mask: u8,
 }
 
 #[derive(Clone)]
 struct CachedApiTokens {
     epoch: u64,
     stored_at: Instant,
-    entries: Vec<CachedTokenEntry>,
+    present_scopes: u8,
+    entries: Arc<[CachedTokenEntry]>,
 }
 
 #[derive(Default)]
@@ -126,6 +139,7 @@ struct AdminApiKeyCacheState {
 pub struct AdminApiKeyService {
     config_dir: PathBuf,
     write_lock: Arc<Mutex<()>>,
+    refresh_lock: Arc<Mutex<()>>,
     auth_cache: Arc<AuthCacheEpochs>,
     cache: Arc<StdMutex<AdminApiKeyCacheState>>,
 }
@@ -135,6 +149,7 @@ impl AdminApiKeyService {
         Self {
             config_dir,
             write_lock: Arc::new(Mutex::new(())),
+            refresh_lock: Arc::new(Mutex::new(())),
             auth_cache: database.auth_cache_epochs(),
             cache: Arc::new(StdMutex::new(AdminApiKeyCacheState::default())),
         }
@@ -478,30 +493,31 @@ impl AdminApiKeyService {
         candidate: Option<&str>,
         required: ApiTokenScope,
     ) -> Result<ScopeVerification, AdminApiKeyError> {
-        let entries = self.cached_entries_at(Instant::now()).await?;
-        let mut has_scope = false;
-        let candidate_hash = candidate
+        let required_bit = required.bit();
+        let (entries, present_scopes) = self.cached_entries_at(Instant::now()).await?;
+        // Fast-path: when no configured token carries `required`, skip hashing `candidate`.
+        if (present_scopes & required_bit) == 0 {
+            return Ok(ScopeVerification::NotConfigured);
+        }
+        let Some(candidate_hash) = candidate
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .map(key_digest);
+            .map(key_digest)
+        else {
+            return Ok(ScopeVerification::Unauthorized);
+        };
         let mut matched = false;
-
-        for entry in &entries {
-            if !entry.scopes.contains(&required) {
+        for entry in entries.iter() {
+            if (entry.scope_mask & required_bit) == 0 {
                 continue;
             }
-            has_scope = true;
-            if let Some(ref digest) = candidate_hash {
-                let eq: bool = digest.ct_eq(&entry.key_hash).into();
-                if eq {
-                    matched = true;
-                }
+            let eq: bool = candidate_hash.ct_eq(&entry.key_hash).into();
+            if eq {
+                matched = true;
             }
         }
 
-        if !has_scope {
-            Ok(ScopeVerification::NotConfigured)
-        } else if matched {
+        if matched {
             Ok(ScopeVerification::Authorized)
         } else {
             Ok(ScopeVerification::Unauthorized)
@@ -537,22 +553,34 @@ impl AdminApiKeyService {
         Ok(LoadedStore { file, changed })
     }
 
+    fn lookup_cached_entries(&self, now: Instant) -> Option<(Arc<[CachedTokenEntry]>, u8)> {
+        let current_epoch = self.auth_cache.admin_api_key_epoch();
+        let state = self
+            .cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let cached = state.cached.as_ref()?;
+        if cached.epoch == current_epoch
+            && now.saturating_duration_since(cached.stored_at) < CACHE_TTL
+        {
+            Some((Arc::clone(&cached.entries), cached.present_scopes))
+        } else {
+            None
+        }
+    }
+
     async fn cached_entries_at(
         &self,
         now: Instant,
-    ) -> Result<Vec<CachedTokenEntry>, AdminApiKeyError> {
-        let current_epoch = self.auth_cache.admin_api_key_epoch();
-        {
-            let state = self
-                .cache
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(cached) = state.cached.as_ref()
-                && cached.epoch == current_epoch
-                && now.saturating_duration_since(cached.stored_at) < CACHE_TTL
-            {
-                return Ok(cached.entries.clone());
-            }
+    ) -> Result<(Arc<[CachedTokenEntry]>, u8), AdminApiKeyError> {
+        if let Some(hit) = self.lookup_cached_entries(now) {
+            return Ok(hit);
+        }
+        // Coalesce concurrent cache-miss reloads behind a single refresh lock and double-check
+        // once acquired so a 5s TTL expiry never causes a disk-read stampede.
+        let _refresh_guard = self.refresh_lock.lock().await;
+        if let Some(hit) = self.lookup_cached_entries(now) {
+            return Ok(hit);
         }
         // Snapshot the epoch before reading disk so a concurrent create/rotate/revoke cannot be
         // overwritten by a stale read.
@@ -567,16 +595,25 @@ impl AdminApiKeyService {
         }
 
         let loaded = self.load_store_with_legacy_admin().await?;
-        let entries: Vec<CachedTokenEntry> = loaded
+        let mut present_scopes = 0_u8;
+        let entries: Arc<[CachedTokenEntry]> = loaded
             .file
             .tokens
             .into_iter()
-            .filter(|item| !item.token.trim().is_empty() && !item.scopes.is_empty())
-            .map(|item| CachedTokenEntry {
-                key_hash: key_digest(item.token.trim()),
-                scopes: item.scopes,
+            .filter_map(|item| {
+                let token = item.token.trim();
+                let mask = scope_bitmask(&item.scopes);
+                if token.is_empty() || mask == 0 {
+                    return None;
+                }
+                present_scopes |= mask;
+                Some(CachedTokenEntry {
+                    key_hash: key_digest(token),
+                    scope_mask: mask,
+                })
             })
-            .collect();
+            .collect::<Vec<_>>()
+            .into();
 
         if self.auth_cache.admin_api_key_epoch() == snapshot_epoch {
             let mut state = self
@@ -586,10 +623,11 @@ impl AdminApiKeyService {
             state.cached = Some(CachedApiTokens {
                 epoch: snapshot_epoch,
                 stored_at: now,
-                entries: entries.clone(),
+                present_scopes,
+                entries: Arc::clone(&entries),
             });
         }
-        Ok(entries)
+        Ok((entries, present_scopes))
     }
 
     fn invalidate_cache(&self) {
@@ -603,10 +641,10 @@ impl AdminApiKeyService {
 
     #[cfg(test)]
     async fn cached_key_hash_at(&self, now: Instant) -> Result<Option<[u8; 32]>, AdminApiKeyError> {
-        let entries = self.cached_entries_at(now).await?;
+        let (entries, _) = self.cached_entries_at(now).await?;
         Ok(entries
-            .into_iter()
-            .find(|entry| entry.scopes.contains(&ApiTokenScope::Admin))
+            .iter()
+            .find(|entry| (entry.scope_mask & ApiTokenScope::Admin.bit()) != 0)
             .map(|entry| entry.key_hash))
     }
 
@@ -1129,6 +1167,51 @@ mod tests {
             ScopeVerification::NotConfigured
         );
 
+        database.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_cache_misses_coalesce_into_single_disk_read()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: temp_dir.path().join("config"),
+        };
+        let database = Database::connect(&config).await?;
+        let service = AdminApiKeyService::new(config.config_dir.clone(), database.clone());
+        let token = service
+            .create_token("coalesce-test", vec![ApiTokenScope::Admin])
+            .await?;
+
+        let now = Instant::now();
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..16 {
+            let svc = service.clone();
+            set.spawn(async move { svc.cached_entries_at(now).await });
+        }
+        let mut first_ptr: Option<*const super::CachedTokenEntry> = None;
+        while let Some(res) = set.join_next().await {
+            let (entries, present_scopes) = res??;
+            assert_eq!(entries.len(), 1);
+            assert_ne!(present_scopes & ApiTokenScope::Admin.bit(), 0);
+            let ptr = entries.as_ptr();
+            if let Some(expected) = first_ptr {
+                assert_eq!(ptr, expected, "cache hits should share one Arc allocation");
+            } else {
+                first_ptr = Some(ptr);
+            }
+        }
+        assert_eq!(
+            service.disk_read_count(),
+            1,
+            "concurrent misses must coalesce behind refresh_lock"
+        );
+        assert_eq!(
+            service.resolve_principal(&token.token).await?,
+            Some(AuthenticationPrincipal::SharedAdminApiKey)
+        );
         database.close().await;
         Ok(())
     }

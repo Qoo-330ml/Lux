@@ -238,6 +238,14 @@ impl PluginService {
             Ok(statuses) => statuses,
             Err(_) => return 0,
         };
+        let enabled_ids: Vec<String> = subscribed_ids
+            .iter()
+            .filter(|plugin_id| statuses.get(*plugin_id).copied() == Some(true))
+            .cloned()
+            .collect();
+        if enabled_ids.is_empty() {
+            return 0;
+        }
         let sanitized_payload = host_api::sanitize_event_payload(payload);
         let request_params = match serde_json::to_value(EventDispatchRpcRequest {
             event_id: event_id.to_owned(),
@@ -245,57 +253,59 @@ impl PluginService {
             occurred_at,
             payload: sanitized_payload,
         }) {
-            Ok(params) => params,
+            Ok(params) => Arc::new(params),
             Err(_) => return 0,
         };
-        let mut delivered = 0usize;
-        for plugin_id in subscribed_ids {
-            if statuses.get(plugin_id).copied() != Some(true) {
-                continue;
-            }
-            let mut ok = false;
-            for attempt in 0..3u32 {
-                let Ok(permit) = Arc::clone(&self.event_dispatch_semaphore).try_acquire_owned()
-                else {
-                    tracing::warn!(
-                        plugin_id = %plugin_id,
-                        event_type = %event_type,
-                        attempt,
-                        "dropping plugin event dispatch because concurrency queue is full"
-                    );
-                    break;
-                };
-                let result = self
-                    .supervisor
-                    .call_with_timeout(
-                        plugin_id,
-                        EVENT_DISPATCH_METHOD,
-                        request_params.clone(),
-                        Duration::from_secs(5),
-                    )
-                    .await;
-                drop(permit);
-                match result {
-                    Ok(_) => {
-                        ok = true;
-                        break;
-                    }
-                    Err(error) => {
-                        if attempt < 2 {
-                            let backoff_ms = 200u64 << attempt;
-                            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                        } else {
-                            tracing::warn!(
-                                plugin_id = %plugin_id,
-                                event_type = %event_type,
-                                %error,
-                                "v2 plugin event.dispatch failed after retries"
-                            );
+        let event_type_shared: Arc<str> = Arc::from(event_type);
+        let mut join_set = tokio::task::JoinSet::new();
+        for plugin_id in enabled_ids {
+            let supervisor = self.supervisor.clone();
+            let semaphore = Arc::clone(&self.event_dispatch_semaphore);
+            let request_params = Arc::clone(&request_params);
+            let event_type = Arc::clone(&event_type_shared);
+            join_set.spawn(async move {
+                for attempt in 0..3u32 {
+                    let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
+                        tracing::warn!(
+                            plugin_id = %plugin_id,
+                            event_type = %event_type,
+                            attempt,
+                            "dropping plugin event dispatch because concurrency queue is full"
+                        );
+                        return false;
+                    };
+                    let result = supervisor
+                        .call_with_timeout(
+                            &plugin_id,
+                            EVENT_DISPATCH_METHOD,
+                            (*request_params).clone(),
+                            Duration::from_secs(5),
+                        )
+                        .await;
+                    drop(permit);
+                    match result {
+                        Ok(_) => return true,
+                        Err(error) => {
+                            if attempt < 2 {
+                                let backoff_ms = 200u64 << attempt;
+                                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                            } else {
+                                tracing::warn!(
+                                    plugin_id = %plugin_id,
+                                    event_type = %event_type,
+                                    %error,
+                                    "v2 plugin event.dispatch failed after retries"
+                                );
+                            }
                         }
                     }
                 }
-            }
-            if ok {
+                false
+            });
+        }
+        let mut delivered = 0usize;
+        while let Some(joined) = join_set.join_next().await {
+            if matches!(joined, Ok(true)) {
                 delivered += 1;
             }
         }
@@ -741,6 +751,120 @@ done
         assert_eq!(
             service.event_dispatch_semaphore.available_permits(),
             initial_permits
+        );
+
+        service.stop_all().await;
+        database.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dispatch_event_now_fans_out_concurrently_across_subscribers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const SLOW_ID: &str = "org.example.v2-event-slow";
+        const FAST_ID: &str = "org.example.v2-event-fast";
+        let root = tempfile::tempdir()?;
+        let config_dir = root.path().join("config");
+        let fast_done = root.path().join("fast.done");
+
+        for (plugin_id, sleep_cmd) in [
+            (SLOW_ID, "sleep 0.35"),
+            (
+                FAST_ID,
+                &format!(
+                    "printf 'done\\n' > '{}'",
+                    fast_done.to_str().ok_or("utf8 fast_done path")?
+                ),
+            ),
+        ] {
+            let plugin_dir = config_dir.join(format!("plugins/{plugin_id}"));
+            let binaries_dir = plugin_dir.join("binaries");
+            tokio::fs::create_dir_all(&binaries_dir).await?;
+            let entrypoint = binaries_dir.join("plugin");
+            let script = format!(
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"plugin.hello"'*)
+      printf '{{"id":"%s","result":{{"protocolVersion":2,"supportsBidirectionalRpc":false,"supportsConfigReload":false}}}}\n' "$id"
+      ;;
+    *'"plugin.shutdown"'*)
+      printf '{{"id":"%s","result":{{}}}}\n' "$id"
+      exit 0
+      ;;
+    *'"event.dispatch"'*)
+      {sleep_cmd}
+      printf '{{"id":"%s","result":{{"ok":true}}}}\n' "$id"
+      ;;
+    *)
+      printf '{{"id":"%s","result":{{}}}}\n' "$id"
+      ;;
+  esac
+done
+"#
+            );
+            tokio::fs::write(&entrypoint, script).await?;
+            std::fs::set_permissions(&entrypoint, std::fs::Permissions::from_mode(0o700))?;
+            tokio::fs::write(
+                plugin_dir.join("manifest.json"),
+                serde_json::to_vec_pretty(&json!({
+                    "formatVersion": 1,
+                    "id": plugin_id,
+                    "name": plugin_id,
+                    "version": "1.0.0",
+                    "apiVersion": 2,
+                    "runtime": {"kind": "process", "entrypoint": "binaries/plugin"},
+                    "type": "general",
+                    "category": "AUTOMATION",
+                    "capabilities": ["events.subscribe"],
+                    "subscribedEvents": ["PLAYBACK_STOPPED"],
+                    "permissions": {"network": [], "filesystem": []},
+                    "files": []
+                }))?,
+            )
+            .await?;
+        }
+
+        let config = Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: config_dir.clone(),
+        };
+        let database = Database::connect(&config).await?;
+        let service = PluginService::new_without_login_background_worker_for_test(
+            database.clone(),
+            config_dir,
+        );
+        service.install(SLOW_ID).await?;
+        service.install(FAST_ID).await?;
+
+        // Warm up both processes so process-spawn latency isn't part of the dispatch check.
+        let _ = service.call(SLOW_ID, "plugin.health", json!({})).await;
+        let _ = service.call(FAST_ID, "plugin.health", json!({})).await;
+
+        let started = Instant::now();
+        let dispatch_service = service.clone();
+        let dispatch_task = tokio::spawn(async move {
+            dispatch_service
+                .dispatch_event_now("PLAYBACK_STOPPED", "evt-fanout", 100, json!({"ok": true}))
+                .await
+        });
+
+        // Fast subscriber must complete well before the 350ms slow subscriber finishes.
+        let wait_start = Instant::now();
+        while !fast_done.exists() {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(3),
+                "fast subscriber should complete without waiting behind slow subscriber"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let fast_elapsed = started.elapsed();
+        let delivered = dispatch_task.await?;
+        assert_eq!(delivered, 2);
+        assert!(
+            fast_elapsed < Duration::from_millis(300),
+            "expected fast subscriber to finish concurrently before slow subscriber (fast_elapsed={fast_elapsed:?})"
         );
 
         service.stop_all().await;

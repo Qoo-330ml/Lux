@@ -61,6 +61,21 @@ impl PluginService {
         if login_background_plugin_id(&selected_source) != Some(plugin_id) {
             return Ok(None);
         }
+        self.cached_login_background_result_for_selected_plugin(plugin_id)
+            .await
+    }
+
+    async fn cached_login_background_result_for_selected_plugin(
+        &self,
+        plugin_id: &str,
+    ) -> Result<Option<LoginBackgroundRpcResult>, PluginServiceError> {
+        let observed_generations = {
+            let cache = self.runtime_cache.read().await;
+            match cache.get_login_background_result(plugin_id) {
+                Ok(result) => return Ok(Some(result)),
+                Err(generations) => generations,
+            }
+        };
         let plugin = match self.login_background_plugin(plugin_id).await {
             Ok(plugin) => plugin,
             Err(_) => return Ok(None),
@@ -84,6 +99,14 @@ impl PluginService {
             Ok(result) if !result.items.is_empty() => result,
             _ => return Ok(None),
         };
+        self.runtime_cache
+            .write()
+            .await
+            .insert_login_background_result(
+                plugin_id.to_owned(),
+                result.clone(),
+                observed_generations,
+            );
         Ok(Some(result))
     }
 
@@ -96,6 +119,8 @@ impl PluginService {
             .lock()
             .await
             .remove(plugin_id);
+        self.invalidate_login_background_cache(Some(plugin_id))
+            .await;
     }
 
     pub async fn selected_custom_login_background_asset_id(
@@ -106,30 +131,50 @@ impl PluginService {
         if self.database.login_background_source().await?.as_deref() != Some(source.as_str()) {
             return Ok(None);
         }
-        let Some(result) = self.cached_login_background_result(plugin_id).await? else {
+        let observed_generations = {
+            let cache = self.runtime_cache.read().await;
+            match cache.get_selected_custom_login_background_asset_id() {
+                Ok(asset_id) => return Ok(asset_id),
+                Err(generations) => generations,
+            }
+        };
+        let Some(result) = self
+            .cached_login_background_result_for_selected_plugin(plugin_id)
+            .await?
+        else {
             return Ok(None);
         };
-        if result.content_kind
+        let asset_id = if result.content_kind
             != crate::application::plugin_protocol::LoginBackgroundContentKind::HeroImage
             || result.items.len() != 1
             || result.items[0].image_url
                 != crate::application::plugin_protocol::LOGIN_BACKGROUND_CUSTOM_IMAGE_PATH
         {
-            return Ok(None);
-        }
-        let values = self.plugin_config_values(plugin_id).await?;
-        if values.get("source").and_then(Value::as_str) != Some("CUSTOM_IMAGE")
-            || values
-                .get("customImageRightsConfirmed")
-                .and_then(Value::as_bool)
-                != Some(true)
-        {
-            return Ok(None);
-        }
-        Ok(values
-            .get("customImage")
-            .and_then(Value::as_str)
-            .map(str::to_owned))
+            None
+        } else {
+            let values = self.plugin_config_values(plugin_id).await?;
+            if values.get("source").and_then(Value::as_str) != Some("CUSTOM_IMAGE")
+                || values
+                    .get("customImageRightsConfirmed")
+                    .and_then(Value::as_bool)
+                    != Some(true)
+            {
+                None
+            } else {
+                values
+                    .get("customImage")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            }
+        };
+        self.runtime_cache
+            .write()
+            .await
+            .insert_selected_custom_login_background_asset_id(
+                asset_id.clone(),
+                observed_generations,
+            );
+        Ok(asset_id)
     }
 
     pub async fn load_custom_login_background_asset(
@@ -195,8 +240,7 @@ impl PluginService {
             return Err("PLUGIN_UNAVAILABLE");
         }
         let status = self
-            .database
-            .plugin_installation_status(plugin_id)
+            .cached_installation_status(plugin_id)
             .await
             .map_err(|_| "PLUGIN_UNAVAILABLE")?;
         let installed = status.is_some();
@@ -295,7 +339,18 @@ impl PluginService {
         self.database
             .upsert_login_background_plugin_cache(plugin_id, &payload_json, refreshed_at)
             .await
-            .map_err(|_| "CACHE_WRITE_FAILED")
+            .map_err(|_| "CACHE_WRITE_FAILED")?;
+        {
+            let mut cache = self.runtime_cache.write().await;
+            cache.invalidate_login_background(Some(plugin_id));
+            let generations = (
+                cache.login_background_generation,
+                cache.installation_generation,
+                cache.config_generation,
+            );
+            cache.insert_login_background_result(plugin_id.to_owned(), result, generations);
+        }
+        Ok(())
     }
 
     pub async fn upload_login_background_image(

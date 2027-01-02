@@ -116,6 +116,8 @@ export const MediaDetailArtwork = memo(function MediaDetailArtwork({
           className="lux-detail-backdrop"
           src={backdrop}
           alt=""
+          decoding="async"
+          fetchPriority="high"
           onLoad={shouldSample ? (event) => handleTintLoad(event.currentTarget, backdrop) : undefined}
         />
         <div className="lux-detail-overlay" />
@@ -133,6 +135,8 @@ export const MediaDetailArtwork = memo(function MediaDetailArtwork({
                     className="lux-detail-poster-landscape"
                     src={landscape}
                     alt={`${mediaTitle(media)} 剧照`}
+                    decoding="async"
+                    fetchPriority="high"
                     onLoad={!poster ? (event) => handleTintLoad(event.currentTarget, landscape) : undefined}
                   />
                   {poster ? (
@@ -141,6 +145,8 @@ export const MediaDetailArtwork = memo(function MediaDetailArtwork({
                       className="lux-detail-poster-portrait"
                       src={poster}
                       alt={`${mediaTitle(media)} 海报`}
+                      decoding="async"
+                      fetchPriority="high"
                       onLoad={(event) => handleTintLoad(event.currentTarget, poster)}
                     />
                   ) : null}
@@ -151,6 +157,8 @@ export const MediaDetailArtwork = memo(function MediaDetailArtwork({
                       ref={imageRef}
                       src={poster}
                       alt={`${mediaTitle(media)} 海报`}
+                      decoding="async"
+                      fetchPriority="high"
                       onLoad={(event) => handleTintLoad(event.currentTarget, poster)}
                     />
                   )
@@ -209,7 +217,7 @@ export const MediaDetailHero = memo(function MediaDetailHero({ media, collection
   return <>
             {collectionId ? <Link className="lux-detail-collection-return" to={`/collections/${encodeURIComponent(collectionId)}`}><ArrowLeft size={15} aria-hidden="true" /> 返回合集</Link> : null}
             <div className="lux-detail-title-row" data-has-logo={logoUrl ? "true" : undefined}>
-              {logoUrl ? <img className="lux-detail-logo" src={logoUrl} alt={`${mediaTitle(media)} 徽标`} /> : null}
+              {logoUrl ? <img className="lux-detail-logo" src={logoUrl} alt={`${mediaTitle(media)} 徽标`} decoding="async" /> : null}
               <div className="lux-detail-title-names">
                 <h1>{detailTitle}</h1>
                 {detailOriginalTitle && detailOriginalTitle !== detailTitle

@@ -1147,6 +1147,20 @@ where
     }
 }
 
+pub(super) fn safe_metadata_sync(path: &Path) -> Result<Option<std::fs::Metadata>, PeopleError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            Err(PeopleError::Symlink(path.to_owned()))
+        }
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(PeopleError::Io {
+            path: path.to_owned(),
+            source,
+        }),
+    }
+}
+
 pub(super) async fn safe_metadata(path: &Path) -> Result<Option<std::fs::Metadata>, PeopleError> {
     match fs::symlink_metadata(path).await {
         Ok(metadata) if metadata.file_type().is_symlink() => {
@@ -1275,7 +1289,27 @@ fn person_manifest_lock_backoff(retry_number: usize) -> Duration {
 /// Owns the advisory lock; the persistent inode keeps all processes on one lock.
 #[derive(Debug)]
 pub(super) struct ExclusiveFileLockGuard {
-    _file: std::fs::File,
+    file: Option<std::fs::File>,
+}
+
+impl ExclusiveFileLockGuard {
+    pub(super) async fn release(mut self) {
+        if let Some(file) = self.file.take() {
+            let _ = tokio::task::spawn_blocking(move || drop(file)).await;
+        }
+    }
+}
+
+impl Drop for ExclusiveFileLockGuard {
+    fn drop(&mut self) {
+        if let Some(file) = self.file.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || drop(file));
+            } else {
+                drop(file);
+            }
+        }
+    }
 }
 
 pub(super) async fn acquire_exclusive_file_lock(
@@ -1283,34 +1317,52 @@ pub(super) async fn acquire_exclusive_file_lock(
 ) -> Result<ExclusiveFileLockGuard, PeopleError> {
     let deadline = Instant::now() + PERSON_LOCK_WAIT_TIMEOUT;
     let mut retry_number = 0_usize;
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(lock_path)
+    let open_path = lock_path.to_owned();
+    let mut file = tokio::task::spawn_blocking(move || {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&open_path)
+    })
+    .await
+    .map_err(|source| PeopleError::Io {
+        path: lock_path.to_owned(),
+        source: std::io::Error::other(source.to_string()),
+    })?
+    .map_err(|source| PeopleError::Io {
+        path: lock_path.to_owned(),
+        source,
+    })?;
+    loop {
+        if Instant::now() >= deadline {
+            let _ = tokio::task::spawn_blocking(move || drop(file)).await;
+            return Err(person_manifest_lock_timeout(lock_path));
+        }
+        let lock_attempt = tokio::task::spawn_blocking(move || {
+            let outcome = file.try_lock();
+            (file, outcome)
+        })
         .await
         .map_err(|source| PeopleError::Io {
             path: lock_path.to_owned(),
-            source,
-        })?
-        .into_std()
-        .await;
-    loop {
-        if Instant::now() >= deadline {
-            return Err(person_manifest_lock_timeout(lock_path));
-        }
-        match file.try_lock() {
-            Ok(()) => return Ok(ExclusiveFileLockGuard { _file: file }),
+            source: std::io::Error::other(source.to_string()),
+        })?;
+        file = lock_attempt.0;
+        match lock_attempt.1 {
+            Ok(()) => return Ok(ExclusiveFileLockGuard { file: Some(file) }),
             Err(std::fs::TryLockError::WouldBlock) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
+                    let _ = tokio::task::spawn_blocking(move || drop(file)).await;
                     return Err(person_manifest_lock_timeout(lock_path));
                 }
                 sleep(person_manifest_lock_backoff(retry_number).min(remaining)).await;
                 retry_number = retry_number.saturating_add(1);
             }
             Err(std::fs::TryLockError::Error(source)) => {
+                let _ = tokio::task::spawn_blocking(move || drop(file)).await;
                 return Err(PeopleError::Io {
                     path: lock_path.to_owned(),
                     source,

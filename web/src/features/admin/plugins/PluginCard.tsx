@@ -1,17 +1,28 @@
 import { CheckCircle2, Download, LayoutPanelTop, RefreshCw, Settings2, ShieldAlert, Terminal, Trash2, X } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Link } from "react-router-dom";
 import type { AdminPlugin } from "../../../lib/api/types";
 import { LuxButton, LuxIconButton } from "../../../components/ui";
-import { EmbyMigrationPluginConfig } from "../EmbyMigrationPluginConfig";
 import { pluginCategoryLabel, pluginEditionBadge } from "./configHelpers";
-import { PluginConfigForm } from "./PluginConfigForm";
-import { PluginDiagnosticsDialog } from "./PluginDiagnosticsDialog";
 import { LuxPluginIcon } from "./PluginIcon";
-import { PluginPermissionApprovalDialog } from "./PluginPermissionApprovalDialog";
-import { PluginWorkbenchDialog } from "./PluginWorkbenchDialog";
 import { adminPluginMountRoute } from "../../plugins/plugin-mount-url";
+
+const EmbyMigrationPluginConfig = lazy(() =>
+  import("../EmbyMigrationPluginConfig").then(({ EmbyMigrationPluginConfig }) => ({ default: EmbyMigrationPluginConfig })),
+);
+const PluginConfigForm = lazy(() =>
+  import("./PluginConfigForm").then(({ PluginConfigForm }) => ({ default: PluginConfigForm })),
+);
+const PluginDiagnosticsDialog = lazy(() =>
+  import("./PluginDiagnosticsDialog").then(({ PluginDiagnosticsDialog }) => ({ default: PluginDiagnosticsDialog })),
+);
+const PluginPermissionApprovalDialog = lazy(() =>
+  import("./PluginPermissionApprovalDialog").then(({ PluginPermissionApprovalDialog }) => ({ default: PluginPermissionApprovalDialog })),
+);
+const PluginWorkbenchDialog = lazy(() =>
+  import("./PluginWorkbenchDialog").then(({ PluginWorkbenchDialog }) => ({ default: PluginWorkbenchDialog })),
+);
 
 let pluginDialogScrollLockCount = 0;
 let savedPluginDialogBodyOverflow: string | null = null;
@@ -298,7 +309,9 @@ export function PluginCard({ plugin, installing, installedManagement, toggling, 
               <div><h2 id={`plugin-config-title-${plugin.id}`}>{plugin.name}</h2></div>
               <LuxIconButton className="lux-admin-plugin-dialog-close" ref={closeRef} type="button" aria-label={`关闭 ${plugin.name}配置`} onClick={closeDialog}><X size={17} /></LuxIconButton>
             </div>
-            {isEmbyMigration ? <EmbyMigrationPluginConfig plugin={plugin} /> : <PluginConfigForm key={plugin.id} plugin={plugin} onClose={closeDialog} />}
+            <Suspense fallback={<div className="lux-admin-muted" role="status">正在加载配置…</div>}>
+              {isEmbyMigration ? <EmbyMigrationPluginConfig plugin={plugin} /> : <PluginConfigForm key={plugin.id} plugin={plugin} onClose={closeDialog} />}
+            </Suspense>
           </section>
         </div>,
         portalTarget,
@@ -318,46 +331,52 @@ export function PluginCard({ plugin, installing, installedManagement, toggling, 
         portalTarget,
       ) : null}
       {permissionDialogOpen && portalTarget ? createPortal(
-        <PluginPermissionApprovalDialog
-          plugin={plugin}
-          submitting={approvalSubmitting}
-          error={permissionError}
-          onCancel={closePermissionDialog}
-          onApprove={(approvedHostApi) => {
-            if (approvalSubmitting) return;
-            setPermissionError(null);
-            const result = onToggleEnabled(true, approvedHostApi);
-            if (result && typeof (result as Promise<unknown>).then === "function") {
-              setPermissionSubmitting(true);
-              void (result as Promise<unknown>).then(
-                () => {
-                  setPermissionSubmitting(false);
-                  setPermissionDialogOpen(false);
-                },
-                (error: unknown) => {
-                  setPermissionSubmitting(false);
-                  setPermissionError(error instanceof Error ? error.message : "启用插件失败");
-                },
-              );
-            } else {
-              setPermissionDialogOpen(false);
-            }
-          }}
-        />,
+        <Suspense fallback={null}>
+          <PluginPermissionApprovalDialog
+            plugin={plugin}
+            submitting={approvalSubmitting}
+            error={permissionError}
+            onCancel={closePermissionDialog}
+            onApprove={(approvedHostApi) => {
+              if (approvalSubmitting) return;
+              setPermissionError(null);
+              const result = onToggleEnabled(true, approvedHostApi);
+              if (result && typeof (result as Promise<unknown>).then === "function") {
+                setPermissionSubmitting(true);
+                void (result as Promise<unknown>).then(
+                  () => {
+                    setPermissionSubmitting(false);
+                    setPermissionDialogOpen(false);
+                  },
+                  (error: unknown) => {
+                    setPermissionSubmitting(false);
+                    setPermissionError(error instanceof Error ? error.message : "启用插件失败");
+                  },
+                );
+              } else {
+                setPermissionDialogOpen(false);
+              }
+            }}
+          />
+        </Suspense>,
         portalTarget,
       ) : null}
       {diagnosticsOpen && plugin.installed && portalTarget ? createPortal(
-        <PluginDiagnosticsDialog
-          plugin={plugin}
-          onClose={closeDiagnosticsDialog}
-        />,
+        <Suspense fallback={null}>
+          <PluginDiagnosticsDialog
+            plugin={plugin}
+            onClose={closeDiagnosticsDialog}
+          />
+        </Suspense>,
         portalTarget,
       ) : null}
       {workbenchOpen && canOpenWorkbench && portalTarget ? createPortal(
-        <PluginWorkbenchDialog
-          plugin={plugin}
-          onClose={closeWorkbenchDialog}
-        />,
+        <Suspense fallback={null}>
+          <PluginWorkbenchDialog
+            plugin={plugin}
+            onClose={closeWorkbenchDialog}
+          />
+        </Suspense>,
         portalTarget,
       ) : null}
     </article>

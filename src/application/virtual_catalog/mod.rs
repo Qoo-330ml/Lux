@@ -7,8 +7,11 @@
 pub mod id;
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::hash::Hash;
+use std::pin::Pin;
 use std::sync::{
-    Arc, RwLock,
+    Arc, Mutex as StdMutex, RwLock,
     atomic::{AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -23,7 +26,7 @@ use hexgate_server::routes::media_requests::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::sync::RwLock as AsyncRwLock;
+use tokio::sync::{Notify, RwLock as AsyncRwLock, futures::OwnedNotified};
 
 use crate::application::{
     access::AccessPrincipal,
@@ -40,8 +43,10 @@ pub use id::{VirtualItemId, VirtualItemKind, VirtualProvider};
 
 const SEARCH_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const DETAIL_CACHE_TTL: Duration = Duration::from_secs(2 * 60 * 60);
+const SETTINGS_CACHE_TTL: Duration = Duration::from_secs(5);
 const MAX_SEARCH_CACHE_ENTRIES: usize = 256;
 const MAX_DETAIL_CACHE_ENTRIES: usize = 512;
+const MAX_INFLIGHT_TMDB_CALLS: usize = 256;
 const RECONCILE_MIN_INTERVAL_SECS: u64 = 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,15 +92,148 @@ impl<T> TimedCacheEntry<T> {
 
 type TimedCacheMap<K, V> = Arc<AsyncRwLock<HashMap<K, TimedCacheEntry<V>>>>;
 
+struct SingleFlightSlot<V> {
+    notify: Arc<Notify>,
+    outcome: StdMutex<Option<V>>,
+}
+
+impl<V: Clone> SingleFlightSlot<V> {
+    fn new() -> Self {
+        Self {
+            notify: Arc::new(Notify::new()),
+            outcome: StdMutex::new(None),
+        }
+    }
+
+    fn set_outcome(&self, value: V) {
+        let mut guard = self
+            .outcome
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(value);
+    }
+
+    fn get_outcome(&self) -> Option<V> {
+        self.outcome
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+struct SingleFlightGuard<K: Eq + Hash, V> {
+    in_flight: Arc<StdMutex<HashMap<K, Arc<SingleFlightSlot<V>>>>>,
+    key: K,
+    slot: Arc<SingleFlightSlot<V>>,
+}
+
+impl<K: Eq + Hash, V> Drop for SingleFlightGuard<K, V> {
+    fn drop(&mut self) {
+        {
+            let mut guard = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard
+                .get(&self.key)
+                .is_some_and(|current| Arc::ptr_eq(current, &self.slot))
+            {
+                guard.remove(&self.key);
+            }
+        }
+        self.slot.notify.notify_waiters();
+    }
+}
+
+struct SingleFlightMap<K: Eq + Hash, V> {
+    in_flight: Arc<StdMutex<HashMap<K, Arc<SingleFlightSlot<V>>>>>,
+}
+
+impl<K: Eq + Hash, V> Clone for SingleFlightMap<K, V> {
+    fn clone(&self) -> Self {
+        Self {
+            in_flight: Arc::clone(&self.in_flight),
+        }
+    }
+}
+
+impl<K: Eq + Hash + Clone, V: Clone> SingleFlightMap<K, V> {
+    fn new() -> Self {
+        Self {
+            in_flight: Arc::new(StdMutex::new(HashMap::new())),
+        }
+    }
+
+    async fn run<F, Fut>(&self, key: K, mut work: F) -> V
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = V>,
+    {
+        enum Role<K: Eq + Hash, V> {
+            Leader(SingleFlightGuard<K, V>),
+            Follower {
+                slot: Arc<SingleFlightSlot<V>>,
+                notified: Pin<Box<OwnedNotified>>,
+            },
+            Bypass,
+        }
+
+        loop {
+            let role = {
+                let mut guard = self
+                    .in_flight
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(existing) = guard.get(&key) {
+                    let slot = Arc::clone(existing);
+                    let mut notified = Box::pin(Arc::clone(&slot.notify).notified_owned());
+                    notified.as_mut().enable();
+                    Role::Follower { slot, notified }
+                } else if guard.len() >= MAX_INFLIGHT_TMDB_CALLS {
+                    Role::Bypass
+                } else {
+                    let slot = Arc::new(SingleFlightSlot::new());
+                    guard.insert(key.clone(), Arc::clone(&slot));
+                    Role::Leader(SingleFlightGuard {
+                        in_flight: Arc::clone(&self.in_flight),
+                        key: key.clone(),
+                        slot,
+                    })
+                }
+            };
+
+            match role {
+                Role::Follower { slot, notified } => {
+                    notified.await;
+                    if let Some(outcome) = slot.get_outcome() {
+                        return outcome;
+                    }
+                }
+                Role::Leader(guard) => {
+                    let result = work().await;
+                    guard.slot.set_outcome(result.clone());
+                    drop(guard);
+                    return result;
+                }
+                Role::Bypass => return work().await,
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct VirtualCatalogService {
     database: Database,
     catalog: CatalogService,
     discover: DiscoverChartsService,
     hexgate: Arc<RwLock<Option<EmbeddedHexgateHandle>>>,
+    settings_cache: Arc<RwLock<Option<TimedCacheEntry<VirtualCatalogSettings>>>>,
     search_cache: TimedCacheMap<String, Vec<TmdbDiscoverItem>>,
     metadata_cache: TimedCacheMap<(String, i64), TmdbMetadataDetails>,
     sub_detail_cache: TimedCacheMap<(String, i64), TmdbSubscriptionDetails>,
+    search_flights: SingleFlightMap<String, Vec<TmdbDiscoverItem>>,
+    metadata_flights: SingleFlightMap<(String, i64), Option<TmdbMetadataDetails>>,
+    sub_detail_flights: SingleFlightMap<(String, i64), Option<TmdbSubscriptionDetails>>,
     last_reconcile_epoch: Arc<AtomicU64>,
 }
 
@@ -110,9 +248,13 @@ impl VirtualCatalogService {
             catalog,
             discover,
             hexgate: Arc::new(RwLock::new(None)),
+            settings_cache: Arc::new(RwLock::new(None)),
             search_cache: Arc::new(AsyncRwLock::new(HashMap::new())),
             metadata_cache: Arc::new(AsyncRwLock::new(HashMap::new())),
             sub_detail_cache: Arc::new(AsyncRwLock::new(HashMap::new())),
+            search_flights: SingleFlightMap::new(),
+            metadata_flights: SingleFlightMap::new(),
+            sub_detail_flights: SingleFlightMap::new(),
             last_reconcile_epoch: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -123,6 +265,16 @@ impl VirtualCatalogService {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = handle;
+        self.invalidate_settings_cache();
+    }
+
+    /// Invalidates the short-TTL cached `VirtualCatalogSettings` snapshot.
+    pub fn invalidate_settings_cache(&self) {
+        let mut guard = self
+            .settings_cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = None;
     }
 
     fn hexgate_handle(&self) -> Option<EmbeddedHexgateHandle> {
@@ -132,6 +284,41 @@ impl VirtualCatalogService {
             .clone()
     }
 
+    async fn get_virtual_catalog_settings_cached(
+        &self,
+        handle: &EmbeddedHexgateHandle,
+    ) -> Option<VirtualCatalogSettings> {
+        {
+            let guard = self
+                .settings_cache
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = guard.as_ref()
+                && entry.is_fresh()
+            {
+                return Some(entry.value.clone());
+            }
+        }
+        let settings = handle
+            .state()
+            .store
+            .get_virtual_catalog_settings()
+            .await
+            .ok()?;
+        // Only cache enabled settings so toggling virtual catalog from disabled -> enabled takes
+        // effect immediately while steady-state enabled image/search bursts avoid per-request DB reads.
+        if settings.enabled {
+            let mut guard = self
+                .settings_cache
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = Some(TimedCacheEntry::new(settings.clone(), SETTINGS_CACHE_TTL));
+        } else {
+            self.invalidate_settings_cache();
+        }
+        Some(settings)
+    }
+
     /// Loads current virtual catalog settings if Hexgate is mounted and the feature is enabled
     /// for the given user (not disabled by group policy).
     pub async fn enabled_settings_for_user(
@@ -139,12 +326,7 @@ impl VirtualCatalogService {
         principal: AccessPrincipal,
     ) -> Option<(EmbeddedHexgateHandle, VirtualCatalogSettings, String)> {
         let handle = self.hexgate_handle()?;
-        let settings = handle
-            .state()
-            .store
-            .get_virtual_catalog_settings()
-            .await
-            .ok()?;
+        let settings = self.get_virtual_catalog_settings_cached(&handle).await?;
         if !settings.enabled {
             return None;
         }
@@ -202,10 +384,10 @@ impl VirtualCatalogService {
         }
 
         let user_id = principal.user_id_string();
-        let user_fav_keys = self.load_user_active_request_keys(&handle, &user_id).await;
-        let request_map = self
-            .load_requests_for_discover_items(&handle, &filtered)
-            .await;
+        let (user_fav_keys, request_map) = tokio::join!(
+            self.load_user_active_request_keys(&handle, &user_id),
+            self.load_requests_for_discover_items(&handle, &filtered),
+        );
 
         filtered
             .into_iter()
@@ -586,16 +768,14 @@ impl VirtualCatalogService {
             .filter(|r| r.kind == "tv")
             .map(|r| r.tmdb_id)
             .collect();
-        let owned_movies = self
-            .database
-            .find_active_item_ids_by_kind_and_tmdb_ids("movie", &movie_ids)
-            .await
-            .unwrap_or_default();
-        let owned_tv = self
-            .database
-            .find_active_item_ids_by_kind_and_tmdb_ids("tv", &tv_ids)
-            .await
-            .unwrap_or_default();
+        let (owned_movies, owned_tv) = tokio::join!(
+            self.database
+                .find_active_item_ids_by_kind_and_tmdb_ids("movie", &movie_ids),
+            self.database
+                .find_active_item_ids_by_kind_and_tmdb_ids("tv", &tv_ids),
+        );
+        let owned_movies = owned_movies.unwrap_or_default();
+        let owned_tv = owned_tv.unwrap_or_default();
 
         rows.into_iter()
             .filter(|r| {
@@ -634,12 +814,10 @@ impl VirtualCatalogService {
         require_tag: Option<&str>,
     ) -> Result<(CachedDiscoverImage, Option<String>), VirtualImageError> {
         let handle = self.hexgate_handle().ok_or(VirtualImageError::NotFound)?;
-        let settings = handle
-            .state()
-            .store
-            .get_virtual_catalog_settings()
+        let settings = self
+            .get_virtual_catalog_settings_cached(&handle)
             .await
-            .map_err(|_| VirtualImageError::NotFound)?;
+            .ok_or(VirtualImageError::NotFound)?;
         if !settings.enabled {
             return Err(VirtualImageError::NotFound);
         }
@@ -935,10 +1113,10 @@ impl VirtualCatalogService {
         }
 
         let user_id = principal.user_id_string();
-        let user_fav_keys = self.load_user_active_request_keys(&handle, &user_id).await;
-        let request_map = self
-            .load_requests_for_discover_items(&handle, &filtered)
-            .await;
+        let (user_fav_keys, request_map) = tokio::join!(
+            self.load_user_active_request_keys(&handle, &user_id),
+            self.load_requests_for_discover_items(&handle, &filtered),
+        );
 
         filtered
             .into_iter()
@@ -1253,16 +1431,14 @@ impl VirtualCatalogService {
             .filter(|r| r.kind == "tv")
             .map(|r| r.tmdb_id)
             .collect();
-        let owned_movies = self
-            .database
-            .find_active_item_ids_by_kind_and_tmdb_ids("movie", &movie_ids)
-            .await
-            .unwrap_or_default();
-        let owned_tv = self
-            .database
-            .find_active_item_ids_by_kind_and_tmdb_ids("tv", &tv_ids)
-            .await
-            .unwrap_or_default();
+        let (owned_movies, owned_tv) = tokio::join!(
+            self.database
+                .find_active_item_ids_by_kind_and_tmdb_ids("movie", &movie_ids),
+            self.database
+                .find_active_item_ids_by_kind_and_tmdb_ids("tv", &tv_ids),
+        );
+        let owned_movies = owned_movies.unwrap_or_default();
+        let owned_tv = owned_tv.unwrap_or_default();
 
         rows.into_iter()
             .filter(|r| {
@@ -1320,9 +1496,14 @@ impl VirtualCatalogService {
             .compare_exchange(prev, now, Ordering::SeqCst, Ordering::Relaxed)
             .is_ok()
         {
-            let _ = self
-                .reconcile_fulfilled_requests_inner(handle, settings)
-                .await;
+            let service = self.clone();
+            let handle = handle.clone();
+            let settings = settings.clone();
+            tokio::spawn(async move {
+                let _ = service
+                    .reconcile_fulfilled_requests_inner(&handle, &settings)
+                    .await;
+            });
         }
     }
 
@@ -1349,16 +1530,14 @@ impl VirtualCatalogService {
             .map(|r| r.tmdb_id)
             .collect();
 
-        let owned_movies = self
-            .database
-            .find_active_item_ids_by_kind_and_tmdb_ids("movie", &movie_ids)
-            .await
-            .unwrap_or_default();
-        let owned_tv = self
-            .database
-            .find_active_item_ids_by_kind_and_tmdb_ids("tv", &tv_ids)
-            .await
-            .unwrap_or_default();
+        let (owned_movies, owned_tv) = tokio::join!(
+            self.database
+                .find_active_item_ids_by_kind_and_tmdb_ids("movie", &movie_ids),
+            self.database
+                .find_active_item_ids_by_kind_and_tmdb_ids("tv", &tv_ids),
+        );
+        let owned_movies = owned_movies.unwrap_or_default();
+        let owned_tv = owned_tv.unwrap_or_default();
 
         let mut fulfilled_count = 0usize;
         for req in unfulfilled {
@@ -1451,30 +1630,54 @@ impl VirtualCatalogService {
         let Some(tmdb) = handle.state().shared_tmdb_client() else {
             return Vec::new();
         };
-        let Ok(Ok(mut results)) =
-            tokio::time::timeout(timeout, tmdb.discover_search(kind_str, query, None)).await
-        else {
-            return Vec::new();
-        };
-        results.retain(|item| {
-            item.tmdb_id > 0
-                && !item.title.trim().is_empty()
-                && matches!(normalize_kind(&item.kind), "movie" | "tv")
-        });
-        {
-            let mut cache = self.search_cache.write().await;
-            if cache.len() >= MAX_SEARCH_CACHE_ENTRIES && !cache.contains_key(&cache_key) {
-                cache.retain(|_, v| v.is_fresh());
-                if cache.len() >= MAX_SEARCH_CACHE_ENTRIES {
-                    cache.clear();
+        let cache_key_for_flight = cache_key.clone();
+        let query_owned = query.to_owned();
+        let search_cache = Arc::clone(&self.search_cache);
+        self.search_flights
+            .run(cache_key_for_flight, || {
+                let tmdb = tmdb.clone();
+                let search_cache = Arc::clone(&search_cache);
+                let cache_key = cache_key.clone();
+                let query = query_owned.clone();
+                async move {
+                    {
+                        let cache = search_cache.read().await;
+                        if let Some(entry) = cache.get(&cache_key)
+                            && entry.is_fresh()
+                        {
+                            return entry.value.clone();
+                        }
+                    }
+                    let Ok(Ok(mut results)) =
+                        tokio::time::timeout(timeout, tmdb.discover_search(kind_str, &query, None))
+                            .await
+                    else {
+                        return Vec::new();
+                    };
+                    results.retain(|item| {
+                        item.tmdb_id > 0
+                            && !item.title.trim().is_empty()
+                            && matches!(normalize_kind(&item.kind), "movie" | "tv")
+                    });
+                    {
+                        let mut cache = search_cache.write().await;
+                        if cache.len() >= MAX_SEARCH_CACHE_ENTRIES
+                            && !cache.contains_key(&cache_key)
+                        {
+                            cache.retain(|_, v| v.is_fresh());
+                            if cache.len() >= MAX_SEARCH_CACHE_ENTRIES {
+                                cache.clear();
+                            }
+                        }
+                        cache.insert(
+                            cache_key,
+                            TimedCacheEntry::new(results.clone(), SEARCH_CACHE_TTL),
+                        );
+                    }
+                    results
                 }
-            }
-            cache.insert(
-                cache_key,
-                TimedCacheEntry::new(results.clone(), SEARCH_CACHE_TTL),
-            );
-        }
-        results
+            })
+            .await
     }
 
     async fn dedup_against_local_library(
@@ -1544,18 +1747,37 @@ impl VirtualCatalogService {
             }
         }
         let tmdb = handle.state().shared_tmdb_client()?;
-        let details = tmdb.fetch_metadata_details(kind, tmdb_id).await.ok()?;
-        {
-            let mut cache = self.metadata_cache.write().await;
-            if cache.len() >= MAX_DETAIL_CACHE_ENTRIES && !cache.contains_key(&key) {
-                cache.retain(|_, v| v.is_fresh());
-                if cache.len() >= MAX_DETAIL_CACHE_ENTRIES {
-                    cache.clear();
+        let metadata_cache = Arc::clone(&self.metadata_cache);
+        let key_for_flight = key.clone();
+        self.metadata_flights
+            .run(key_for_flight, || {
+                let tmdb = tmdb.clone();
+                let metadata_cache = Arc::clone(&metadata_cache);
+                let key = key.clone();
+                async move {
+                    {
+                        let cache = metadata_cache.read().await;
+                        if let Some(entry) = cache.get(&key)
+                            && entry.is_fresh()
+                        {
+                            return Some(entry.value.clone());
+                        }
+                    }
+                    let details = tmdb.fetch_metadata_details(&key.0, key.1).await.ok()?;
+                    {
+                        let mut cache = metadata_cache.write().await;
+                        if cache.len() >= MAX_DETAIL_CACHE_ENTRIES && !cache.contains_key(&key) {
+                            cache.retain(|_, v| v.is_fresh());
+                            if cache.len() >= MAX_DETAIL_CACHE_ENTRIES {
+                                cache.clear();
+                            }
+                        }
+                        cache.insert(key, TimedCacheEntry::new(details.clone(), DETAIL_CACHE_TTL));
+                    }
+                    Some(details)
                 }
-            }
-            cache.insert(key, TimedCacheEntry::new(details.clone(), DETAIL_CACHE_TTL));
-        }
-        Some(details)
+            })
+            .await
     }
 
     async fn fetch_subscription_details_cached(
@@ -1574,18 +1796,37 @@ impl VirtualCatalogService {
             }
         }
         let tmdb = handle.state().shared_tmdb_client()?;
-        let details = tmdb.fetch_subscription_details(kind, tmdb_id).await.ok()?;
-        {
-            let mut cache = self.sub_detail_cache.write().await;
-            if cache.len() >= MAX_DETAIL_CACHE_ENTRIES && !cache.contains_key(&key) {
-                cache.retain(|_, v| v.is_fresh());
-                if cache.len() >= MAX_DETAIL_CACHE_ENTRIES {
-                    cache.clear();
+        let sub_detail_cache = Arc::clone(&self.sub_detail_cache);
+        let key_for_flight = key.clone();
+        self.sub_detail_flights
+            .run(key_for_flight, || {
+                let tmdb = tmdb.clone();
+                let sub_detail_cache = Arc::clone(&sub_detail_cache);
+                let key = key.clone();
+                async move {
+                    {
+                        let cache = sub_detail_cache.read().await;
+                        if let Some(entry) = cache.get(&key)
+                            && entry.is_fresh()
+                        {
+                            return Some(entry.value.clone());
+                        }
+                    }
+                    let details = tmdb.fetch_subscription_details(&key.0, key.1).await.ok()?;
+                    {
+                        let mut cache = sub_detail_cache.write().await;
+                        if cache.len() >= MAX_DETAIL_CACHE_ENTRIES && !cache.contains_key(&key) {
+                            cache.retain(|_, v| v.is_fresh());
+                            if cache.len() >= MAX_DETAIL_CACHE_ENTRIES {
+                                cache.clear();
+                            }
+                        }
+                        cache.insert(key, TimedCacheEntry::new(details.clone(), DETAIL_CACHE_TTL));
+                    }
+                    Some(details)
                 }
-            }
-            cache.insert(key, TimedCacheEntry::new(details.clone(), DETAIL_CACHE_TTL));
-        }
-        Some(details)
+            })
+            .await
     }
 
     async fn load_user_active_request_keys(
@@ -1609,19 +1850,22 @@ impl VirtualCatalogService {
         handle: &EmbeddedHexgateHandle,
         items: &[TmdbDiscoverItem],
     ) -> HashMap<(String, i64), MediaRequestRow> {
-        let mut out = HashMap::new();
-        for item in items {
-            let kind = normalize_kind(&item.kind);
-            if let Ok(Some(req)) = handle
-                .state()
-                .store
-                .find_latest_media_request(kind, item.tmdb_id)
-                .await
-            {
-                out.insert((kind.to_owned(), item.tmdb_id), req);
-            }
+        let keys: Vec<(String, i64)> = items
+            .iter()
+            .filter_map(|item| {
+                let kind = normalize_kind(&item.kind);
+                (!kind.is_empty() && item.tmdb_id > 0).then(|| (kind.to_owned(), item.tmdb_id))
+            })
+            .collect();
+        if keys.is_empty() {
+            return HashMap::new();
         }
-        out
+        handle
+            .state()
+            .store
+            .find_latest_media_requests_batch(&keys)
+            .await
+            .unwrap_or_default()
     }
 }
 

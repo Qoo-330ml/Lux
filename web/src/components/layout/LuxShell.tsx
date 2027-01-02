@@ -22,7 +22,7 @@ import {
   Tv,
   X,
 } from "lucide-react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { Link, NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import { adminNav } from "../../features/admin/admin-nav-items";
@@ -58,6 +58,8 @@ import { ShellContext } from "./shell-context";
 
 const DEFAULT_BROWSER_TITLE = "Lux Server - Lux";
 const SIDEBAR_LIBRARIES_EXPANDED_KEY_PREFIX = "lux.sidebar.libraries-expanded.v1";
+const EMPTY_SIDEBAR_LIBRARIES: LuxLibrary[] = [];
+const EMPTY_PLUGIN_MOUNTS: PluginUiMountView[] = [];
 
 const shellRouteLoaders: Record<string, () => Promise<unknown>> = {
   "/discover": () => import("../../features/discover/DiscoverPage"),
@@ -109,132 +111,32 @@ export function LuxShell({ user, serverName }: LuxShellProps) {
     ? "immersive"
     : ((isAdminRoute || isAccountRoute) && !isScrolled ? "grouped" : "default");
 
-  const [libraries, setLibraries] = useState<LuxLibrary[]>(
-    () => queryClient.getQueryData<{ libraries: LuxLibrary[] }>(queryKeys.libraries)?.libraries ?? [],
-  );
+  const librariesQuery = useQuery({
+    queryKey: queryKeys.libraries,
+    queryFn: ({ signal }) =>
+      typeof api.homeLibraries === "function"
+        ? api.homeLibraries(signal)
+        : Promise.resolve({ libraries: EMPTY_SIDEBAR_LIBRARIES }),
+    staleTime: 30_000,
+    retry: false,
+  });
+  const libraries = librariesQuery.data?.libraries ?? EMPTY_SIDEBAR_LIBRARIES;
 
-  const [userPluginMounts, setUserPluginMounts] = useState<PluginUiMountView[]>(
-    () => queryClient.getQueryData<{ mounts?: PluginUiMountView[] }>(queryKeys.userPluginUiMounts)?.mounts ?? [],
-  );
-
-  useEffect(() => {
-    let active = true;
-    const refreshUserMounts = () => {
-      if (typeof api.userPluginUiMounts !== "function") return;
-      void api.userPluginUiMounts()
-        .then((data) => {
-          if (active && Array.isArray(data?.mounts)) {
-            setUserPluginMounts(data.mounts);
-          }
-        })
-        .catch(() => {});
-    };
-
-    refreshUserMounts();
-    const unsubscribe = queryClient.getQueryCache().subscribe((event) => {
-      if (!event.query) return;
-      const key = event.query.queryKey;
-      const isUserMountsKey = key[0] === "user" && key[1] === "plugins" && key[2] === "ui-mounts";
-      const isAdminPluginsKey = key[0] === "admin" && key[1] === "plugins";
-      if (isUserMountsKey && event.type === "removed") {
-        setUserPluginMounts([]);
-        return;
-      }
-      if (
-        (isUserMountsKey || isAdminPluginsKey)
-        && event.type === "updated"
-        && (event.action.type === "invalidate" || event.action.type === "success")
-      ) {
-        refreshUserMounts();
-      }
-    });
-
-    return () => {
-      active = false;
-      unsubscribe();
-    };
-  }, [queryClient, user.id]);
+  const userPluginMountsQuery = useQuery({
+    queryKey: queryKeys.userPluginUiMounts,
+    queryFn: () =>
+      typeof api.userPluginUiMounts === "function"
+        ? api.userPluginUiMounts()
+        : Promise.resolve({ mounts: EMPTY_PLUGIN_MOUNTS }),
+    staleTime: 60_000,
+    retry: false,
+  });
+  const userPluginMounts = userPluginMountsQuery.data?.mounts ?? EMPTY_PLUGIN_MOUNTS;
 
   const userPortalMounts = useMemo(
     () => userPluginMounts.filter((mount) => mount.placement === "user_portal_nav"),
     [userPluginMounts],
   );
-
-  useEffect(() => {
-    let active = true;
-    let activeController: AbortController | null = null;
-
-    const refreshSidebarLibraries = () => {
-      if (typeof api.homeLibraries !== "function") return;
-      const existing = queryClient.getQueryCache().find({ queryKey: queryKeys.libraries });
-      if (existing && (existing.isActive() || existing.state.fetchStatus === "fetching")) return;
-      activeController?.abort();
-      const controller = new AbortController();
-      activeController = controller;
-      void api.homeLibraries(controller.signal)
-        .then((data) => {
-          if (active && Array.isArray(data?.libraries)) {
-            setLibraries(data.libraries);
-          }
-        })
-        .catch(() => {});
-    };
-
-    const syncFromCache = () => {
-      const cached = queryClient.getQueryData<{ libraries: LuxLibrary[] }>(queryKeys.libraries);
-      if (cached && Array.isArray(cached.libraries)) {
-        setLibraries(cached.libraries);
-      }
-    };
-
-    const initialCached = queryClient.getQueryData<{ libraries: LuxLibrary[] }>(queryKeys.libraries);
-    if (initialCached && Array.isArray(initialCached.libraries)) {
-      setLibraries(initialCached.libraries);
-    } else {
-      setLibraries([]);
-    }
-
-    const unsubscribe = queryClient.getQueryCache().subscribe((event) => {
-      if (!event.query) return;
-      const key0 = event.query.queryKey[0];
-      const key1 = event.query.queryKey[1];
-      if (key0 === queryKeys.libraries[0]) {
-        if (event.type === "removed") {
-          setLibraries([]);
-          return;
-        }
-        syncFromCache();
-        if (
-          event.type === "updated"
-          && event.action.type === "invalidate"
-          && !event.query.isActive()
-        ) {
-          refreshSidebarLibraries();
-        }
-      } else if (
-        key0 === "admin"
-        && key1 === "libraries"
-        && event.type === "updated"
-        && event.action.type === "success"
-      ) {
-        refreshSidebarLibraries();
-      }
-    });
-
-    const initialFetch = Promise.resolve().then(() => {
-      if (!active) return;
-      if (!queryClient.getQueryData(queryKeys.libraries)) {
-        refreshSidebarLibraries();
-      }
-    });
-    void initialFetch;
-
-    return () => {
-      active = false;
-      activeController?.abort();
-      unsubscribe();
-    };
-  }, [queryClient, user.id]);
 
   useEffect(() => {
     const settings = readAccountSettings(user.id);

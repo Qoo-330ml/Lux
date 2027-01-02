@@ -1,11 +1,14 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
+use std::hash::Hash;
 use std::io::{Read, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
-use hexgate_core::{HexError, PluginInstanceConfig, Result, normalize_cloud_path};
+use futures_util::stream::{FuturesUnordered, StreamExt};
+use hexgate_core::{HexError, PluginInstanceConfig, Result, VfsFile, normalize_cloud_path};
 use md5::{Digest as _, Md5};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -16,6 +19,70 @@ use tokio_util::io::ReaderStream;
 
 const STREAM_CHUNK_CAP: usize = 256 * 1024;
 static RNG_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) const FLAT_TREE_CONCURRENCY_CLOUD: usize = 4;
+pub(crate) const FLAT_TREE_CONCURRENCY_LAN: usize = 8;
+pub(crate) const FLAT_TREE_DEFAULT_MAX_DEPTH: usize = 64;
+
+/// Bounded-concurrency BFS flat-tree walker for non-115 storage drivers.
+///
+/// Fans out up to `concurrency` concurrent directory listings via `FuturesUnordered`,
+/// enforcing cycle detection (via visited directory keys) and a maximum recursion depth guard.
+/// Every directory listing still flows through the caller's existing `ApiPacer` / rate limiter.
+pub(crate) async fn walk_flat_tree_concurrent<K, F, Fut, E>(
+    root_key: K,
+    root_path: String,
+    concurrency: usize,
+    max_depth: usize,
+    mut fetch_children: F,
+    mut child_key: E,
+) -> Result<Vec<VfsFile>>
+where
+    K: Eq + Hash + Clone,
+    F: FnMut(K, String) -> Fut,
+    Fut: Future<Output = Result<Vec<VfsFile>>>,
+    E: FnMut(&VfsFile) -> Option<K>,
+{
+    let max_conc = concurrency.max(1);
+    let mut visited = HashSet::new();
+    visited.insert(root_key.clone());
+    let mut queue = VecDeque::from([(root_key, root_path, 0usize)]);
+    let mut in_flight = FuturesUnordered::new();
+    let mut out = Vec::new();
+
+    loop {
+        while in_flight.len() < max_conc {
+            let Some((cid, cpath, depth)) = queue.pop_front() else {
+                break;
+            };
+            let fut = fetch_children(cid, cpath.clone());
+            in_flight.push(async move {
+                let res = fut.await;
+                (cpath, depth, res)
+            });
+        }
+        let Some((cpath, depth, res)) = in_flight.next().await else {
+            break;
+        };
+        for mut entry in res? {
+            if entry.path.is_empty() {
+                entry.path = normalize_cloud_path(&format!("{cpath}/{}", entry.name));
+            }
+            if entry.is_dir {
+                if depth < max_depth
+                    && let Some(next_key) = child_key(&entry)
+                    && visited.insert(next_key.clone())
+                {
+                    queue.push_back((next_key, entry.path, depth + 1));
+                }
+            } else {
+                out.push(entry);
+            }
+        }
+    }
+
+    Ok(out)
+}
 
 /// Generate `N` cryptographically strong random bytes via `/dev/urandom`,
 /// falling back to SHA-1 mixed time/pid/counter entropy if unavailable.
@@ -920,5 +987,69 @@ mod state_migration_tests {
             assert_eq!(resp.text().await.unwrap(), "direct-ok");
         }
         assert_eq!(direct_server.requests().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn perf_h5_walk_flat_tree_concurrent_caps_concurrency_and_guards_cycles() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+
+        let files = walk_flat_tree_concurrent(
+            "/".to_owned(),
+            "/".to_owned(),
+            4,
+            8,
+            |dir, _| {
+                let in_flight = Arc::clone(&in_flight);
+                let max_seen = Arc::clone(&max_seen);
+                async move {
+                    let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_seen.fetch_max(cur, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+
+                    let out = if dir == "/" {
+                        (0..8)
+                            .map(|i| VfsFile {
+                                id: format!("/d{i}"),
+                                name: format!("d{i}"),
+                                path: format!("/d{i}"),
+                                is_dir: true,
+                                ..Default::default()
+                            })
+                            .collect()
+                    } else {
+                        vec![
+                            // Deliberate cycle back to root must be ignored.
+                            VfsFile {
+                                id: "/".into(),
+                                name: "root_cycle".into(),
+                                path: "/".into(),
+                                is_dir: true,
+                                ..Default::default()
+                            },
+                            VfsFile {
+                                id: format!("{dir}/f.mkv"),
+                                name: "f.mkv".into(),
+                                path: format!("{dir}/f.mkv"),
+                                is_dir: false,
+                                ..Default::default()
+                            },
+                        ]
+                    };
+                    Ok(out)
+                }
+            },
+            |entry| Some(entry.path.clone()),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(files.len(), 8);
+        assert!(max_seen.load(Ordering::SeqCst) >= 2);
+        assert!(max_seen.load(Ordering::SeqCst) <= 4);
     }
 }

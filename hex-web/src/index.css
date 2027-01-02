@@ -565,17 +565,26 @@
   padding-top: env(safe-area-inset-top, 0px);
 }
 
-/* 三段语义进度条：等待入库斜纹动效 */
+/* 三段语义进度条：等待入库斜纹动效（GPU 合成层平移动画） */
 @keyframes hg-stripe-slide {
   from {
-    background-position: 0 0;
+    transform: translateX(-20px);
   }
   to {
-    background-position: 20px 0;
+    transform: translateX(0);
   }
 }
 
 .hg-stripe-waiting {
+  position: relative;
+  overflow: hidden;
+}
+
+.hg-stripe-waiting::after {
+  content: "";
+  position: absolute;
+  inset: 0 0 0 -20px;
+  pointer-events: none;
   background-image: repeating-linear-gradient(
     -45deg,
     #0ea5e9,
@@ -585,6 +594,7 @@
   );
   background-size: 20px 20px;
   animation: hg-stripe-slide 1.4s linear infinite;
+  will-change: transform;
 }
 
 /* 仅用于首屏折叠线以下的长列表/网格项：跳过离屏布局与绘制并隔离局部重排 */

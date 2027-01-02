@@ -795,45 +795,68 @@ impl ImageWriteService {
             }
         }
 
+        if found.len() >= image_types.len() {
+            return Ok(found);
+        }
+
+        // Pre-canonicalize all indexed image paths once so directory scans check ownership and
+        // fallback status in O(1) without calling `fs::canonicalize()` inside nested loops.
+        let indexed_index = IndexedImageCanonicalIndex::build(indexed_images).await?;
+        let mut canonical_path_cache: HashMap<PathBuf, PathBuf> = HashMap::new();
+
         if let Some(metadata_dir) = self.metadata_dir.as_ref() {
             let directory = library_item_directory_at_root(metadata_dir, item_id)
                 .map_err(|error| ImageWriteError::InvalidConfiguration(error.to_string()))?;
             reject_metadata_symlinks(metadata_dir).await?;
             reject_metadata_symlinks(&directory).await?;
-            let paths = read_image_directory_entries(&directory).await?;
+            let path_index = DirectoryImageStemIndex::from_paths(
+                read_image_directory_entries(&directory).await?,
+            );
             for &image_type in image_types {
+                if found.contains(image_type) {
+                    continue;
+                }
                 for image_index in 0..MAX_IMAGE_VARIANTS {
                     let stems = image_lookup_stems(image_type, None, None, image_index as i64)?;
-                    if let Some(path) = find_existing_image_path_in_paths(&paths, &stems)
-                        && !found.contains(image_type)
-                        && !is_legacy_episode_fanart_path_for_type(
-                            image_type,
-                            None,
-                            image_index as i64,
-                            &path,
-                        )
-                        && (include_fallback
-                            || !indexed_image_path_is_fallback(
-                                indexed_images,
-                                image_type,
-                                image_index as i64,
-                                &path,
-                            )
-                            .await?)
-                        && !image_path_is_owned_by_other_row(
-                            indexed_images,
-                            image_type,
-                            image_index as i64,
-                            &path,
-                        )
-                        .await?
-                        && image_file_stamp(&path).await?.is_some()
+                    let Some(path) = path_index.find_first(&stems) else {
+                        continue;
+                    };
+                    if is_legacy_episode_fanart_path_for_type(
+                        image_type,
+                        None,
+                        image_index as i64,
+                        path,
+                    ) {
+                        continue;
+                    }
+                    let comparable = if let Some(cached) = canonical_path_cache.get(path) {
+                        cached
+                    } else {
+                        let resolved = canonical_path_for_comparison(path).await?;
+                        canonical_path_cache.entry(path.clone()).or_insert(resolved)
+                    };
+                    if !include_fallback
+                        && indexed_index.is_fallback(image_type, image_index as i64, comparable)
                     {
+                        continue;
+                    }
+                    if indexed_index.is_owned_by_other_row(
+                        image_type,
+                        image_index as i64,
+                        comparable,
+                    ) {
+                        continue;
+                    }
+                    if image_file_stamp(path).await?.is_some() {
                         found.insert(image_type.to_owned());
                         break;
                     }
                 }
             }
+        }
+
+        if found.len() >= image_types.len() {
+            return Ok(found);
         }
 
         let (_, directory, movie_stem, episode_stem) = match match writeback_context {
@@ -847,7 +870,8 @@ impl ImageWriteService {
             Err(ImageWriteError::ItemNotFound) => return Ok(found),
             Err(error) => return Err(error),
         };
-        let paths = read_image_directory_entries(&directory).await?;
+        let path_index =
+            DirectoryImageStemIndex::from_paths(read_image_directory_entries(&directory).await?);
         for &image_type in image_types {
             if found.contains(image_type) {
                 continue;
@@ -859,30 +883,32 @@ impl ImageWriteService {
                     episode_stem.as_deref(),
                     image_index as i64,
                 )?;
-                if let Some(path) = find_existing_image_path_in_paths(&paths, &stems)
-                    && !is_legacy_episode_fanart_path_for_type(
-                        image_type,
-                        episode_stem.as_deref(),
-                        image_index as i64,
-                        &path,
-                    )
-                    && (include_fallback
-                        || !indexed_image_path_is_fallback(
-                            indexed_images,
-                            image_type,
-                            image_index as i64,
-                            &path,
-                        )
-                        .await?)
-                    && !image_path_is_owned_by_other_row(
-                        indexed_images,
-                        image_type,
-                        image_index as i64,
-                        &path,
-                    )
-                    .await?
-                    && image_file_stamp(&path).await?.is_some()
+                let Some(path) = path_index.find_first(&stems) else {
+                    continue;
+                };
+                if is_legacy_episode_fanart_path_for_type(
+                    image_type,
+                    episode_stem.as_deref(),
+                    image_index as i64,
+                    path,
+                ) {
+                    continue;
+                }
+                let comparable = if let Some(cached) = canonical_path_cache.get(path) {
+                    cached
+                } else {
+                    let resolved = canonical_path_for_comparison(path).await?;
+                    canonical_path_cache.entry(path.clone()).or_insert(resolved)
+                };
+                if !include_fallback
+                    && indexed_index.is_fallback(image_type, image_index as i64, comparable)
                 {
+                    continue;
+                }
+                if indexed_index.is_owned_by_other_row(image_type, image_index as i64, comparable) {
+                    continue;
+                }
+                if image_file_stamp(path).await?.is_some() {
                     found.insert(image_type.to_owned());
                     break;
                 }

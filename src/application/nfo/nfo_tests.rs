@@ -1463,4 +1463,33 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn local_nfo_decode_cache_evicts_least_recently_used_in_o1_generation_order() {
+        let mut cache = super::LocalNfoDecodeCache::default();
+        let validity = |idx: usize| (vec![idx as u8], idx as i64, idx as i64);
+        let details = |idx: usize| LocalNfoDetails {
+            tagline: Some(format!("tag-{idx}")),
+            ..Default::default()
+        };
+        for idx in 0..super::NFO_DECODE_CACHE_CAPACITY {
+            cache.insert(&format!("item-{idx}"), validity(idx), details(idx));
+        }
+        // Touch item-0 so item-1 becomes the least recently used entry.
+        let hit = cache.get("item-0", &validity(0));
+        assert_eq!(hit.and_then(|d| d.tagline), Some("tag-0".to_owned()));
+
+        // Inserting one more item must evict item-1, while keeping item-0 hot.
+        let next_idx = super::NFO_DECODE_CACHE_CAPACITY;
+        cache.insert(
+            &format!("item-{next_idx}"),
+            validity(next_idx),
+            details(next_idx),
+        );
+        assert!(cache.get("item-0", &validity(0)).is_some());
+        assert!(cache.get("item-1", &validity(1)).is_none());
+
+        cache.forget("item-0");
+        assert!(cache.get("item-0", &validity(0)).is_none());
+    }
 }

@@ -34,13 +34,11 @@ pub(super) use query::*;
 pub(super) use streams_and_libraries_dto::*;
 pub(super) use views_and_facets::*;
 
-use item_detail::{EmbyNfoCrewCreditView, EmbyPersonView, emby_person_json_with_field_set};
+use item_detail::{EmbyNfoCrewCreditView, EmbyPersonView};
 use item_dto::{EmbyCatalogItemView, encode_lower_hex, encode_lower_hex_with_prefix};
 #[cfg(test)]
 use item_dto::{EmbyMediaSourceView, emby_media_type};
-use listing::{
-    EmbyCatalogBatchRenderOptions, emby_unplayed_episode_count, load_emby_catalog_batch_context,
-};
+use listing::{EmbyCatalogBatchRenderOptions, emby_unplayed_episode_count};
 use query::emby_catalog_items_page_params;
 use streams_and_libraries_dto::{EmbyMediaSourceStreamView, emby_selectable_media_folder_json};
 #[cfg(test)]

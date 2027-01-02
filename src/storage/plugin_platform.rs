@@ -80,13 +80,46 @@ impl Database {
         let raw: Option<String> = self
             .query_scalar("SELECT granted_host_api_json FROM installed_plugins WHERE plugin_id = ?")
             .bind(plugin_id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
         Ok(raw
             .as_deref()
             .map(parse_granted_host_api_json)
             .unwrap_or_default())
+    }
+
+    /// Batched variant of [`Self::plugin_granted_host_api`] returning granted host API permissions
+    /// keyed by `plugin_id` on `self.read_pool()`.
+    pub(crate) async fn list_plugin_granted_host_api_by_ids(
+        &self,
+        plugin_ids: &[String],
+    ) -> Result<HashMap<String, Vec<String>>, StorageError> {
+        let mut grants = HashMap::with_capacity(plugin_ids.len());
+        if plugin_ids.is_empty() {
+            return Ok(grants);
+        }
+        for (plugin_id, raw_json) in self
+            .fetch_all_by_chunked_ids::<(String, Option<String>), _>(
+                plugin_ids,
+                crate::storage::sql_helpers::DEFAULT_SQL_IN_CHUNK_SIZE,
+                |placeholders| {
+                    format!(
+                        "SELECT plugin_id, granted_host_api_json
+                         FROM installed_plugins
+                         WHERE plugin_id IN ({placeholders})"
+                    )
+                },
+            )
+            .await?
+        {
+            let parsed = raw_json
+                .as_deref()
+                .map(parse_granted_host_api_json)
+                .unwrap_or_default();
+            grants.insert(plugin_id, parsed);
+        }
+        Ok(grants)
     }
 
     pub(crate) async fn set_plugin_enabled_with_grants(

@@ -1846,16 +1846,15 @@ impl StorageDriver for Driver115 {
             (dig.size, dig.quick_id)
         };
 
-        let mut file = std::fs::File::open(local_path)?;
         self.pace_and_charge(RequestPriority::Background).await?;
         let init = self.handle_upstream_error(
             self.client
-                .rapid_upload_init(
+                .rapid_upload_init_for_path(
                     file_size,
                     remote_name,
                     remote_dir_id,
                     &quick_id,
-                    Some(&mut file),
+                    local_path,
                 )
                 .await,
         )?;
@@ -1922,6 +1921,10 @@ impl StorageDriver for Driver115 {
                 )
                 .await?
         } else {
+            let path_for_open = local_path.to_path_buf();
+            let mut file = tokio::task::spawn_blocking(move || std::fs::File::open(&path_for_open))
+                .await
+                .map_err(|e| HexError::Other(format!("file open task join error: {e}")))??;
             let driver_ref = self.clone();
             uploader
                 .upload_file_multipart_with_recovery(

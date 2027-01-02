@@ -52,8 +52,18 @@ const MAX_CACHED_LIBRARY_IDS: usize = 4096;
 const SMILEY_SANS_FONT: &[u8] = include_bytes!("../../assets/fonts/SmileySans-Oblique.ttf");
 
 #[derive(Clone, Debug)]
-struct CachedLibraryIds {
-    ids: HashSet<LibraryId>,
+struct CachedCoverMeta {
+    relative_path: String,
+    content_type: String,
+    tag: String,
+}
+
+#[derive(Clone, Debug)]
+struct CachedLibraryCovers {
+    /// Maps each known library ID to its cached cover metadata when present.
+    /// `None` means the library exists (or is the global collection pseudo-library) without a
+    /// cached cover yet, so a direct DB cover update becomes visible without waiting for TTL.
+    entries: HashMap<LibraryId, Option<CachedCoverMeta>>,
     loaded_at: Instant,
 }
 
@@ -64,7 +74,7 @@ pub struct LibraryCoverService {
     metadata_directory: Option<PathBuf>,
     font_path: Option<PathBuf>,
     generation_lock: Arc<Semaphore>,
-    known_libraries_cache: Arc<RwLock<Option<CachedLibraryIds>>>,
+    known_libraries_cache: Arc<RwLock<Option<CachedLibraryCovers>>>,
 }
 
 impl LibraryCoverService {
@@ -85,21 +95,26 @@ impl LibraryCoverService {
         }
     }
 
-    fn cached_library_id_lookup(&self, library_id: LibraryId) -> Option<bool> {
+    fn cached_library_lookup(
+        &self,
+        library_id: LibraryId,
+    ) -> Option<Option<Option<CachedCoverMeta>>> {
         let guard = self.known_libraries_cache.read().ok()?;
         let cached = guard.as_ref()?;
         if cached.loaded_at.elapsed() >= KNOWN_LIBRARIES_CACHE_TTL {
             return None;
         }
-        Some(cached.ids.contains(&library_id))
+        Some(cached.entries.get(&library_id).cloned())
     }
 
-    fn remember_library_id(&self, library_id: LibraryId) {
+    fn remember_library_cover(&self, library_id: LibraryId, cover: Option<CachedCoverMeta>) {
         if let Ok(mut guard) = self.known_libraries_cache.write()
             && let Some(cached) = guard.as_mut()
         {
-            if cached.ids.len() < MAX_CACHED_LIBRARY_IDS {
-                cached.ids.insert(library_id);
+            if cached.entries.contains_key(&library_id)
+                || cached.entries.len() < MAX_CACHED_LIBRARY_IDS
+            {
+                cached.entries.insert(library_id, cover);
             } else {
                 *guard = None;
             }
@@ -110,7 +125,7 @@ impl LibraryCoverService {
         if let Ok(mut guard) = self.known_libraries_cache.write()
             && let Some(cached) = guard.as_mut()
         {
-            cached.ids.remove(&library_id);
+            cached.entries.remove(&library_id);
         }
     }
 
@@ -598,7 +613,14 @@ impl LibraryCoverService {
             }
         }
 
-        self.remember_library_id(library_id);
+        self.remember_library_cover(
+            library_id,
+            Some(CachedCoverMeta {
+                relative_path: file_name,
+                content_type: format.content_type().to_owned(),
+                tag: tag.clone(),
+            }),
+        );
 
         Ok(StoredLibraryCover {
             path: target,
@@ -667,7 +689,14 @@ impl LibraryCoverService {
             let _ = fs::remove_file(&target).await;
             return Err(LibraryCoverError::GeneratedCoverRace);
         }
-        self.remember_library_id(library_id);
+        self.remember_library_cover(
+            library_id,
+            Some(CachedCoverMeta {
+                relative_path: file_name,
+                content_type: ImageFormat::Jpeg.content_type().to_owned(),
+                tag: tag.clone(),
+            }),
+        );
         Ok(StoredLibraryCover {
             path: target,
             content_type: ImageFormat::Jpeg.content_type().to_owned(),
@@ -680,12 +709,22 @@ impl LibraryCoverService {
         &self,
         library_id: LibraryId,
     ) -> Result<Option<StoredLibraryCover>, LibraryCoverError> {
-        let library = match self.cached_library_id_lookup(library_id) {
-            Some(false) => return Ok(None),
-            Some(true) => {
+        let cover_meta = match self.cached_library_lookup(library_id) {
+            Some(None) => return Ok(None),
+            Some(Some(Some(meta))) => meta,
+            Some(Some(None)) => {
                 let library_id_text = library_id.to_string();
                 match self.database.find_library(&library_id_text).await? {
-                    Some(library) => library,
+                    Some(library) => {
+                        let meta = cached_cover_meta_from_library(&library);
+                        if let Some(ref meta) = meta {
+                            self.remember_library_cover(library_id, Some(meta.clone()));
+                        }
+                        let Some(meta) = meta else {
+                            return Ok(None);
+                        };
+                        meta
+                    }
                     None => {
                         self.forget_library_id(library_id);
                         return Ok(None);
@@ -694,27 +733,28 @@ impl LibraryCoverService {
             }
             None => {
                 let libraries = self.database.list_libraries().await?;
-                let mut ids = HashSet::with_capacity(libraries.len().saturating_add(1));
+                let mut entries = HashMap::with_capacity(libraries.len().saturating_add(1));
                 let mut matched = None;
                 for library in libraries {
                     if let Ok(parsed_id) = library.id.parse::<LibraryId>() {
-                        ids.insert(parsed_id);
+                        let meta = cached_cover_meta_from_library(&library);
                         if parsed_id == library_id {
-                            matched = Some(library);
+                            matched = Some(meta.clone());
                         }
+                        entries.insert(parsed_id, meta);
                     }
                 }
                 if let Ok(global_id) =
                     crate::storage::GLOBAL_COLLECTION_LIBRARY_ID.parse::<LibraryId>()
                 {
-                    ids.insert(global_id);
+                    entries.entry(global_id).or_insert(None);
                 }
-                let is_known = ids.contains(&library_id);
-                if ids.len() <= MAX_CACHED_LIBRARY_IDS
+                let is_known = entries.contains_key(&library_id);
+                if entries.len() <= MAX_CACHED_LIBRARY_IDS
                     && let Ok(mut guard) = self.known_libraries_cache.write()
                 {
-                    *guard = Some(CachedLibraryIds {
-                        ids,
+                    *guard = Some(CachedLibraryCovers {
+                        entries,
                         loaded_at: Instant::now(),
                     });
                 }
@@ -722,41 +762,43 @@ impl LibraryCoverService {
                     return Ok(None);
                 }
                 match matched {
-                    Some(library) => library,
+                    Some(Some(meta)) => meta,
+                    Some(None) => return Ok(None),
                     None => {
                         let library_id_text = library_id.to_string();
                         let Some(library) = self.database.find_library(&library_id_text).await?
                         else {
                             return Ok(None);
                         };
-                        library
+                        let meta = cached_cover_meta_from_library(&library);
+                        if let Some(ref meta) = meta {
+                            self.remember_library_cover(library_id, Some(meta.clone()));
+                        }
+                        let Some(meta) = meta else {
+                            return Ok(None);
+                        };
+                        meta
                     }
                 }
             }
         };
-        let Some(relative_path) = library.cover_image_path.as_deref() else {
-            return Ok(None);
-        };
-        let path = self.cover_path(relative_path)?;
+        let path = self.cover_path(&cover_meta.relative_path)?;
         let metadata = match fs::symlink_metadata(&path).await {
             Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.remember_library_cover(library_id, None);
+                return Ok(None);
+            }
             Err(source) => return Err(image_io_error(&path, source)),
         };
         if metadata.file_type().is_symlink() || !metadata.is_file() {
             return Ok(None);
         }
-        let Some(content_type) = library.cover_image_content_type else {
-            return Ok(None);
-        };
-        let Some(tag) = library.cover_image_tag else {
-            return Ok(None);
-        };
         Ok(Some(StoredLibraryCover {
             path,
-            content_type,
+            content_type: cover_meta.content_type,
             content_length: metadata.len(),
-            etag: format!("\"{tag}\""),
+            etag: format!("\"{}\"", cover_meta.tag),
         }))
     }
 
@@ -1256,11 +1298,21 @@ fn rotate_cover_column(column: &RgbaImage) -> RgbaImage {
     warp_into(
         column,
         &projection,
-        Interpolation::Bicubic,
+        Interpolation::Bilinear,
         Rgba([0, 0, 0, 0]),
         &mut rotated,
     );
     rotated
+}
+
+fn cached_cover_meta_from_library(
+    library: &crate::storage::StoredLibrary,
+) -> Option<CachedCoverMeta> {
+    Some(CachedCoverMeta {
+        relative_path: library.cover_image_path.clone()?,
+        content_type: library.cover_image_content_type.clone()?,
+        tag: library.cover_image_tag.clone()?,
+    })
 }
 
 fn gradient_background_from_sample(sample: Rgb<u8>) -> RgbaImage {
@@ -1274,20 +1326,25 @@ fn gradient_background_from_sample(sample: Rgb<u8>) -> RgbaImage {
         sample[1].saturating_add(sample[1] / 5),
         sample[2].saturating_add(sample[2] / 5),
     ];
-    let mut background = RgbaImage::new(AUTO_LIBRARY_COVER_WIDTH, AUTO_LIBRARY_COVER_HEIGHT);
-    for x in 0..AUTO_LIBRARY_COVER_WIDTH {
-        let ratio = x as f32 / (AUTO_LIBRARY_COVER_WIDTH - 1) as f32;
-        let color = Rgba([
-            lerp(left[0], right[0], ratio),
-            lerp(left[1], right[1], ratio),
-            lerp(left[2], right[2], ratio),
-            255,
-        ]);
-        for y in 0..AUTO_LIBRARY_COVER_HEIGHT {
-            background.put_pixel(x, y, color);
-        }
+    let width = AUTO_LIBRARY_COVER_WIDTH as usize;
+    let height = AUTO_LIBRARY_COVER_HEIGHT as usize;
+    let row_bytes = width * 4;
+    let mut first_row = vec![0_u8; row_bytes];
+    let denom = (AUTO_LIBRARY_COVER_WIDTH - 1) as f32;
+    for x in 0..width {
+        let ratio = x as f32 / denom;
+        let offset = x * 4;
+        first_row[offset] = lerp(left[0], right[0], ratio);
+        first_row[offset + 1] = lerp(left[1], right[1], ratio);
+        first_row[offset + 2] = lerp(left[2], right[2], ratio);
+        first_row[offset + 3] = 255;
     }
-    background
+    let mut raw = vec![0_u8; row_bytes * height];
+    for row in raw.chunks_exact_mut(row_bytes) {
+        row.copy_from_slice(&first_row);
+    }
+    RgbaImage::from_raw(AUTO_LIBRARY_COVER_WIDTH, AUTO_LIBRARY_COVER_HEIGHT, raw)
+        .unwrap_or_else(|| RgbaImage::new(AUTO_LIBRARY_COVER_WIDTH, AUTO_LIBRARY_COVER_HEIGHT))
 }
 
 fn lerp(left: u8, right: u8, ratio: f32) -> u8 {
@@ -1381,35 +1438,62 @@ fn add_shadow(image: &RgbaImage, offset_x: i32, offset_y: i32, blur: f32) -> Rgb
 }
 
 fn overlay(base: &mut RgbaImage, layer: &RgbaImage, left: i32, top: i32) {
-    for y in 0..layer.height() {
-        for x in 0..layer.width() {
-            let target_x = left + x as i32;
-            let target_y = top + y as i32;
-            if target_x < 0
-                || target_y < 0
-                || target_x >= base.width() as i32
-                || target_y >= base.height() as i32
-            {
+    let base_w = base.width() as i32;
+    let base_h = base.height() as i32;
+    let layer_w = layer.width() as i32;
+    let layer_h = layer.height() as i32;
+    if base_w <= 0 || base_h <= 0 || layer_w <= 0 || layer_h <= 0 {
+        return;
+    }
+    let dst_x0 = left.max(0);
+    let dst_y0 = top.max(0);
+    let dst_x1 = left.saturating_add(layer_w).min(base_w);
+    let dst_y1 = top.saturating_add(layer_h).min(base_h);
+    if dst_x0 >= dst_x1 || dst_y0 >= dst_y1 {
+        return;
+    }
+    let src_x0 = (dst_x0 - left) as usize;
+    let src_y0 = (dst_y0 - top) as usize;
+    let span_w = (dst_x1 - dst_x0) as usize;
+    let span_h = (dst_y1 - dst_y0) as usize;
+    let dst_x0_u = dst_x0 as usize;
+    let dst_y0_u = dst_y0 as usize;
+    let base_stride = base.width() as usize * 4;
+    let layer_stride = layer.width() as usize * 4;
+    let src_raw = layer.as_raw();
+    let dst_raw = base.as_mut();
+
+    for row in 0..span_h {
+        let src_row_start = (src_y0 + row) * layer_stride + src_x0 * 4;
+        let dst_row_start = (dst_y0_u + row) * base_stride + dst_x0_u * 4;
+        let src_slice = &src_raw[src_row_start..src_row_start + span_w * 4];
+        let dst_slice = &mut dst_raw[dst_row_start..dst_row_start + span_w * 4];
+        for (src_px, dst_px) in src_slice
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst_slice.as_chunks_mut::<4>().0.iter_mut())
+        {
+            let source_alpha = u32::from(src_px[3]);
+            if source_alpha == 0 {
                 continue;
             }
-            let source = layer.get_pixel(x, y);
-            if source.0[3] == 0 {
+            if source_alpha == 255 {
+                dst_px.copy_from_slice(src_px);
                 continue;
             }
-            let destination = base.get_pixel_mut(target_x as u32, target_y as u32);
-            let source_alpha = u32::from(source.0[3]);
-            let destination_alpha = u32::from(destination.0[3]);
-            let output_alpha = source_alpha + destination_alpha * (255 - source_alpha) / 255;
+            let destination_alpha = u32::from(dst_px[3]);
+            let inv_alpha = 255 - source_alpha;
+            let output_alpha = source_alpha + destination_alpha * inv_alpha / 255;
             if output_alpha == 0 {
                 continue;
             }
             for channel in 0..3 {
-                destination.0[channel] = ((u32::from(source.0[channel]) * source_alpha
-                    + u32::from(destination.0[channel]) * destination_alpha * (255 - source_alpha)
-                        / 255)
+                dst_px[channel] = ((u32::from(src_px[channel]) * source_alpha
+                    + u32::from(dst_px[channel]) * destination_alpha * inv_alpha / 255)
                     / output_alpha) as u8;
             }
-            destination.0[3] = output_alpha as u8;
+            dst_px[3] = output_alpha as u8;
         }
     }
 }
@@ -1799,8 +1883,19 @@ mod tests {
         .await?;
         assert!(covers.resolve(existing_library.id).await?.is_some());
 
-        // Closing the database proves subsequent media-item lookups take the zero-DB fast path.
+        // Closing the database proves subsequent cached cover lookups and unknown media-item
+        // lookups both take the zero-DB fast path.
         database.close().await;
+        let cached_existing = covers.resolve(existing_library.id).await?;
+        assert!(
+            cached_existing.is_some(),
+            "known library with cached cover metadata must resolve without DB queries"
+        );
+        let cached_new = covers.resolve(new_library.id).await?;
+        assert!(
+            cached_new.is_some(),
+            "newly stored library cover must resolve from cache without DB queries"
+        );
         let another_media_item_id: LibraryId = uuid::Uuid::now_v7().to_string().parse()?;
         assert!(covers.resolve(another_media_item_id).await?.is_none());
         Ok(())

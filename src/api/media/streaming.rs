@@ -54,6 +54,20 @@ pub(in super::super) async fn lux_danmaku_info(
     )))
 }
 
+fn danmaku_etag(content_length: u64, metadata: &std::fs::Metadata) -> Option<String> {
+    let modified = metadata
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    Some(format!(
+        "\"dm-{}-{}-{}\"",
+        content_length,
+        modified.as_secs(),
+        modified.subsec_nanos()
+    ))
+}
+
 pub(in super::super) async fn lux_danmaku_raw(
     WebUser(user): WebUser,
     headers: HeaderMap,
@@ -72,11 +86,31 @@ pub(in super::super) async fn lux_danmaku_raw(
         .await
         .map_err(|_| ApiError::from(lux_danmaku_unavailable(&headers)))?
         .ok_or_else(|| ApiError::from(lux_danmaku_not_found(&headers)))?;
-    Ok(Response::builder()
+    let etag = stream
+        .file
+        .metadata()
+        .await
+        .ok()
+        .and_then(|meta| danmaku_etag(stream.content_length, &meta));
+    if let Some(etag) = etag.as_deref()
+        && if_none_match_matches(&headers, etag)
+    {
+        return Ok(Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(axum::http::header::ETAG, etag)
+            .header("Cache-Control", "private, no-cache")
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()));
+    }
+    let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header("Content-Type", "application/xml; charset=utf-8")
         .header("Content-Length", stream.content_length)
-        .header("Cache-Control", "private, no-cache")
+        .header("Cache-Control", "private, no-cache");
+    if let Some(etag) = etag.as_deref() {
+        builder = builder.header(axum::http::header::ETAG, etag);
+    }
+    Ok(builder
         .body(crate::api::buffered_reader_body(
             tokio::io::AsyncReadExt::take(stream.file, stream.content_length),
             stream.content_length,
@@ -1914,11 +1948,107 @@ fn cache_canonical_local_media_path(
     }
 }
 
-fn canonical_local_strm_target_blocking(
+const CANONICAL_STRM_PATH_CACHE_CAPACITY: usize = 1_024;
+const CANONICAL_STRM_PATH_CACHE_TTL: Duration = Duration::from_secs(30);
+
+type LocalStrmCacheKey = (String, String, String);
+
+#[derive(Clone, Debug)]
+struct CachedCanonicalLocalStrmPath {
+    canonical_root: PathBuf,
+    canonical_strm_file: PathBuf,
+    canonical_target_file: PathBuf,
+    #[cfg(unix)]
+    strm_identity: (u64, u64),
+    #[cfg(unix)]
+    target_identity: (u64, u64),
+    cached_at: Instant,
+    last_used: u64,
+}
+
+struct CanonicalLocalStrmPathCache {
+    capacity: usize,
+    ttl: Duration,
+    entries: HashMap<LocalStrmCacheKey, CachedCanonicalLocalStrmPath>,
+    order: BTreeMap<u64, LocalStrmCacheKey>,
+    clock: u64,
+}
+
+impl CanonicalLocalStrmPathCache {
+    fn new(capacity: usize, ttl: Duration) -> Self {
+        Self {
+            capacity,
+            ttl,
+            entries: HashMap::new(),
+            order: BTreeMap::new(),
+            clock: 0,
+        }
+    }
+
+    fn get(
+        &mut self,
+        key: &LocalStrmCacheKey,
+        now: Instant,
+    ) -> Option<CachedCanonicalLocalStrmPath> {
+        let expired = self
+            .entries
+            .get(key)
+            .is_some_and(|entry| now.saturating_duration_since(entry.cached_at) >= self.ttl);
+        if expired {
+            self.invalidate(key);
+            return None;
+        }
+        let entry = self.entries.get_mut(key)?;
+        self.order.remove(&entry.last_used);
+        self.clock = self.clock.wrapping_add(1);
+        entry.last_used = self.clock;
+        self.order.insert(self.clock, key.clone());
+        Some(entry.clone())
+    }
+
+    fn insert(&mut self, key: LocalStrmCacheKey, mut entry: CachedCanonicalLocalStrmPath) {
+        if self.capacity == 0 {
+            return;
+        }
+        if let Some(previous) = self.entries.remove(&key) {
+            self.order.remove(&previous.last_used);
+        }
+        while self.entries.len() >= self.capacity {
+            let Some((_, oldest_key)) = self.order.pop_first() else {
+                break;
+            };
+            self.entries.remove(&oldest_key);
+        }
+        self.clock = self.clock.wrapping_add(1);
+        entry.last_used = self.clock;
+        self.order.insert(self.clock, key.clone());
+        self.entries.insert(key, entry);
+    }
+
+    fn invalidate(&mut self, key: &LocalStrmCacheKey) {
+        if let Some(previous) = self.entries.remove(key) {
+            self.order.remove(&previous.last_used);
+        }
+    }
+}
+
+static CANONICAL_LOCAL_STRM_PATH_CACHE: OnceLock<Mutex<CanonicalLocalStrmPathCache>> =
+    OnceLock::new();
+
+fn canonical_local_strm_path_cache() -> &'static Mutex<CanonicalLocalStrmPathCache> {
+    CANONICAL_LOCAL_STRM_PATH_CACHE.get_or_init(|| {
+        Mutex::new(CanonicalLocalStrmPathCache::new(
+            CANONICAL_STRM_PATH_CACHE_CAPACITY,
+            CANONICAL_STRM_PATH_CACHE_TTL,
+        ))
+    })
+}
+
+fn canonical_local_strm_target_with_parts_blocking(
     root_path: &str,
     strm_relative_path: &str,
     target: &str,
-) -> Result<PathBuf, StrmLocalPathError> {
+) -> Result<(PathBuf, PathBuf, PathBuf), StrmLocalPathError> {
     let root = std::fs::canonicalize(root_path).map_err(|_| StrmLocalPathError::Missing)?;
     let strm_path = std::fs::canonicalize(root.join(strm_relative_path))
         .map_err(|_| StrmLocalPathError::Missing)?;
@@ -1934,7 +2064,128 @@ fn canonical_local_strm_target_blocking(
             .unwrap_or(root.as_path())
             .join(target_path)
     };
-    std::fs::canonicalize(requested).map_err(|_| StrmLocalPathError::Missing)
+    let canonical_target =
+        std::fs::canonicalize(requested).map_err(|_| StrmLocalPathError::Missing)?;
+    Ok((root, strm_path, canonical_target))
+}
+
+#[cfg(unix)]
+fn prepare_cached_local_strm_media_blocking(
+    cached: &CachedCanonicalLocalStrmPath,
+    strm_relative_path: &str,
+    is_head: bool,
+    range_header: Option<&str>,
+    if_none_match: Option<&str>,
+) -> Option<PreparedMedia> {
+    if !cached
+        .canonical_strm_file
+        .starts_with(&cached.canonical_root)
+        || cached.canonical_strm_file == cached.canonical_root
+    {
+        return None;
+    }
+    if cached
+        .canonical_target_file
+        .extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("strm"))
+    {
+        return None;
+    }
+    // Verify the .strm path inside canonical_root still points to the same regular file inode
+    // without following symlinks; any swap falls back to full 3x canonicalize.
+    let joined_strm = cached.canonical_root.join(strm_relative_path);
+    if joined_strm != cached.canonical_strm_file {
+        return None;
+    }
+    let strm_file = open_file_nofollow(&cached.canonical_strm_file).ok()?;
+    let strm_meta = strm_file.metadata().ok()?;
+    if !strm_meta.is_file() || file_identity_from_metadata(&strm_meta) != cached.strm_identity {
+        return None;
+    }
+    drop(strm_file);
+
+    let extension = cached
+        .canonical_target_file
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| value.to_ascii_lowercase());
+    let target_file = open_file_nofollow(&cached.canonical_target_file).ok()?;
+    let target_meta = target_file.metadata().ok()?;
+    if !target_meta.is_file() || file_identity_from_metadata(&target_meta) != cached.target_identity
+    {
+        return None;
+    }
+    if (is_head || if_none_match.is_some())
+        && let Some(prepared) = prepare_media_from_metadata_blocking(
+            &target_meta,
+            extension.clone(),
+            is_head,
+            range_header,
+            if_none_match,
+        )
+    {
+        return Some(prepared);
+    }
+    prepare_media_from_open_file_blocking(target_file, &target_meta, extension, range_header).ok()
+}
+
+#[cfg(not(unix))]
+fn prepare_cached_local_strm_media_blocking(
+    _cached: &CachedCanonicalLocalStrmPath,
+    _strm_relative_path: &str,
+    _is_head: bool,
+    _range_header: Option<&str>,
+    _if_none_match: Option<&str>,
+) -> Option<PreparedMedia> {
+    None
+}
+
+fn cache_canonical_local_strm_path(
+    key: LocalStrmCacheKey,
+    canonical_root: PathBuf,
+    canonical_strm_file: PathBuf,
+    canonical_target_file: PathBuf,
+) {
+    #[cfg(unix)]
+    let entry = {
+        let joined_strm = canonical_root.join(&key.1);
+        if joined_strm != canonical_strm_file {
+            None
+        } else {
+            match (
+                std::fs::symlink_metadata(&canonical_strm_file),
+                std::fs::symlink_metadata(&canonical_target_file),
+            ) {
+                (Ok(strm_meta), Ok(target_meta))
+                    if strm_meta.file_type().is_file() && target_meta.file_type().is_file() =>
+                {
+                    Some(CachedCanonicalLocalStrmPath {
+                        canonical_root,
+                        canonical_strm_file,
+                        canonical_target_file,
+                        strm_identity: file_identity_from_metadata(&strm_meta),
+                        target_identity: file_identity_from_metadata(&target_meta),
+                        cached_at: Instant::now(),
+                        last_used: 0,
+                    })
+                }
+                _ => None,
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let entry: Option<CachedCanonicalLocalStrmPath> = {
+        let _ = (canonical_root, canonical_strm_file, canonical_target_file);
+        None
+    };
+
+    if let Some(entry) = entry {
+        canonical_local_strm_path_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key, entry);
+    }
 }
 
 async fn serve_local_media_file(
@@ -2022,28 +2273,54 @@ async fn serve_local_strm_media_file(
     let strm_relative_path = strm_relative_path.to_owned();
     let target = target.to_owned();
     let prepared = tokio::task::spawn_blocking(move || {
-        let path = canonical_local_strm_target_blocking(&root_path, &strm_relative_path, &target)
-            .map_err(|error| match error {
-            StrmLocalPathError::Missing => PreparedMediaError::Missing,
-            StrmLocalPathError::Forbidden => PreparedMediaError::Forbidden,
-        })?;
-        if path
+        let key = (root_path, strm_relative_path, target);
+        let cached = canonical_local_strm_path_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&key, Instant::now());
+        if let Some(cached) = cached {
+            if let Some(prepared) = prepare_cached_local_strm_media_blocking(
+                &cached,
+                &key.1,
+                is_head,
+                range_header.as_deref(),
+                if_none_match.as_deref(),
+            ) {
+                return Ok(prepared);
+            }
+            canonical_local_strm_path_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .invalidate(&key);
+        }
+
+        let (canonical_root, canonical_strm, canonical_target) =
+            canonical_local_strm_target_with_parts_blocking(&key.0, &key.1, &key.2).map_err(
+                |error| match error {
+                    StrmLocalPathError::Missing => PreparedMediaError::Missing,
+                    StrmLocalPathError::Forbidden => PreparedMediaError::Forbidden,
+                },
+            )?;
+        if canonical_target
             .extension()
             .and_then(|value| value.to_str())
             .is_some_and(|extension| extension.eq_ignore_ascii_case("strm"))
         {
-            let metadata = std::fs::metadata(&path).map_err(|_| PreparedMediaError::Missing)?;
+            let metadata =
+                std::fs::metadata(&canonical_target).map_err(|_| PreparedMediaError::Missing)?;
             if !metadata.is_file() {
                 return Err(PreparedMediaError::Missing);
             }
             return Err(PreparedMediaError::NotImplemented);
         }
-        prepare_media_path_blocking(
-            &path,
+        let prepared = prepare_media_path_blocking(
+            &canonical_target,
             is_head,
             range_header.as_deref(),
             if_none_match.as_deref(),
-        )
+        )?;
+        cache_canonical_local_strm_path(key, canonical_root, canonical_strm, canonical_target);
+        Ok(prepared)
     })
     .await;
     media_response_from_prepared(prepared)

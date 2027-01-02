@@ -228,6 +228,76 @@ impl Database {
             .map_err(self.sqlx_err())
     }
 
+    /// Batched variant of [`Self::find_filesystem_entry_by_inode`] for scanner reconciliation.
+    ///
+    /// Takes `(target_root_id, device, inode, relative_path)` candidates within `library_id` and
+    /// returns the set of `(target_root_id, relative_path)` pairs that uniquely match a moved
+    /// entry at another `(library_root_id, relative_path)` with the same `(device, inode)`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn find_moved_entries_by_inodes_batch(
+        &self,
+        library_id: &str,
+        candidates: &[(String, i64, i64, String)],
+    ) -> Result<HashSet<(String, String)>, StorageError> {
+        let mut matched = HashSet::new();
+        if candidates.is_empty() {
+            return Ok(matched);
+        }
+        let mut unique_inodes: Vec<(i64, i64)> = candidates
+            .iter()
+            .map(|(_, device, inode, _)| (*device, *inode))
+            .collect();
+        unique_inodes.sort_unstable();
+        unique_inodes.dedup();
+
+        let mut rows_by_inode: HashMap<(i64, i64), Vec<(String, String)>> =
+            HashMap::with_capacity(unique_inodes.len());
+        for chunk in unique_inodes.chunks(200) {
+            let values_clause = std::iter::repeat_n("(?, ?)", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "WITH wanted(device, inode) AS (VALUES {values_clause})
+                 SELECT fe.device, fe.inode, fe.library_root_id, fe.relative_path
+                 FROM wanted w
+                 JOIN filesystem_entries fe
+                   ON fe.device = w.device AND fe.inode = w.inode
+                 JOIN library_roots lr ON lr.id = fe.library_root_id
+                 WHERE lr.library_id = ?"
+            );
+            let mut statement =
+                self.query_as_dynamic::<(i64, i64, String, String)>(sqlx::AssertSqlSafe(sql));
+            for (device, inode) in chunk {
+                statement = statement.bind(*device).bind(*inode);
+            }
+            let rows = statement
+                .bind(library_id)
+                .fetch_all(self.read_pool())
+                .await
+                .map_err(self.sqlx_err())?;
+            for (device, inode, root_id, relative_path) in rows {
+                rows_by_inode
+                    .entry((device, inode))
+                    .or_default()
+                    .push((root_id, relative_path));
+            }
+        }
+
+        for (target_root_id, device, inode, relative_path) in candidates {
+            let Some(entries) = rows_by_inode.get(&(*device, *inode)) else {
+                continue;
+            };
+            let moved_count = entries
+                .iter()
+                .filter(|(root_id, rel)| !(root_id == target_root_id && rel == relative_path))
+                .count();
+            if moved_count == 1 {
+                matched.insert((target_root_id.clone(), relative_path.clone()));
+            }
+        }
+        Ok(matched)
+    }
+
     pub(crate) async fn move_filesystem_entry(
         &self,
         entry: FilesystemEntryMove<'_>,

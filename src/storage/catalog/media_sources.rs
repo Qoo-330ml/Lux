@@ -1,6 +1,30 @@
 use super::*;
 use crate::storage::sql_helpers::{DEFAULT_SQL_IN_CHUNK_SIZE, SqlWhereBuilder};
 
+fn match_root_relative_path<'a>(canonical_path: &str, absolute_path: &'a str) -> Option<&'a str> {
+    let trimmed_root = canonical_path.trim_end_matches('/');
+    let rest = if trimmed_root.is_empty() {
+        absolute_path.strip_prefix('/')?
+    } else {
+        absolute_path
+            .strip_prefix(trimmed_root)?
+            .strip_prefix('/')?
+    };
+    let relative = rest.trim_start_matches('/');
+    (!relative.is_empty()).then_some(relative)
+}
+
+fn enumerate_path_suffixes(external_path: &str) -> Vec<&str> {
+    let mut suffixes = Vec::new();
+    for (slash_idx, _) in external_path.match_indices('/') {
+        let suffix = &external_path[slash_idx + 1..];
+        if !suffix.is_empty() {
+            suffixes.push(suffix);
+        }
+    }
+    suffixes
+}
+
 const RATINGS_SYNC_ITEMS_FIRST_PAGE_SQL: &str =
     "SELECT mi.id, mi.title, mi.provider_ids_json, mi.production_year,
             mi.season_number, mi.episode_number, mi.series_id, mi.parent_id
@@ -291,7 +315,7 @@ impl Database {
         .bind(library_id)
         .bind(limit.clamp(1, MAX_BACKGROUND_PAGE_SIZE))
         .bind(offset.max(0))
-        .fetch_all(&self.pool)
+        .fetch_all(self.read_pool())
         .await
         .map_err(self.sqlx_err())
     }
@@ -300,65 +324,111 @@ impl Database {
         &self,
         absolute_path: &str,
     ) -> Result<Option<StoredMediaSourcePath>, StorageError> {
-        self.query_as::<StoredMediaSourcePath>(
-            "SELECT ms.id AS source_id, ms.item_id, ms.probe_status,
-                    lr.canonical_path AS root_path, fe.relative_path
-             FROM media_sources ms
-             JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
-             JOIN library_roots lr ON lr.id = fe.library_root_id
-             JOIN media_items mi ON mi.id = ms.item_id
-             WHERE ms.source_kind = 'STRM_URL'
-               AND fe.is_missing = 0
-               AND mi.removed_at IS NULL
-               AND ? = lr.canonical_path || '/' || fe.relative_path
-             LIMIT 2",
-        )
-        .bind(absolute_path)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(self.sqlx_err())
-        .and_then(|rows| {
-            if rows.len() > 1 {
+        let roots: Vec<(String, String)> = self
+            .query_as(
+                "SELECT lr.id, lr.canonical_path
+                 FROM library_roots lr
+                 JOIN libraries l ON l.id = lr.library_id
+                 WHERE l.is_enabled = 1",
+            )
+            .fetch_all(self.read_pool())
+            .await
+            .map_err(self.sqlx_err())?;
+
+        let mut candidates: Vec<(usize, String, &str)> = Vec::new();
+        for (root_id, canonical_path) in roots {
+            if let Some(relative_path) = match_root_relative_path(&canonical_path, absolute_path) {
+                candidates.push((canonical_path.len(), root_id, relative_path));
+            }
+        }
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        // Deterministic longest-prefix-first order (still detects ambiguity via LIMIT 2).
+        candidates.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+
+        let mut matched: Vec<StoredMediaSourcePath> = Vec::new();
+        for chunk in candidates.chunks(100) {
+            let branch = "SELECT ms.id AS source_id, ms.item_id, ms.probe_status,
+                                 lr.canonical_path AS root_path, fe.relative_path
+                          FROM filesystem_entries fe
+                          JOIN media_sources ms ON ms.filesystem_entry_id = fe.id
+                          JOIN library_roots lr ON lr.id = fe.library_root_id
+                          JOIN media_items mi ON mi.id = ms.item_id
+                          WHERE fe.library_root_id = ?
+                            AND fe.relative_path = ?
+                            AND fe.is_missing = 0
+                            AND ms.source_kind = 'STRM_URL'
+                            AND mi.removed_at IS NULL";
+            let sql = if chunk.len() == 1 {
+                format!("{branch} LIMIT 2")
+            } else {
+                let union = std::iter::repeat_n(branch, chunk.len())
+                    .collect::<Vec<_>>()
+                    .join(" UNION ALL ");
+                format!("SELECT * FROM ({union}) AS matched_strm LIMIT 2")
+            };
+            let mut statement =
+                self.query_as_dynamic::<StoredMediaSourcePath>(sqlx::AssertSqlSafe(sql));
+            for (_, root_id, relative_path) in chunk {
+                statement = statement.bind(root_id).bind(*relative_path);
+            }
+            let rows = statement
+                .fetch_all(self.read_pool())
+                .await
+                .map_err(self.sqlx_err())?;
+            matched.extend(rows);
+            if matched.len() > 1 {
                 return Err(StorageError::Conflict(
                     "multiple STRM sources match the absolute path".to_owned(),
                 ));
             }
-            Ok(rows.into_iter().next())
-        })
+        }
+        Ok(matched.into_iter().next())
     }
 
     pub(crate) async fn find_strm_source_by_path_suffix(
         &self,
         external_path: &str,
     ) -> Result<Option<StoredMediaSourcePath>, StorageError> {
-        self.query_as::<StoredMediaSourcePath>(
-            "SELECT ms.id AS source_id, ms.item_id, ms.probe_status,
-                    lr.canonical_path AS root_path, fe.relative_path
-             FROM media_sources ms
-             JOIN filesystem_entries fe ON fe.id = ms.filesystem_entry_id
-             JOIN library_roots lr ON lr.id = fe.library_root_id
-             JOIN media_items mi ON mi.id = ms.item_id
-             WHERE ms.source_kind = 'STRM_URL'
-               AND fe.is_missing = 0
-               AND mi.removed_at IS NULL
-               AND length(?) > length(fe.relative_path)
-               AND substr(?, length(?) - length(fe.relative_path)) = '/' || fe.relative_path
-             LIMIT 2",
-        )
-        .bind(external_path)
-        .bind(external_path)
-        .bind(external_path)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(self.sqlx_err())
-        .and_then(|rows| {
-            if rows.len() > 1 {
+        let suffixes = enumerate_path_suffixes(external_path);
+        if suffixes.is_empty() {
+            return Ok(None);
+        }
+        let mut matched: Vec<StoredMediaSourcePath> = Vec::new();
+        for chunk in suffixes.chunks(DEFAULT_SQL_IN_CHUNK_SIZE) {
+            let placeholders = sql_placeholders(chunk.len());
+            let sql = format!(
+                "SELECT ms.id AS source_id, ms.item_id, ms.probe_status,
+                        lr.canonical_path AS root_path, fe.relative_path
+                 FROM filesystem_entries fe
+                 JOIN media_sources ms ON ms.filesystem_entry_id = fe.id
+                 JOIN library_roots lr ON lr.id = fe.library_root_id
+                 JOIN media_items mi ON mi.id = ms.item_id
+                 WHERE fe.is_missing = 0
+                   AND fe.entry_kind = 'FILE'
+                   AND fe.relative_path IN ({placeholders})
+                   AND ms.source_kind = 'STRM_URL'
+                   AND mi.removed_at IS NULL
+                 LIMIT 2"
+            );
+            let mut statement =
+                self.query_as_dynamic::<StoredMediaSourcePath>(sqlx::AssertSqlSafe(sql));
+            for suffix in chunk {
+                statement = statement.bind(*suffix);
+            }
+            let rows = statement
+                .fetch_all(self.read_pool())
+                .await
+                .map_err(self.sqlx_err())?;
+            matched.extend(rows);
+            if matched.len() > 1 {
                 return Err(StorageError::Conflict(
                     "multiple STRM sources match the external path suffix".to_owned(),
                 ));
             }
-            Ok(rows.into_iter().next())
-        })
+        }
+        Ok(matched.into_iter().next())
     }
 
     pub(crate) async fn find_strm_source_by_emby_id(
@@ -380,7 +450,7 @@ impl Database {
         )
         .bind(id)
         .bind(id)
-        .fetch_all(&self.pool)
+        .fetch_all(self.read_pool())
         .await
         .map_err(self.sqlx_err())
         .and_then(|rows| {
@@ -415,7 +485,7 @@ impl Database {
         .bind(library_id)
         .bind(limit.clamp(1, MAX_BACKGROUND_PAGE_SIZE))
         .bind(offset.max(0))
-        .fetch_all(&self.pool)
+        .fetch_all(self.read_pool())
         .await
         .map_err(self.sqlx_err())
     }
@@ -440,7 +510,7 @@ impl Database {
                 .replace("{SCOPE}", incremental_scan_scope_sql(self.backend)),
         ))
         .bind(scan_job_id)
-        .fetch_all(&self.pool)
+        .fetch_all(self.read_pool())
         .await
         .map_err(self.sqlx_err())
     }
@@ -465,7 +535,7 @@ impl Database {
                 .replace("{SCOPE}", incremental_scan_scope_sql(self.backend)),
         ))
         .bind(scan_job_id)
-        .fetch_all(&self.pool)
+        .fetch_all(self.read_pool())
         .await
         .map_err(self.sqlx_err())
     }
@@ -492,7 +562,7 @@ impl Database {
         .bind(library_id)
         .bind(limit.clamp(1, MAX_BACKGROUND_PAGE_SIZE))
         .bind(offset.max(0))
-        .fetch_all(&self.pool)
+        .fetch_all(self.read_pool())
         .await
         .map_err(self.sqlx_err())
     }
@@ -522,7 +592,7 @@ impl Database {
         .bind(scan_job_id)
         .bind(limit.clamp(1, MAX_BACKGROUND_PAGE_SIZE))
         .bind(offset.max(0))
-        .fetch_all(&self.pool)
+        .fetch_all(self.read_pool())
         .await
         .map_err(self.sqlx_err())
     }
@@ -560,7 +630,7 @@ impl Database {
         .bind(job_id)
         .bind(limit.clamp(1, MAX_BACKGROUND_PAGE_SIZE))
         .bind(offset.max(0))
-        .fetch_all(&self.pool)
+        .fetch_all(self.read_pool())
         .await
         .map_err(self.sqlx_err())
     }
@@ -574,6 +644,7 @@ impl Database {
         let rows = if let Some(after_source_id) = after_source_id {
             self.query_as::<StrmMediaSourceRow>(
                 "SELECT ms.id AS source_id, ms.item_id, ms.external_url,
+                        ms.content_sha1, ms.size AS source_size,
                         mi.poster_fallback_required,
                         CASE WHEN EXISTS (
                             SELECT 1 FROM media_streams mt
@@ -612,11 +683,12 @@ impl Database {
             .bind(library_id)
             .bind(after_source_id)
             .bind(limit.clamp(1, MAX_BACKGROUND_PAGE_SIZE))
-            .fetch_all(&self.pool)
+            .fetch_all(self.read_pool())
             .await
         } else {
             self.query_as::<StrmMediaSourceRow>(
                 "SELECT ms.id AS source_id, ms.item_id, ms.external_url,
+                        ms.content_sha1, ms.size AS source_size,
                         mi.poster_fallback_required,
                         CASE WHEN EXISTS (
                             SELECT 1 FROM media_streams mt
@@ -654,7 +726,7 @@ impl Database {
             )
             .bind(library_id)
             .bind(limit.clamp(1, MAX_BACKGROUND_PAGE_SIZE))
-            .fetch_all(&self.pool)
+            .fetch_all(self.read_pool())
             .await
         };
         rows.map(|rows| rows.into_iter().map(StoredStrmMediaSource::from).collect())
@@ -668,6 +740,7 @@ impl Database {
     ) -> Result<Option<StoredStrmMediaSource>, StorageError> {
         self.query_as::<StrmMediaSourceRow>(
             "SELECT ms.id AS source_id, ms.item_id, ms.external_url,
+                    ms.content_sha1, ms.size AS source_size,
                     mi.poster_fallback_required,
                     CASE WHEN EXISTS (
                         SELECT 1 FROM media_streams mt
@@ -705,7 +778,7 @@ impl Database {
         )
         .bind(library_id)
         .bind(source_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.read_pool())
         .await
         .map(|row| row.map(StoredStrmMediaSource::from))
         .map_err(self.sqlx_err())
@@ -750,6 +823,7 @@ impl Database {
         let scope = incremental_scan_scope_sql(self.backend);
         let sql = format!(
             "SELECT ms.id AS source_id, ms.item_id, ms.external_url,
+                    ms.content_sha1, ms.size AS source_size,
                     mi.poster_fallback_required,
                     CASE WHEN EXISTS (
                         SELECT 1 FROM media_streams mt
@@ -793,7 +867,7 @@ impl Database {
         query
             .bind(scan_job_id)
             .bind(limit.clamp(1, MAX_BACKGROUND_PAGE_SIZE))
-            .fetch_all(&self.pool)
+            .fetch_all(self.read_pool())
             .await
             .map(|rows| rows.into_iter().map(StoredStrmMediaSource::from).collect())
             .map_err(self.sqlx_err())
@@ -817,7 +891,7 @@ impl Database {
                 ) THEN 1 ELSE 0 END AS BIGINT)",
             )
             .bind(scan_job_id)
-            .fetch_one(&self.pool)
+            .fetch_one(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
         if has_directory_scope == 0 {
@@ -835,7 +909,7 @@ impl Database {
                        AND fe.is_missing = 0 AND mi.removed_at IS NULL",
                 )
                 .bind(scan_job_id)
-                .fetch_one(&self.pool)
+                .fetch_one(self.read_pool())
                 .await
                 .map_err(self.sqlx_err());
         }
@@ -851,7 +925,7 @@ impl Database {
                 .replace("{SCOPE}", incremental_scan_scope_sql(self.backend)),
         ))
         .bind(scan_job_id)
-        .fetch_one(&self.pool)
+        .fetch_one(self.read_pool())
         .await
         .map_err(self.sqlx_err())
     }
@@ -872,7 +946,7 @@ impl Database {
              ORDER BY ms.is_default DESC, ms.id LIMIT 1",
         )
         .bind(item_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.read_pool())
         .await
         .map_err(self.sqlx_err())
     }
@@ -893,7 +967,7 @@ impl Database {
              ORDER BY ms.is_default DESC, ms.id LIMIT 1",
         )
         .bind(item_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.read_pool())
         .await
         .map_err(self.sqlx_err())
     }
@@ -974,7 +1048,7 @@ impl Database {
                     .bind(item_type)
                     .bind(after_id)
                     .bind(limit)
-                    .fetch_all(&self.pool)
+                    .fetch_all(self.read_pool())
                     .await
             }
             None => {
@@ -982,7 +1056,7 @@ impl Database {
                     .bind(library_id)
                     .bind(item_type)
                     .bind(limit)
-                    .fetch_all(&self.pool)
+                    .fetch_all(self.read_pool())
                     .await
             }
         };
@@ -1048,7 +1122,7 @@ impl Database {
                  WHERE mi.id = ?",
             )
             .bind(item_id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
         Ok(row.map(MovieNfoWritebackRow::into_parts))
@@ -1217,21 +1291,21 @@ impl Database {
             (true, None) => {
                 self.query_as::<PlaybackSourceRow>(sql)
                     .bind(item_id)
-                    .fetch_optional(&self.pool)
+                    .fetch_optional(self.read_pool())
                     .await
             }
             (true, Some(source_id)) => {
                 self.query_as::<PlaybackSourceRow>(sql)
                     .bind(item_id)
                     .bind(source_id)
-                    .fetch_optional(&self.pool)
+                    .fetch_optional(self.read_pool())
                     .await
             }
             (false, None) => {
                 self.query_as::<PlaybackSourceRow>(sql)
                     .bind(item_id)
                     .bind(user_id)
-                    .fetch_optional(&self.pool)
+                    .fetch_optional(self.read_pool())
                     .await
             }
             (false, Some(source_id)) => {
@@ -1239,7 +1313,7 @@ impl Database {
                     .bind(item_id)
                     .bind(user_id)
                     .bind(source_id)
-                    .fetch_optional(&self.pool)
+                    .fetch_optional(self.read_pool())
                     .await
             }
         };
@@ -1263,7 +1337,7 @@ impl Database {
                  LIMIT 1",
             )
             .bind(source_id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.read_pool())
             .await
             .map_err(self.sqlx_err())?
             .flatten();
@@ -1293,7 +1367,7 @@ impl Database {
         )
         .bind(source_id)
         .bind(item_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.read_pool())
         .await
         .map_err(self.sqlx_err())
     }
@@ -1320,7 +1394,7 @@ impl Database {
              ORDER BY ms.item_id, ms.is_default DESC, ms.id",
         )
         .bind(item_id)
-        .fetch_all(&self.pool)
+        .fetch_all(self.read_pool())
         .await
         .map_err(self.sqlx_err())
     }
@@ -1343,7 +1417,7 @@ impl Database {
         )
         .bind(source_id)
         .bind(item_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.read_pool())
         .await
         .map_err(self.sqlx_err())
     }
@@ -1356,7 +1430,7 @@ impl Database {
             "SELECT item_type, season_number FROM media_items WHERE id = ?",
         )
         .bind(item_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.read_pool())
         .await
         .map_err(self.sqlx_err())
     }
@@ -1370,7 +1444,7 @@ impl Database {
             "SELECT season_number, episode_number FROM media_items WHERE id = ?",
         )
         .bind(item_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.read_pool())
         .await
         .map_err(self.sqlx_err())
     }
@@ -1393,7 +1467,7 @@ impl Database {
         )
         .bind(item_id)
         .bind(item_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.read_pool())
         .await
         .map_err(self.sqlx_err())
     }
@@ -1768,7 +1842,7 @@ impl Database {
         .bind(library_id)
         .bind(limit.clamp(1, MAX_BACKGROUND_PAGE_SIZE))
         .bind(offset.max(0))
-        .fetch_all(&self.pool)
+        .fetch_all(self.read_pool())
         .await
         .map_err(self.sqlx_err())
     }
@@ -1798,7 +1872,7 @@ impl Database {
                 .replace("{SCOPE}", incremental_scan_scope_sql(self.backend)),
         ))
         .bind(scan_job_id)
-        .fetch_all(&self.pool)
+        .fetch_all(self.read_pool())
         .await
         .map_err(self.sqlx_err())
     }
@@ -1999,7 +2073,7 @@ impl Database {
                     "NFO collection reference reconciliation page size overflow".to_owned(),
                 )
             })?)
-            .fetch_all(&self.pool)
+            .fetch_all(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
         Ok(rows)
@@ -2156,7 +2230,7 @@ impl Database {
         let stored = self
             .query_as::<StoredMovieCollectionReferenceRow>(STORED_MOVIE_COLLECTION_REFERENCE_QUERY)
             .bind(item_id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
         Ok(collection_reference_is_unchanged(
@@ -2479,7 +2553,7 @@ impl Database {
              WHERE item.id = ?",
         )
         .bind(item_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.read_pool())
         .await
         .map_err(self.sqlx_err())
     }

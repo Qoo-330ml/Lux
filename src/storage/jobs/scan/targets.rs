@@ -224,11 +224,13 @@ pub(in crate::storage::repository::jobs) fn prune_sidecar_directories(
     }
 
     let mut retained = Vec::with_capacity(directories.len());
+    let mut retained_set: HashSet<String> = HashSet::with_capacity(directories.len());
     for directory in directories {
-        let covered = retained.iter().any(|parent: &String| {
-            directory.starts_with(parent) && directory.as_bytes().get(parent.len()) == Some(&b'/')
-        });
+        let covered = directory
+            .match_indices('/')
+            .any(|(slash_idx, _)| retained_set.contains(&directory[..slash_idx]));
         if !covered {
+            retained_set.insert(directory.clone());
             retained.push(directory);
         }
     }
@@ -1617,5 +1619,33 @@ mod row_decode_tests {
             postgres_sql.contains("fe.relative_path COLLATE \"C\" < (sd.directory || '0')"),
             "missing PostgreSQL C upper bound: {postgres_sql}"
         );
+    }
+
+    #[test]
+    fn prune_sidecar_directories_handles_prefixes_siblings_root_and_large_input() {
+        assert_eq!(
+            prune_sidecar_directories(vec![
+                "a/b/c".to_owned(),
+                "a/b".to_owned(),
+                "a/b-2/c".to_owned(),
+                "a/b/d/e".to_owned(),
+                "a/b".to_owned(),
+            ]),
+            vec!["a/b".to_owned(), "a/b-2/c".to_owned()]
+        );
+        assert_eq!(
+            prune_sidecar_directories(vec!["a/b".to_owned(), ".".to_owned(), "z".to_owned()]),
+            vec![".".to_owned()]
+        );
+
+        let mut many = Vec::with_capacity(4_000);
+        for dir in 0..1_000 {
+            many.push(format!("root_{dir:04}"));
+            many.push(format!("root_{dir:04}/season_01"));
+            many.push(format!("root_{dir:04}/season_01/extras"));
+            many.push(format!("root_{dir:04}_sibling"));
+        }
+        let pruned = prune_sidecar_directories(many);
+        assert_eq!(pruned.len(), 2_000);
     }
 }

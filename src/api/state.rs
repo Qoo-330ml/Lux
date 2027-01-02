@@ -1256,6 +1256,13 @@ impl AppState {
         }
     }
 
+    #[doc(hidden)]
+    pub async fn invalidate_plugin_runtime_caches(&self) {
+        if let Some(plugins) = self.plugins() {
+            plugins.invalidate_all_runtime_caches().await;
+        }
+    }
+
     pub async fn start_database_diagnostics(&self) {
         if self.core.database_selection_required {
             return;

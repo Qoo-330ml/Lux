@@ -697,7 +697,7 @@ impl ScanJobService {
                                 expected_directory_observation: &directory_observation,
                                 entries: &observations,
                                 sibling_regular_files: sibling_regular_files.as_ref(),
-                                root_handle: None,
+                                root_handle: Some(&root_handle),
                                 cancellation,
                             },
                             classification_cache,
@@ -808,7 +808,20 @@ impl ScanJobService {
             None;
         let mut unchanged_paths = Vec::new();
         let mut seen_filesystem_entries = Vec::new();
-        let mut seen_strm_tasks = BoundedTaskPool::new(preparation_concurrency);
+        let mut pending_seen_strm: Vec<(
+            NewScanManifestSeenFilesystemEntry,
+            bool,
+            NewScanManifestEntry,
+        )> = Vec::new();
+        struct PendingPositiveStrm {
+            seed: ManifestPositiveIndexSeed,
+            observed: NewScanManifestEntry,
+            is_add: bool,
+            filename_input: ManifestFilenameInput,
+            movie_folder_provider_ids: Option<Arc<OnceLock<BTreeMap<String, String>>>>,
+            task_sibling_lookup: Option<MovieVariantSiblingLookup>,
+        }
+        let mut pending_positive_strm: Vec<PendingPositiveStrm> = Vec::new();
         let mut preparation_tasks = BoundedTaskPool::new(preparation_concurrency);
         let mut in_flight_preparation_tasks = 0_usize;
         let mut positive_indexes = Vec::new();
@@ -876,53 +889,11 @@ impl ScanJobService {
                                 fingerprint: observation.fingerprint.clone(),
                                 strm_target: None,
                             };
-                            let task_root_path = root_path.clone();
-                            let observed = observation.clone();
-                            seen_strm_tasks.spawn(async move {
-                                let target = read_manifest_strm_target(
-                                    task_root_path,
-                                    observed.relative_path.clone(),
-                                    expected_root_device,
-                                    expected_root_inode,
-                                    observed,
-                                )
-                                .await;
-                                (seen_entry, is_media || is_sidecar, target)
-                            });
-                            if let Some(completed) = seen_strm_tasks.wait_for_slot().await {
-                                let (mut seen_entry, record_unchanged, target) = completed
-                                    .map_err(|error| ScannerError::Io {
-                                        path: root_path.clone(),
-                                        source: std::io::Error::other(error.to_string()),
-                                    })?;
-                                match target {
-                                    Ok(target) => {
-                                        seen_entry.strm_target =
-                                            Some(crate::storage::NewScanManifestSeenStrmTarget {
-                                                strm_target_kind:
-                                                    super::super::library::strm_target_kind_name(
-                                                        &target,
-                                                    )
-                                                    .to_owned(),
-                                                external_url: target.value,
-                                            });
-                                        if record_unchanged {
-                                            unchanged_paths.push(seen_entry.relative_path.clone());
-                                        }
-                                        seen_filesystem_entries.push(seen_entry);
-                                    }
-                                    Err(ScannerError::RootIdentityChanged(_)) => {
-                                        root_identity_lost = true;
-                                    }
-                                    Err(error) => {
-                                        tracing::debug!(
-                                            relative_path = %seen_entry.relative_path,
-                                            error = %error,
-                                            "skipped unchanged STRM reconciliation because target could not be read stably"
-                                        );
-                                    }
-                                }
-                            }
+                            pending_seen_strm.push((
+                                seen_entry,
+                                is_media || is_sidecar,
+                                observation.clone(),
+                            ));
                             continue;
                         }
                         seen_filesystem_entries.push(NewScanManifestSeenFilesystemEntry {
@@ -978,13 +949,25 @@ impl ScanJobService {
                 base_filesystem_entry_id: baseline.map(|baseline| baseline.id.clone()),
                 base_fingerprint: baseline.and_then(|baseline| baseline.fingerprint.clone()),
             };
-            let scanner = self.scanner.clone();
-            let root = root.clone();
-            let task_root_path = root_path.clone();
-            let observed = observation.clone();
             let is_add = delta_kind == "ADD";
             let task_sibling_lookup =
                 (is_media && filename_input.is_movie()).then(|| sibling_lookup.clone());
+            if is_media && is_strm_file(&path) {
+                pending_positive_strm.push(PendingPositiveStrm {
+                    seed,
+                    observed: observation.clone(),
+                    is_add,
+                    filename_input,
+                    movie_folder_provider_ids,
+                    task_sibling_lookup,
+                });
+                continue;
+            }
+            let scanner = self.scanner.clone();
+            let root = root.clone();
+            let task_root_path = root_path.clone();
+            let task_root_handle = root_handle.cloned();
+            let observed = observation.clone();
             preparation_tasks.spawn(async move {
                 let preparation_started = measure_preparation.then(Instant::now);
                 let preparation = prepare_manifest_observation_with_sibling_lookup(
@@ -992,6 +975,8 @@ impl ScanJobService {
                         scanner,
                         root,
                         root_path: task_root_path,
+                        root_handle: task_root_handle,
+                        preloaded_strm_target: None,
                         expected_root_device,
                         expected_root_inode,
                         movie_folder_provider_ids_cache: movie_folder_provider_ids,
@@ -1035,34 +1020,173 @@ impl ScanJobService {
             }
         }
 
-        while let Some(completed) = seen_strm_tasks.join_next().await {
-            if cancellation.load(Ordering::Acquire) {
+        if !pending_seen_strm.is_empty() || !pending_positive_strm.is_empty() {
+            let shared_root_handle = match root_handle.cloned() {
+                Some(handle) => Some(handle),
+                None => open_manifest_root_handle(&root_path, cancellation).await?,
+            };
+            if shared_root_handle.is_none() && cancellation.load(Ordering::Acquire) {
                 return Ok(None);
             }
-            let (mut seen_entry, record_unchanged, target) =
-                completed.map_err(|error| ScannerError::Io {
-                    path: root_path.clone(),
-                    source: std::io::Error::other(error.to_string()),
-                })?;
-            match target {
-                Ok(target) => {
-                    seen_entry.strm_target = Some(crate::storage::NewScanManifestSeenStrmTarget {
-                        strm_target_kind: super::super::library::strm_target_kind_name(&target)
-                            .to_owned(),
-                        external_url: target.value,
-                    });
-                    if record_unchanged {
-                        unchanged_paths.push(seen_entry.relative_path.clone());
+            if !pending_seen_strm.is_empty() {
+                let observations = pending_seen_strm
+                    .iter()
+                    .map(|(_, _, observed)| observed.clone())
+                    .collect::<Vec<_>>();
+                match read_manifest_strm_targets_batch(
+                    root_path.clone(),
+                    shared_root_handle.clone(),
+                    relative_directory.to_owned(),
+                    expected_root_device,
+                    expected_root_inode,
+                    observations,
+                )
+                .await
+                {
+                    Ok(targets) => {
+                        for ((mut seen_entry, record_unchanged, _), target) in
+                            pending_seen_strm.into_iter().zip(targets)
+                        {
+                            match target {
+                                Ok(target) => {
+                                    seen_entry.strm_target =
+                                        Some(crate::storage::NewScanManifestSeenStrmTarget {
+                                            strm_target_kind:
+                                                super::super::library::strm_target_kind_name(
+                                                    &target,
+                                                )
+                                                .to_owned(),
+                                            external_url: target.value,
+                                        });
+                                    if record_unchanged {
+                                        unchanged_paths.push(seen_entry.relative_path.clone());
+                                    }
+                                    seen_filesystem_entries.push(seen_entry);
+                                }
+                                Err(ScannerError::RootIdentityChanged(_)) => {
+                                    root_identity_lost = true;
+                                }
+                                Err(error) => {
+                                    tracing::debug!(
+                                        relative_path = %seen_entry.relative_path,
+                                        error = %error,
+                                        "skipped unchanged STRM reconciliation because target could not be read stably"
+                                    );
+                                }
+                            }
+                        }
                     }
-                    seen_filesystem_entries.push(seen_entry);
+                    Err(ScannerError::RootIdentityChanged(_)) => {
+                        root_identity_lost = true;
+                    }
+                    Err(error) => {
+                        tracing::debug!(
+                            relative_directory,
+                            error = %error,
+                            "skipped unchanged STRM reconciliation batch because directory could not be read stably"
+                        );
+                    }
                 }
-                Err(ScannerError::RootIdentityChanged(_)) => root_identity_lost = true,
-                Err(error) => {
-                    tracing::debug!(
-                        relative_path = %seen_entry.relative_path,
-                        error = %error,
-                        "skipped unchanged STRM reconciliation because target could not be read stably"
-                    );
+            }
+            if !pending_positive_strm.is_empty() && !root_identity_lost {
+                if cancellation.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
+                let observations = pending_positive_strm
+                    .iter()
+                    .map(|item| item.observed.clone())
+                    .collect::<Vec<_>>();
+                match read_manifest_strm_targets_batch(
+                    root_path.clone(),
+                    shared_root_handle.clone(),
+                    relative_directory.to_owned(),
+                    expected_root_device,
+                    expected_root_inode,
+                    observations,
+                )
+                .await
+                {
+                    Ok(targets) => {
+                        for (item, target) in pending_positive_strm.into_iter().zip(targets) {
+                            let target = match target {
+                                Ok(target) => target,
+                                Err(ScannerError::RootIdentityChanged(_)) => {
+                                    root_identity_lost = true;
+                                    continue;
+                                }
+                                Err(_) => continue,
+                            };
+                            let scanner = self.scanner.clone();
+                            let root = root.clone();
+                            let task_root_path = root_path.clone();
+                            let task_root_handle = shared_root_handle.clone();
+                            preparation_tasks.spawn(async move {
+                                let preparation_started = measure_preparation.then(Instant::now);
+                                let preparation = prepare_manifest_observation_with_sibling_lookup(
+                                    ManifestFilePreparationContext {
+                                        scanner,
+                                        root,
+                                        root_path: task_root_path,
+                                        root_handle: task_root_handle,
+                                        preloaded_strm_target: Some(target),
+                                        expected_root_device,
+                                        expected_root_inode,
+                                        movie_folder_provider_ids_cache: item
+                                            .movie_folder_provider_ids,
+                                        verify_path_after_preparation: false,
+                                    },
+                                    item.observed,
+                                    item.is_add,
+                                    None,
+                                    item.filename_input,
+                                    item.task_sibling_lookup,
+                                )
+                                .await;
+                                let duration = preparation_started
+                                    .map(|started| started.elapsed())
+                                    .unwrap_or_default();
+                                (item.seed, preparation, duration)
+                            });
+                            preparation_count = preparation_count.saturating_add(1);
+                            in_flight_preparation_tasks =
+                                in_flight_preparation_tasks.saturating_add(1);
+                            if in_flight_preparation_tasks > active_preparation_tasks_peak {
+                                active_preparation_tasks_peak = in_flight_preparation_tasks;
+                                record_manifest_scan_activity(active_preparation_tasks_peak, 0);
+                            }
+                            if let Some(prepared) = preparation_tasks.wait_for_slot().await {
+                                in_flight_preparation_tasks =
+                                    in_flight_preparation_tasks.saturating_sub(1);
+                                let prepared = prepared.map_err(|error| ScannerError::Io {
+                                    path: root_path.clone(),
+                                    source: std::io::Error::other(error.to_string()),
+                                })?;
+                                file_preparation_duration =
+                                    file_preparation_duration.saturating_add(prepared.2);
+                                match manifest_discovery_index_from_preparation(
+                                    prepared.0, prepared.1,
+                                ) {
+                                    ManifestDiscoveryIndexPreparation::Indexed(index) => {
+                                        positive_indexes.push(index)
+                                    }
+                                    ManifestDiscoveryIndexPreparation::Unstable => {}
+                                    ManifestDiscoveryIndexPreparation::RootIdentityChanged => {
+                                        root_identity_lost = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(ScannerError::RootIdentityChanged(_)) => {
+                        root_identity_lost = true;
+                    }
+                    Err(error) => {
+                        tracing::debug!(
+                            relative_directory,
+                            error = %error,
+                            "skipped positive STRM batch because directory could not be read stably"
+                        );
+                    }
                 }
             }
         }

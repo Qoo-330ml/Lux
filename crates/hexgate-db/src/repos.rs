@@ -1,6 +1,7 @@
 //! High-performance async SQLite repositories with batch transactions.
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use chrono::Utc;
@@ -25,6 +26,16 @@ pub(crate) fn now_iso() -> String {
     Utc::now().to_rfc3339()
 }
 
+pub(crate) fn normalize_utc_rfc3339(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    crate::parse_compat_timestamp(trimmed)
+        .map(|dt| dt.to_rfc3339())
+        .unwrap_or_else(|| trimmed.to_owned())
+}
+
 fn escape_sql_like(raw: &str) -> String {
     raw.replace('\\', "\\\\")
         .replace('%', "\\%")
@@ -40,6 +51,7 @@ fn task_scoped_life_event_like_pattern(account_key: &str) -> String {
 pub struct Store {
     pool: SqlitePool,
     log_flusher: Arc<RwLock<Option<crate::LogFlusher>>>,
+    candidates_fts_enabled: Arc<AtomicBool>,
 }
 
 impl Store {
@@ -47,7 +59,17 @@ impl Store {
         Self {
             pool,
             log_flusher: Arc::new(RwLock::new(None)),
+            candidates_fts_enabled: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub(crate) fn set_candidates_fts_enabled(&self, enabled: bool) {
+        self.candidates_fts_enabled
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn candidates_fts_enabled(&self) -> bool {
+        self.candidates_fts_enabled.load(Ordering::Relaxed)
     }
 
     pub(crate) fn attach_log_flusher(&self, flusher: crate::LogFlusher) {
@@ -795,6 +817,7 @@ impl Store {
 
     pub async fn enqueue_pending_deletion(&self, row: &PendingDeletionRow) -> Result<i64> {
         let now = now_iso();
+        let purge_after = normalize_utc_rfc3339(&row.purge_after);
         let res = sqlx::query(
             r#"INSERT INTO pending_deletions
                (source, driver_name, remote_file_id, remote_path, local_path, size_bytes,
@@ -808,7 +831,7 @@ impl Store {
         .bind(&row.local_path)
         .bind(row.size_bytes)
         .bind(&row.reason)
-        .bind(&row.purge_after)
+        .bind(&purge_after)
         .bind(&now)
         .bind(&now)
         .execute(&self.pool)
@@ -824,9 +847,8 @@ impl Store {
             r#"SELECT * FROM pending_deletions
                WHERE status = 'pending'
                  AND purge_after <> ''
-                 AND datetime(purge_after) IS NOT NULL
-                 AND datetime(purge_after) <= datetime(?)
-               ORDER BY datetime(purge_after) ASC, id ASC
+                 AND purge_after <= ?
+               ORDER BY purge_after ASC, id ASC
                LIMIT ?"#,
         )
         .bind(&now)
@@ -844,8 +866,7 @@ impl Store {
             r#"SELECT COUNT(*) FROM pending_deletions
                WHERE status = 'pending'
                  AND purge_after <> ''
-                 AND datetime(purge_after) IS NOT NULL
-                 AND datetime(purge_after) <= datetime(?)"#,
+                 AND purge_after <= ?"#,
         )
         .bind(&now)
         .fetch_one(&self.pool)
@@ -865,8 +886,7 @@ impl Store {
                FROM pending_deletions
                WHERE status = 'pending'
                  AND purge_after <> ''
-                 AND datetime(purge_after) IS NOT NULL
-                 AND datetime(purge_after) <= datetime(?)"#,
+                 AND purge_after <= ?"#,
         )
         .bind(&now)
         .fetch_one(&self.pool)
@@ -1337,9 +1357,10 @@ impl Store {
         expires_at: Option<&str>,
     ) -> Result<bool> {
         let now = now_iso();
+        let norm_expires = expires_at.map(normalize_utc_rfc3339);
         // Clean up expired active claims for this (scope_key, episode) first.
         sqlx::query(
-            "DELETE FROM download_episode_claims WHERE scope_key = ? AND episode = ? AND status = 'active' AND expires_at IS NOT NULL AND expires_at <> '' AND datetime(expires_at) <= datetime(?)",
+            "DELETE FROM download_episode_claims WHERE scope_key = ? AND episode = ? AND status = 'active' AND expires_at IS NOT NULL AND expires_at <> '' AND expires_at <= ?",
         )
         .bind(scope_key)
         .bind(episode)
@@ -1359,7 +1380,7 @@ impl Store {
         .bind(task_id)
         .bind(source_type)
         .bind(owner)
-        .bind(expires_at)
+        .bind(norm_expires.as_deref())
         .bind(&now)
         .bind(&now)
         .execute(&self.pool)
@@ -1391,7 +1412,7 @@ impl Store {
             async move {
                 let mut tx = self.begin_immediate().await?;
                 sqlx::query(
-                    "DELETE FROM download_episode_claims WHERE scope_key = ? AND episode = ? AND status = 'active' AND expires_at IS NOT NULL AND expires_at <> '' AND datetime(expires_at) <= datetime(?)",
+                    "DELETE FROM download_episode_claims WHERE scope_key = ? AND episode = ? AND status = 'active' AND expires_at IS NOT NULL AND expires_at <> '' AND expires_at <= ?",
                 )
                 .bind(scope_key)
                 .bind(episode_i64)
@@ -1529,8 +1550,9 @@ impl Store {
         ttl_iso: &str,
     ) -> Result<bool> {
         let now = now_iso();
+        let norm_ttl = normalize_utc_rfc3339(ttl_iso);
         let mut tx = self.begin_immediate().await?;
-        sqlx::query("DELETE FROM playback_stat_dedupes WHERE datetime(expires_at) <= datetime(?)")
+        sqlx::query("DELETE FROM playback_stat_dedupes WHERE expires_at <= ?")
             .bind(&now)
             .execute(&mut *tx)
             .await
@@ -1539,7 +1561,7 @@ impl Store {
             "INSERT OR IGNORE INTO playback_stat_dedupes (dedupe_key, expires_at) VALUES (?, ?)",
         )
         .bind(dedupe_key)
-        .bind(ttl_iso)
+        .bind(&norm_ttl)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?
@@ -1655,11 +1677,12 @@ impl Store {
         let now = now_iso();
         let mut tx = self.begin_immediate().await?;
         for e in entries {
+            let category = e.category.trim().to_ascii_lowercase();
             sqlx::query(
                 "INSERT INTO system_logs (level, category, message, metadata, created_at) VALUES (?, ?, ?, ?, ?)",
             )
             .bind(&e.level)
-            .bind(&e.category)
+            .bind(&category)
             .bind(&e.message)
             .bind(&e.metadata)
             .bind(&now)

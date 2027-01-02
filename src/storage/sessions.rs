@@ -66,6 +66,37 @@ struct PlayedParentStateRow {
     is_played: i64,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct StoredEmbyDirectPlaybackTicketUser {
+    pub(crate) is_disabled: bool,
+    pub(crate) deleted_at: Option<i64>,
+    pub(crate) is_admin: bool,
+    pub(crate) can_remote_access: bool,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct StoredEmbyDirectPlaybackTicketWithUser {
+    pub(crate) ticket: StoredEmbyDirectPlaybackTicket,
+    pub(crate) user: Option<StoredEmbyDirectPlaybackTicketUser>,
+}
+
+#[derive(sqlx::FromRow)]
+struct EmbyDirectPlaybackTicketWithUserRow {
+    user_id: String,
+    play_session_id: String,
+    authorization_device_id: Option<String>,
+    authorization_client_name: Option<String>,
+    expires_at: i64,
+    revoked_at: Option<i64>,
+    created_at: i64,
+    live_is_disabled: Option<i64>,
+    live_deleted_at: Option<i64>,
+    live_is_admin: Option<i64>,
+    live_can_remote_access: Option<i64>,
+}
+
 impl Database {
     pub(crate) async fn list_current_user_playback_sessions(
         &self,
@@ -95,7 +126,7 @@ impl Database {
                 )
                 .bind(user_id)
                 .bind(PLAYBACK_SESSION_STALE_AFTER_SECONDS)
-                .fetch_one(&self.pool)
+                .fetch_one(self.read_pool())
                 .await
                 .map_err(self.sqlx_err())?,
             None => self
@@ -105,7 +136,7 @@ impl Database {
                        AND last_event_at > unixepoch() - ?",
                 )
                 .bind(PLAYBACK_SESSION_STALE_AFTER_SECONDS)
-                .fetch_one(&self.pool)
+                .fetch_one(self.read_pool())
                 .await
                 .map_err(self.sqlx_err())?,
         };
@@ -143,7 +174,7 @@ impl Database {
             .bind(page_size)
             .bind(offset);
         let sessions = statement
-            .fetch_all(&self.pool)
+            .fetch_all(self.read_pool())
             .await
             .map_err(self.sqlx_err())?
             .into_iter()
@@ -178,7 +209,7 @@ impl Database {
             .bind(stale_before)
             .bind(user_id)
             .bind(stale_before)
-            .fetch_one(&self.pool)
+            .fetch_one(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
         let decision = if !policy.can_play {
@@ -386,7 +417,7 @@ impl Database {
             .bind(user_id)
             .bind(play_session_id)
             .bind(not_before)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
         Ok(fresh.is_some())
@@ -927,7 +958,7 @@ impl Database {
                  WHERE id = ? AND item_type = 'EPISODE'",
             )
             .bind(item_id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
         let Some((parent_id, series_id)) = episode_scope else {
@@ -1097,7 +1128,7 @@ impl Database {
             .bind(active_within_seconds)
             .bind(MAX_LISTED_PLAYBACK_SESSIONS);
         statement
-            .fetch_all(&self.pool)
+            .fetch_all(self.read_pool())
             .await
             .map_err(self.sqlx_err())?
             .into_iter()
@@ -1122,7 +1153,7 @@ impl Database {
         )
         .bind(user_id)
         .bind(play_session_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.read_pool())
         .await
         .map_err(self.sqlx_err())?
         .map(stored_playback_session)
@@ -1144,7 +1175,7 @@ impl Database {
              WHERE id = ?",
         )
         .bind(session_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.read_pool())
         .await
         .map_err(self.sqlx_err())?
         .map(stored_playback_session)
@@ -1217,7 +1248,7 @@ impl Database {
             statement = statement.bind(media_source_id);
         }
         let sessions = statement
-            .fetch_all(&self.pool)
+            .fetch_all(self.read_pool())
             .await
             .map_err(self.sqlx_err())?
             .into_iter()
@@ -1253,7 +1284,7 @@ impl Database {
         .bind(user_id)
         .bind(item_id)
         .bind(PLAYBACK_SESSION_STALE_AFTER_SECONDS)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.read_pool())
         .await
         .map_err(self.sqlx_err())?
         .map(stored_playback_session)
@@ -1353,7 +1384,7 @@ impl Database {
                  WHERE wps.id = ?",
             )
             .bind(session_id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(self.read_pool())
             .await
             .map_err(self.sqlx_err())?
         else {
@@ -1435,7 +1466,7 @@ impl Database {
              WHERE id = ? AND state = 'ACTIVE'",
         )
         .bind(session_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.read_pool())
         .await
         .map_err(self.sqlx_err())
     }
@@ -1486,6 +1517,7 @@ impl Database {
         .map_err(self.sqlx_err())
     }
 
+    #[cfg(test)]
     pub(crate) async fn find_emby_direct_playback_ticket(
         &self,
         user_id: &str,
@@ -1499,9 +1531,65 @@ impl Database {
         )
         .bind(user_id)
         .bind(play_session_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.read_pool())
         .await
         .map_err(self.sqlx_err())
+    }
+
+    /// Joined lookup of an Emby direct-playback ticket together with the live user state in one
+    /// round-trip on `self.read_pool()`.
+    pub(crate) async fn find_emby_direct_playback_ticket_with_user(
+        &self,
+        user_id: &str,
+        play_session_id: &str,
+    ) -> Result<Option<StoredEmbyDirectPlaybackTicketWithUser>, StorageError> {
+        let Some(row) = self
+            .query_as::<EmbyDirectPlaybackTicketWithUserRow>(
+                "SELECT t.user_id, t.play_session_id, t.authorization_device_id,
+                        t.authorization_client_name, t.expires_at, t.revoked_at, t.created_at,
+                        u.is_disabled AS live_is_disabled,
+                        u.deleted_at AS live_deleted_at,
+                        u.is_admin AS live_is_admin,
+                        u.can_remote_access AS live_can_remote_access
+                 FROM emby_direct_playback_tickets t
+                 LEFT JOIN users u ON u.id = t.user_id
+                 WHERE t.user_id = ? AND t.play_session_id = ?",
+            )
+            .bind(user_id)
+            .bind(play_session_id)
+            .fetch_optional(self.read_pool())
+            .await
+            .map_err(self.sqlx_err())?
+        else {
+            return Ok(None);
+        };
+        let user = match (
+            row.live_is_disabled,
+            row.live_is_admin,
+            row.live_can_remote_access,
+        ) {
+            (Some(is_disabled), Some(is_admin), Some(can_remote_access)) => {
+                Some(StoredEmbyDirectPlaybackTicketUser {
+                    is_disabled: is_disabled != 0,
+                    deleted_at: row.live_deleted_at,
+                    is_admin: is_admin != 0,
+                    can_remote_access: can_remote_access != 0,
+                })
+            }
+            _ => None,
+        };
+        Ok(Some(StoredEmbyDirectPlaybackTicketWithUser {
+            ticket: StoredEmbyDirectPlaybackTicket {
+                user_id: row.user_id,
+                play_session_id: row.play_session_id,
+                authorization_device_id: row.authorization_device_id,
+                authorization_client_name: row.authorization_client_name,
+                expires_at: row.expires_at,
+                revoked_at: row.revoked_at,
+                created_at: row.created_at,
+            },
+            user,
+        }))
     }
 
     pub(crate) async fn revoke_emby_direct_playback_ticket(
@@ -1632,7 +1720,7 @@ impl Database {
     ) -> Result<(Vec<StoredTranscodingHistory>, i64), StorageError> {
         let total: i64 = self
             .query_scalar("SELECT COUNT(*) FROM transcoding_history")
-            .fetch_one(&self.pool)
+            .fetch_one(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
         let rows = self
@@ -1650,7 +1738,7 @@ impl Database {
             )
             .bind(limit.clamp(1, 50))
             .bind(offset.max(0))
-            .fetch_all(&self.pool)
+            .fetch_all(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
         Ok((rows, total))
@@ -1675,7 +1763,7 @@ impl Database {
              LIMIT ?",
         )
         .bind(limit.clamp(1, 100))
-        .fetch_all(&self.pool)
+        .fetch_all(self.read_pool())
         .await
         .map_err(self.sqlx_err())
     }
@@ -1747,7 +1835,7 @@ impl Database {
              WHERE id = ?",
         )
         .bind(session_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(self.read_pool())
         .await
         .map_err(self.sqlx_err())?
         .map(stored_web_playback_session)
@@ -1776,7 +1864,7 @@ impl Database {
             statement = statement.bind(play_session_id);
         }
         statement
-            .fetch_all(&self.pool)
+            .fetch_all(self.read_pool())
             .await
             .map_err(self.sqlx_err())?
             .into_iter()
@@ -1809,7 +1897,7 @@ impl Database {
         .bind(media_source_id)
         .bind(play_session_pattern)
         .bind(MAX_SESSIONS_PER_SOURCE)
-        .fetch_all(&self.pool)
+        .fetch_all(self.read_pool())
         .await
         .map_err(self.sqlx_err())?
         .into_iter()
@@ -1836,7 +1924,7 @@ impl Database {
              ) deadlines",
         )
         .bind(inactive_after_seconds.max(0))
-        .fetch_one(&self.pool)
+        .fetch_one(self.read_pool())
         .await
         .map_err(self.sqlx_err())
     }
@@ -1857,7 +1945,7 @@ impl Database {
                  LIMIT 128",
             )
             .bind(now)
-            .fetch_all(&self.pool)
+            .fetch_all(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
         let sessions = rows
@@ -1887,7 +1975,7 @@ impl Database {
                  LIMIT 128",
             )
             .bind(cutoff)
-            .fetch_all(&self.pool)
+            .fetch_all(self.read_pool())
             .await
             .map_err(self.sqlx_err())?;
         let sessions = rows
@@ -1959,17 +2047,20 @@ impl Database {
         .map_err(self.sqlx_err())
     }
 
-    pub(crate) async fn touch_web_playback_session(
+    /// Touches an active Web playback session and returns its `play_session_id` in one statement
+    /// so heartbeat callers do not need a follow-up `find_web_playback_session` SELECT.
+    pub(crate) async fn touch_web_playback_session_with_play_session_id(
         &self,
         session_id: &str,
         user_id: &str,
         expires_at: i64,
         now: i64,
-    ) -> Result<bool, StorageError> {
-        self.query(
+    ) -> Result<Option<String>, StorageError> {
+        self.query_scalar::<String>(
             "UPDATE web_playback_sessions
              SET expires_at = ?, last_heartbeat_at = ?, updated_at = ?
-             WHERE id = ? AND user_id = ? AND state = 'ACTIVE' AND expires_at >= ?",
+             WHERE id = ? AND user_id = ? AND state = 'ACTIVE' AND expires_at >= ?
+             RETURNING play_session_id",
         )
         .bind(expires_at)
         .bind(now)
@@ -1977,9 +2068,8 @@ impl Database {
         .bind(session_id)
         .bind(user_id)
         .bind(now)
-        .execute(&self.pool)
+        .fetch_optional(&self.pool)
         .await
-        .map(|result| result.rows_affected() == 1)
         .map_err(self.sqlx_err())
     }
 
