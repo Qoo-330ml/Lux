@@ -6,6 +6,37 @@ Lux 的版本变更记录，按版本倒序排列；`0.0.1~1.0.0` 汇总了迈�
 > 类型包括 `feat`（新功能）、`fix`（修复）、`perf`（性能）、`refactor`（重构）、`docs`（文档）、`build`（构建）、`test`（测试）、`chore`（杂项），`💥 BREAKING CHANGES` 表示破坏性变更。
 > 发版时两处都要改：本文档，以及应用内「设置 → 更新日志」页面使用的内置列表：新版本条目追加到 `web/src/features/admin/changelog/releases/` 下对应大版本的文件（如 `v1-0.ts`）；新大版本需新增文件，并在 `releases/index.ts` 中按倒序插入（该页面不读取本文件）。
 
+## [1.0.5] - 2027-01-02
+
+1.0.5 补齐了 Emby P0/P1 核心兼容接口与持久化显示偏好（新增数据库迁移 SQLite `0268` / PostgreSQL `0272`）、支持独立元数据目录 `LUX_METADATA_DIR` 与面向只读挂载/网盘库的 `METADATA_ONLY` 写入策略（ADR-061）、打磨了 Web 端触控长按菜单、移动端导航、追更日历与登录页体验，并集中修复了全仓库 7 大领域审计确认的 79 项缺陷与媒体库封面海报抽样去重问题。
+
+### ✨ feat
+
+* **emby:** 实现 P0 与 P1 Emby 兼容端点及持久化显示偏好
+
+  - **P0 端点与偏好表（迁移 SQLite `0268` / PostgreSQL `0272`）**：补齐会话能力上报与转码清理（`/Sessions/Capabilities(/Full)`、`/Sessions/Playing/Ping`、`/Videos/ActiveEncodings(/Delete)`）、花絮/预告/片头/主题曲媒体接口（支持 ACL 与虚拟条目）、筛选器与首字母前缀（`/Items/Filters`、`/Items/Filters2`、`/Items/Prefixes`）、本地图片列表（`/Items/{id}/Images`，不暴露宿主机路径）、用户配置/分组选项及基于 `user_emby_display_preferences` 表的 `/DisplayPreferences/{id}` 持久化。
+  - **P1 零迁移端点**：补齐测速/端点/品牌配置（`/Playback/BitrateTest`、`/System/Endpoint`、公开 `/Branding/Configuration` 与 `/Branding/Css`）、最新/推荐/即将播出（`/Items/Latest`、`/Users/{id}/Suggestions`、`/Movies/Recommendations`、`/Shows/Upcoming`）、用户播放数据读写与设备管理（`/Users/{id}/Items/{itemId}/UserData`、管理员 `/Devices` 查询与立即吊销令牌/会话、`/Sessions/{id}/Message` 经 `/embywebsocket` 推送消息）、本地化选项、字幕流/外挂上传/插件代理搜索及回退字体接口。
+
+* **metadata:** 支持独立元数据根目录 `LUX_METADATA_DIR` 与 `METADATA_ONLY` 写入策略（ADR-061）
+
+  - 新增可选环境变量 `LUX_METADATA_DIR`（未配置时默认 `<LUX_CONFIG_DIR>/metadata`，零迁移），允许将持久化元数据资源单独挂载到大容量存储卷。
+  - 全局与单媒体库策略新增 `metadataWriteTarget`（`MEDIA_DIR` / `MEDIA_DIR_AND_METADATA` / `METADATA_ONLY`），在 `METADATA_ONLY` 下 NFO 写回、图片下载上传、FFmpeg 本地截图与定时评分同步均仅写入元数据目录、零触碰只读媒体目录，管理端策略面板同步提供配置入口。
+
+* **web:** 交互与视觉体验打磨
+
+  - 移除明暗主题下 1px 海报/封面外环（保留当前剧集高亮环），触控设备隐藏卡片角标按钮并新增 `useTouchLongPress` 长按菜单（带按压缩放、滑动取消与防误触），继续观看卡片支持 Portal 弹出移除菜单，同时保持键盘 `:focus-visible` 与桌面端悬停/右键菜单体验。
+  - 优化管理后台移动端导航壳层、仪表盘正在播放卡片、登录页视觉排版，以及订阅追更日历（周视图、月视图、日程列表、剧集卡片与分段切换控件）。
+
+### 🐛 fix
+
+* **audit:** 修复全仓库 7 大领域代码审计确认的 79 项缺陷与测试回归
+
+  - 覆盖 API/安全、双后端存储、应用服务、媒体播放、插件平台（含重新生成的 Schema）、HexGate crates 与 Web/`hex-web` 前端；消除 `reidentify` 规划阶段冗余的策略表查询，修正 `library_covers::resolve_poster_paths` 依赖顺序的去重问题，并同步对齐集成测试、`hex-web` 测试与工作区格式化。
+
+* **covers:** 媒体库自动封面改为仅从对应库类型的顶层条目抽样唯一海报
+
+  - 排除季/集/文件夹与合并重复项，改用基于 `idx_media_items_library_type_visible` 索引的分层抽样，并对规范海报路径与内容标签去重，避免同一作品或海报重复出现。
+
 ## [1.0.4] - 2027-01-02
 
 1.0.4 扩展了 ADR-060 插件 115 目录分页与递归浏览 Host RPC、支持国内榜单无 `tmdbId` 条目一键订阅，并重点修复了共享目录 STRM 孤儿清理、115 生活事件增量同步、扫描器 64 位设备/inode 标识保留、发现页 TMDB 海报后端代理与移动端 115 账号池布局等问题（无数据库迁移）。

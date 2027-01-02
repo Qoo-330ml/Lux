@@ -2,6 +2,21 @@ import type { ChangelogRelease } from "../types";
 
 export const changelogReleases10: ChangelogRelease[] = [
   {
+    version: "1.0.5",
+    date: "2027-01-02",
+    sections: [
+      { kind: "added", items: [
+        "✨ feat(emby): 实现 Emby P0/P1 核心兼容端点与持久化显示偏好（迁移 SQLite 0268 / PostgreSQL 0272） — 补齐会话能力上报、转码会话清理、花絮/预告/主题曲、筛选与前缀、图片列表、/DisplayPreferences 持久化，以及测速、品牌、最新/推荐/即将播出、设备吊销、WebSocket 会话消息、本地化、字幕流/远程字幕搜索与回退字体等接口。",
+        "✨ feat(metadata): 支持独立元数据目录 LUX_METADATA_DIR 与 METADATA_ONLY 写入策略（ADR-061） — 支持全局及按媒体库配置 metadataWriteTarget，只读挂载网盘与 STRM 库可将 NFO、图片、本地截图与评分同步全部写入元数据目录而零触碰媒体目录。",
+        "✨ feat(web): 卡片触控长按菜单与界面打磨 — 移除海报 1px 外环，触控端改用长按弹出菜单（新增 useTouchLongPress）；优化移动端管理导航、仪表盘正在播放、登录页排版与订阅追更周/月/日程日历视图。",
+      ] },
+      { kind: "fixed", items: [
+        "🐛 fix(audit): 集中修复全仓库 7 大领域审计确认的 79 项缺陷（覆盖 API/安全、双后端存储、应用服务、播放、插件平台与 Schema、HexGate 及 Web/hex-web），消除重新识别阶段冗余策略查询并修复封面路径顺序相关去重问题。",
+        "🐛 fix(covers): 媒体库自动封面改用索引分层抽样且仅取顶层条目唯一海报，排除季/集/文件夹与重复合并条目，避免同一作品或海报重复出现。",
+      ] },
+    ],
+  },
+  {
     version: "1.0.4",
     date: "2027-01-02",
     sections: [
