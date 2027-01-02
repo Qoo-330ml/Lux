@@ -982,6 +982,81 @@ impl Driver115 {
         Ok((items, total))
     }
 
+    /// Paced & budget-accounted bounded recursive file listing under `dir_id` (excluding root `"0"`).
+    /// Returns `(files_with_rel_dir, truncated)`.
+    pub async fn list_dir_recursive_paced(
+        &self,
+        dir_id: &str,
+        max_depth: usize,
+        max_files: usize,
+    ) -> Result<(Vec<(VfsFile, String)>, bool)> {
+        let root_cid = dir_id.trim();
+        if root_cid.is_empty() || root_cid == "0" {
+            return Err(HexError::InvalidInput(
+                "recursive directory scan requires a non-root dir_id".into(),
+            ));
+        }
+        let max_depth = max_depth.clamp(1, 8);
+        let max_files = max_files.clamp(1, 5000);
+        const MAX_DIRS: usize = 500;
+        const MAX_PAGES_PER_DIR: usize = 40;
+
+        let mut queue = VecDeque::new();
+        let mut visited_dirs = HashSet::new();
+        visited_dirs.insert(root_cid.to_owned());
+        queue.push_back((root_cid.to_owned(), String::new(), 0usize));
+
+        let mut files = Vec::new();
+        let mut truncated = false;
+
+        while let Some((cid, rel_dir, depth)) = queue.pop_front() {
+            let mut offset = 0usize;
+            for _ in 0..MAX_PAGES_PER_DIR {
+                self.pace_and_charge(RequestPriority::Background).await?;
+                let (page, total, raw_len) = self.handle_upstream_error(
+                    self.client
+                        .list_page_raw(&cid, offset, MAX_DIR_PAGE_LIMIT, true, None)
+                        .await,
+                )?;
+                for item in page {
+                    if item.is_dir {
+                        if depth < max_depth && !item.id.is_empty() {
+                            if visited_dirs.len() >= MAX_DIRS {
+                                truncated = true;
+                                continue;
+                            }
+                            if visited_dirs.insert(item.id.clone()) {
+                                let next_rel = if rel_dir.is_empty() {
+                                    item.name.clone()
+                                } else {
+                                    format!("{rel_dir}/{}", item.name)
+                                };
+                                queue.push_back((item.id, next_rel, depth + 1));
+                            }
+                        } else if depth >= max_depth && !item.id.is_empty() {
+                            truncated = true;
+                        }
+                    } else {
+                        if files.len() >= max_files {
+                            truncated = true;
+                            return Ok((files, truncated));
+                        }
+                        files.push((item, rel_dir.clone()));
+                    }
+                }
+                if raw_len == 0 {
+                    break;
+                }
+                offset = offset.saturating_add(raw_len);
+                if offset >= total {
+                    break;
+                }
+            }
+        }
+
+        Ok((files, truncated))
+    }
+
     /// Resolve a file by full cloud path using `get_dir_by_path` + server-side `files/search`
     /// (1–2 API calls instead of full paginated `list_dir`).
     pub async fn get_file_by_path_with_priority(

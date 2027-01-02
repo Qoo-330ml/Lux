@@ -191,6 +191,8 @@ pub const HOST_P115_LIST_SHARE_RECURSIVE_METHOD: &str = "host.p115.listShareRecu
 pub const HOST_P115_SHARE_RECEIVE_METHOD: &str = "host.p115.shareReceive";
 pub const HOST_P115_SHARE_SEND_METHOD: &str = "host.p115.shareSend";
 pub const HOST_P115_LIST_DIR_FILES_METHOD: &str = "host.p115.listDirFiles";
+pub const HOST_P115_LIST_DIR_ENTRIES_METHOD: &str = "host.p115.listDirEntries";
+pub const HOST_P115_LIST_DIR_RECURSIVE_METHOD: &str = "host.p115.listDirRecursive";
 pub const HOST_P115_RESOLVE_DOWNLOAD_URL_METHOD: &str = "host.p115.resolveDownloadUrl";
 pub const HOST_P115_DELETE_FILES_METHOD: &str = "host.p115.deleteFiles";
 pub const HOST_P115_CLEAN_RECYCLE_BIN_METHOD: &str = "host.p115.cleanRecycleBin";
@@ -1550,6 +1552,8 @@ pub fn required_host_api_permission(method: &str) -> Option<&'static str> {
         | HOST_P115_SHARE_RECEIVE_METHOD
         | HOST_P115_SHARE_SEND_METHOD
         | HOST_P115_LIST_DIR_FILES_METHOD
+        | HOST_P115_LIST_DIR_ENTRIES_METHOD
+        | HOST_P115_LIST_DIR_RECURSIVE_METHOD
         | HOST_P115_RESOLVE_DOWNLOAD_URL_METHOD
         | HOST_P115_DELETE_FILES_METHOD
         | HOST_P115_CLEAN_RECYCLE_BIN_METHOD => Some(HOST_API_P115_PROXY),
@@ -3346,6 +3350,73 @@ pub struct HostP115DriveFileEntry {
 pub struct HostP115ListDirFilesResult {
     #[serde(default)]
     pub files: Vec<HostP115DriveFileEntry>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostP115ListDirEntriesRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_name: Option<String>,
+    pub cid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostP115DirEntry {
+    pub fid: String,
+    pub cid: String,
+    pub pick_code: String,
+    pub name: String,
+    pub size: u64,
+    pub sha1: String,
+    pub is_dir: bool,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostP115ListDirEntriesResult {
+    #[serde(default)]
+    pub entries: Vec<HostP115DirEntry>,
+    #[serde(default)]
+    pub total: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostP115ListDirRecursiveRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_name: Option<String>,
+    pub cid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_depth: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_files: Option<u32>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostP115DriveTreeFileEntry {
+    pub file_id: String,
+    pub parent_cid: String,
+    pub pick_code: String,
+    pub name: String,
+    pub rel_dir: String,
+    pub size: u64,
+    pub sha1: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostP115ListDirRecursiveResult {
+    #[serde(default)]
+    pub files: Vec<HostP115DriveTreeFileEntry>,
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -5447,9 +5518,12 @@ mod tests {
             HOST_ORGANIZER_GET_NAMING_CONFIG_METHOD, HOST_P115_CLEAN_RECYCLE_BIN_METHOD,
             HOST_P115_CREATE_DIR_METHOD, HOST_P115_DELETE_FILES_METHOD,
             HOST_P115_GET_ACCOUNT_PROFILE_METHOD, HOST_P115_LIST_ACCOUNTS_METHOD,
-            HOST_P115_LIST_DIR_FILES_METHOD, HOST_P115_LIST_SHARE_RECURSIVE_METHOD,
+            HOST_P115_LIST_DIR_ENTRIES_METHOD, HOST_P115_LIST_DIR_FILES_METHOD,
+            HOST_P115_LIST_DIR_RECURSIVE_METHOD, HOST_P115_LIST_SHARE_RECURSIVE_METHOD,
             HOST_P115_RESOLVE_DOWNLOAD_URL_METHOD, HOST_P115_SHARE_RECEIVE_METHOD,
-            HOST_P115_SHARE_SEND_METHOD, HostP115ShareSendRequest, required_host_api_permission,
+            HOST_P115_SHARE_SEND_METHOD, HostP115ListDirEntriesRequest,
+            HostP115ListDirRecursiveRequest, HostP115ShareSendRequest,
+            required_host_api_permission,
         };
 
         assert_eq!(
@@ -5464,6 +5538,8 @@ mod tests {
             HOST_P115_SHARE_RECEIVE_METHOD,
             HOST_P115_SHARE_SEND_METHOD,
             HOST_P115_LIST_DIR_FILES_METHOD,
+            HOST_P115_LIST_DIR_ENTRIES_METHOD,
+            HOST_P115_LIST_DIR_RECURSIVE_METHOD,
             HOST_P115_RESOLVE_DOWNLOAD_URL_METHOD,
             HOST_P115_DELETE_FILES_METHOD,
             HOST_P115_CLEAN_RECYCLE_BIN_METHOD,
@@ -5517,5 +5593,25 @@ mod tests {
         .expect("shareSend request should deserialize");
         assert_eq!(send_req.file_ids.len(), 2);
         assert_eq!(send_req.share_duration_days, Some(-1));
+
+        let dir_req: HostP115ListDirEntriesRequest = serde_json::from_value(json!({
+            "accountName": "main",
+            "cid": "0",
+            "offset": 0,
+            "limit": 100
+        }))
+        .expect("listDirEntries request should deserialize");
+        assert_eq!(dir_req.cid, "0");
+        assert_eq!(dir_req.limit, Some(100));
+
+        let tree_req: HostP115ListDirRecursiveRequest = serde_json::from_value(json!({
+            "cid": "288811",
+            "maxDepth": 4,
+            "maxFiles": 2000
+        }))
+        .expect("listDirRecursive request should deserialize");
+        assert_eq!(tree_req.cid, "288811");
+        assert_eq!(tree_req.max_depth, Some(4));
+        assert_eq!(tree_req.max_files, Some(2000));
     }
 }

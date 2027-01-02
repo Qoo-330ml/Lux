@@ -29,7 +29,8 @@ use crate::{
             HOST_ORGANIZER_GET_NAMING_CONFIG_METHOD, HOST_P115_CLEAN_RECYCLE_BIN_METHOD,
             HOST_P115_CREATE_DIR_METHOD, HOST_P115_DELETE_FILES_METHOD,
             HOST_P115_GET_ACCOUNT_PROFILE_METHOD, HOST_P115_LIST_ACCOUNTS_METHOD,
-            HOST_P115_LIST_DIR_FILES_METHOD, HOST_P115_LIST_SHARE_RECURSIVE_METHOD,
+            HOST_P115_LIST_DIR_ENTRIES_METHOD, HOST_P115_LIST_DIR_FILES_METHOD,
+            HOST_P115_LIST_DIR_RECURSIVE_METHOD, HOST_P115_LIST_SHARE_RECURSIVE_METHOD,
             HOST_P115_RESOLVE_DOWNLOAD_URL_METHOD, HOST_P115_SHARE_RECEIVE_METHOD,
             HOST_P115_SHARE_SEND_METHOD, HOST_PERMISSION_DENIED_CODE,
             HOST_PLAYBACK_MARK_PLAYED_METHOD, HOST_PLAYBACK_UPDATE_PROGRESS_METHOD,
@@ -51,9 +52,11 @@ use crate::{
             HostNotificationsSendResult, HostOrganizerNamingConfigResult,
             HostP115AccountProfileResult, HostP115AccountSummary, HostP115CleanRecycleBinRequest,
             HostP115CleanRecycleBinResult, HostP115CreateDirRequest, HostP115CreateDirResult,
-            HostP115DeleteFilesRequest, HostP115DeleteFilesResult, HostP115DriveFileEntry,
-            HostP115GetAccountProfileRequest, HostP115ListAccountsResult,
-            HostP115ListDirFilesRequest, HostP115ListDirFilesResult,
+            HostP115DeleteFilesRequest, HostP115DeleteFilesResult, HostP115DirEntry,
+            HostP115DriveFileEntry, HostP115DriveTreeFileEntry, HostP115GetAccountProfileRequest,
+            HostP115ListAccountsResult, HostP115ListDirEntriesRequest,
+            HostP115ListDirEntriesResult, HostP115ListDirFilesRequest, HostP115ListDirFilesResult,
+            HostP115ListDirRecursiveRequest, HostP115ListDirRecursiveResult,
             HostP115ListShareRecursiveRequest, HostP115ListShareRecursiveResult,
             HostP115ResolveDownloadUrlRequest, HostP115ResolveDownloadUrlResult,
             HostP115ShareFileEntry, HostP115ShareReceiveRequest, HostP115ShareReceiveResult,
@@ -1243,6 +1246,8 @@ impl PluginHostApiHandler {
             HOST_P115_SHARE_RECEIVE_METHOD => self.p115_share_receive(params).await,
             HOST_P115_SHARE_SEND_METHOD => self.p115_share_send(params).await,
             HOST_P115_LIST_DIR_FILES_METHOD => self.p115_list_dir_files(params).await,
+            HOST_P115_LIST_DIR_ENTRIES_METHOD => self.p115_list_dir_entries(params).await,
+            HOST_P115_LIST_DIR_RECURSIVE_METHOD => self.p115_list_dir_recursive(params).await,
             HOST_P115_RESOLVE_DOWNLOAD_URL_METHOD => self.p115_resolve_download_url(params).await,
             HOST_P115_DELETE_FILES_METHOD => self.p115_delete_files(params).await,
             HOST_P115_CLEAN_RECYCLE_BIN_METHOD => self.p115_clean_recycle_bin(params).await,
@@ -2674,6 +2679,68 @@ impl PluginHostApiHandler {
             })
             .collect();
         to_result_value(HostP115ListDirFilesResult { files: entries })
+    }
+
+    async fn p115_list_dir_entries(&self, params: Value) -> Result<Value, PluginRpcError> {
+        let request: HostP115ListDirEntriesRequest = parse_params(params)?;
+        let cid = validate_p115_numeric_id(&request.cid, "cid", true)?;
+        let offset = usize::try_from(request.offset.unwrap_or(0).min(100_000)).unwrap_or(0);
+        let limit = usize::try_from(request.limit.unwrap_or(200).clamp(1, 500)).unwrap_or(200);
+        let (_, driver) = self.resolve_p115_driver(request.account_name.as_deref())?;
+        let (items, total) = driver
+            .list_dir_page(&cid, offset, limit)
+            .await
+            .map_err(map_hexgate_p115_error)?;
+        let entries = items
+            .into_iter()
+            .map(|item| {
+                let (fid, entry_cid) = if item.is_dir {
+                    (String::new(), item.id)
+                } else {
+                    (item.id, item.parent_id)
+                };
+                HostP115DirEntry {
+                    fid,
+                    cid: entry_cid,
+                    pick_code: item.pick_code,
+                    name: item.name,
+                    size: u64::try_from(item.size.max(0)).unwrap_or(0),
+                    sha1: item.sha1,
+                    is_dir: item.is_dir,
+                    updated_at: item.modified_at.map(|dt| dt.timestamp()).unwrap_or(0),
+                }
+            })
+            .collect();
+        to_result_value(HostP115ListDirEntriesResult {
+            entries,
+            total: u64::try_from(total).unwrap_or(u64::MAX),
+        })
+    }
+
+    async fn p115_list_dir_recursive(&self, params: Value) -> Result<Value, PluginRpcError> {
+        let request: HostP115ListDirRecursiveRequest = parse_params(params)?;
+        let cid = validate_p115_numeric_id(&request.cid, "cid", false)?;
+        let max_depth = usize::try_from(request.max_depth.unwrap_or(4).clamp(1, 8)).unwrap_or(4);
+        let max_files =
+            usize::try_from(request.max_files.unwrap_or(2000).clamp(1, 5000)).unwrap_or(2000);
+        let (_, driver) = self.resolve_p115_driver(request.account_name.as_deref())?;
+        let (items, truncated) = driver
+            .list_dir_recursive_paced(&cid, max_depth, max_files)
+            .await
+            .map_err(map_hexgate_p115_error)?;
+        let files = items
+            .into_iter()
+            .map(|(item, rel_dir)| HostP115DriveTreeFileEntry {
+                file_id: item.id,
+                parent_cid: item.parent_id,
+                pick_code: item.pick_code,
+                name: item.name,
+                rel_dir,
+                size: u64::try_from(item.size.max(0)).unwrap_or(0),
+                sha1: item.sha1,
+            })
+            .collect();
+        to_result_value(HostP115ListDirRecursiveResult { files, truncated })
     }
 
     async fn p115_resolve_download_url(&self, params: Value) -> Result<Value, PluginRpcError> {
@@ -4375,6 +4442,30 @@ mod strm_and_metadata_host_api_tests {
             .await
             .expect_err("cid=0 must be rejected");
         assert_eq!(root_list.code, "INVALID_PARAMS");
+
+        // listDirEntries allows browsing from root '0' (reaches HOST_UNAVAILABLE on pure Lux),
+        // while listDirRecursive strictly rejects root '0'.
+        let root_browse = handler
+            .dispatch(
+                plugin_id,
+                HOST_P115_LIST_DIR_ENTRIES_METHOD,
+                json!({ "cid": "0", "offset": 0, "limit": 100 }),
+            )
+            .await
+            .expect_err(
+                "pure Lux without Hexgate should return HOST_UNAVAILABLE for listDirEntries",
+            );
+        assert_eq!(root_browse.code, "HOST_UNAVAILABLE");
+
+        let root_recursive = handler
+            .dispatch(
+                plugin_id,
+                HOST_P115_LIST_DIR_RECURSIVE_METHOD,
+                json!({ "cid": "0", "maxDepth": 4 }),
+            )
+            .await
+            .expect_err("listDirRecursive must reject cid=0");
+        assert_eq!(root_recursive.code, "INVALID_PARAMS");
 
         let root_delete = handler
             .dispatch(

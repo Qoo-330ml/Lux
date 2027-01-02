@@ -52,7 +52,7 @@ ADR-057 确立了 `lux-plugin://` STRM 解析、`host.strm.*`、`host.metadata.s
 
 ### 2. 受控 115 代理原语（`permissions.hostApi: ["p115.proxy"]`）
 
-新增 10 个受控 Host RPC，均在 `lux-hexgate` 中复用 `hexgate.state().pool115` 与 `Driver115`，在纯 `lux` 中返回 `HOST_UNAVAILABLE`：
+新增 12 个受控 Host RPC，均在 `lux-hexgate` 中复用 `hexgate.state().pool115` 与 `Driver115`，在纯 `lux` 中返回 `HOST_UNAVAILABLE`：
 
 | Host RPC 方法 | 关键入参 | 返回摘要 | 宿主安全校验与护栏 |
 |---|---|---|---|
@@ -63,6 +63,8 @@ ADR-057 确立了 `lux-plugin://` STRM 解析、`host.strm.*`、`host.metadata.s
 | `host.p115.shareReceive` | `{ accountName?, shareCode, receiveCode, dstDirId, fileIds }` | `{ ok: true }` | **严禁 `dstDirId == "0"`**；`fileIds` 非空且 `≤ 200` 条 |
 | `host.p115.shareSend` | `{ accountName?, fileIds, receiveCode?, shareDurationDays? }` | `{ shareCode, receiveCode, shareUrl, shareId }` | `fileIds` 非空且 `≤ 200` 条；`receiveCode` 若指定需为 4 位字母数字；支持长期有效（`-1`） |
 | `host.p115.listDirFiles` | `{ accountName?, cid, limit? }` | `{ files: [{ fid, pickCode, name, size, sha1, updatedAt }] }` | **严禁 `cid == "0"`**；`limit` 钳制在 `1..=500` |
+| `host.p115.listDirEntries` | `{ accountName?, cid, offset?, limit? }` | `{ entries: [{ fid, cid, pickCode, name, size, sha1, isDir, updatedAt }], total }` | 允许从根目录 `"0"` 只读分页浏览目录与文件；`limit` 钳制在 `1..=500` |
+| `host.p115.listDirRecursive` | `{ accountName?, cid, maxDepth?, maxFiles? }` | `{ files: [{ fileId, parentCid, pickCode, name, relDir, size, sha1 }], truncated }` | **严禁 `cid == "0"`**；`maxDepth` 钳制在 `1..=8`，`maxFiles` 钳制在 `1..=5000`，最多遍历 500 子目录 |
 | `host.p115.resolveDownloadUrl` | `{ accountName?, pickCode, userAgent? }` | `{ url }` | `pickCode` 非空；`userAgent` 裁剪至 `≤ 512` 字节；校验返回 URL 为合法 `http(s)` |
 | `host.p115.deleteFiles` | `{ accountName?, fileIds }` | `{ ok: true, deletedCount }` | `fileIds` 非空且 `≤ 200` 条，拒绝 `"0"` 与非法 ID，走 `Driver115` 限流 |
 | `host.p115.cleanRecycleBin` | `{ accountName?, password?, rids? }` | `{ ok: true, cleanedCount }` | 若未传 `rids` 则拉取首批回收站条目（上限 200）清理；不持久化密码、不记日志 |
