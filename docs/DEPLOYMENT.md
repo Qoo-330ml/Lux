@@ -54,11 +54,16 @@ docker compose --profile postgres pull
 docker compose --profile postgres up -d
 ```
 
-该 PostgreSQL 服务是独立容器，不是 Lux 容器内的子进程；它的数据直接保存在项目目录
-`./postgres-data`，首次启动时 Docker 会自动创建该目录。执行 `docker compose down` 或
+该 PostgreSQL 服务是独立容器（默认使用官方 `postgres:18-alpine` 镜像），不是 Lux 容器内的子进程；它的数据直接保存在项目目录
+`./postgres-data`（挂载到容器 `/var/lib/postgresql`，PostgreSQL 18 官方镜像默认将数据写入按大版本隔离的
+`18/docker` 子目录），首次启动时 Docker 会自动创建该目录。执行 `docker compose down` 或
 `docker compose down -v` 都不会删除这个目录；只有手动删除 `./postgres-data` 才会删除数据库数据，
 因此删除前应先备份。启用 profile 后，在 Lux 引导中选择 PostgreSQL，主机填写 Compose 服务名
 `postgres`，端口填写 `5432`。也可以不启用 profile，连接外部已有的 PostgreSQL 服务。
+
+> **从旧版 Compose（PostgreSQL 16）升级注意**：PostgreSQL 16 与 18 的数据目录磁盘格式不兼容，且官方
+> `postgres:18` 镜像已将默认挂载路径从 `/var/lib/postgresql/data` 调整为 `/var/lib/postgresql`。已有
+> PG 16 实例不可直接拉取新 `compose.yaml` 后重启，需按下方「PostgreSQL 16 升级至 18」步骤先逻辑备份再恢复。
 
 镜像和 Compose 都以 `root`（UID 0）运行 Lux。入口脚本只创建 `/config/plugins`，不会向其中复制插件；插件包由管理员从配置的插件商店下载、校验并显式安装。入口脚本不会递归修改 `/config` 或 `/media` 的所有权，因此 bind mount 到 NAS 的目录无需预先调整 UID/GID，也不会因媒体库大小增加启动遍历时间。
 
@@ -322,6 +327,31 @@ docker compose up -d --force-recreate lux
 ```
 
 启动时会自动执行当前已选择数据库的 migrations；升级前应停止写入并同时保留 `/config` 与 `/media` 的宿主机目录。当前版本不提供应用内备份/恢复或跨数据库迁移工具，也不提供 SQLite 与 PostgreSQL 之间的数据迁移；正式 NAS 发布前必须由运维侧完成配置目录、媒体目录和（如使用）PostgreSQL 数据库的快照与恢复演练。
+
+### PostgreSQL 16 升级至 18（使用 Compose `postgres` profile 时）
+
+如果现有部署仍在使用旧版 `compose.yaml` 中的 `postgres:16-alpine`（挂载 `./postgres-data:/var/lib/postgresql/data`），切勿直接替换镜像启动，请按以下步骤完成逻辑迁移（使用内置 SQLite 或外部自建 PostgreSQL 的部署不受影响）：
+
+```bash
+# 1. 停止 Lux 写入，保持旧 PG 16 容器运行并导出备份
+docker compose stop lux
+docker exec lux-postgres pg_dump -U "${LUX_POSTGRES_USER:-lux}" -Fc -d "${LUX_POSTGRES_DB:-lux}" > lux-pg16.dump
+
+# 2. 停止旧 PG 16 容器并保留旧数据目录作为回滚备份
+docker compose --profile postgres stop postgres
+mv ./postgres-data ./postgres-data-pg16.bak
+
+# 3. 更新 compose.yaml（postgres:18-alpine 且挂载 ./postgres-data:/var/lib/postgresql）后启动 PG 18
+docker compose --profile postgres pull postgres
+docker compose --profile postgres up -d postgres
+
+# 4. 导入备份并刷新统计信息
+docker exec -i lux-postgres pg_restore -U "${LUX_POSTGRES_USER:-lux}" -d "${LUX_POSTGRES_DB:-lux}" --no-owner --no-privileges < lux-pg16.dump
+docker exec lux-postgres psql -U "${LUX_POSTGRES_USER:-lux}" -d "${LUX_POSTGRES_DB:-lux}" -c "ANALYZE;"
+
+# 5. 启动 Lux 并确认健康检查与数据库诊断正常后，再清理备份目录与 dump 文件
+docker compose --profile postgres up -d lux
+```
 
 ### 数据库文件缺失时的启动保护
 

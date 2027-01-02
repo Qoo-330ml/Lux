@@ -29,7 +29,7 @@ services:
     restart: unless-stopped
 
   postgres:
-    image: postgres:16-alpine
+    image: postgres:18-alpine
     container_name: lux-postgres
     profiles:
       - postgres
@@ -41,8 +41,10 @@ services:
       POSTGRES_USER: ${LUX_POSTGRES_USER:-lux}
       POSTGRES_PASSWORD: ${LUX_POSTGRES_PASSWORD:-}
     volumes:
-      # Store PostgreSQL data directly in the project directory.
-      - ./postgres-data:/var/lib/postgresql/data
+      # Store PostgreSQL 18+ data directly in the project directory (official image uses
+      # versioned PGDATA under /var/lib/postgresql/18/docker). Upgrading from PG 16 requires
+      # pg_dump/pg_restore into a fresh directory — see docs/DEPLOYMENT.md.
+      - ./postgres-data:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 10s

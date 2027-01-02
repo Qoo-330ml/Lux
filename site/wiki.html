@@ -69,7 +69,7 @@
           </div>
           <div class="wiki-stat">
             <div class="wiki-stat-label">数据库后端</div>
-            <div class="wiki-stat-val">SQLite / PG 16</div>
+            <div class="wiki-stat-val">SQLite / PG 18</div>
             <div class="wiki-stat-sub">小库零配置 · 大库外置 PG</div>
           </div>
           <div class="wiki-stat">
@@ -150,7 +150,7 @@
         <span class="wiki-chapter-tag">CHAPTER 02</span>
         <h2>飞牛 fnOS 部署指南</h2>
         <p>
-          在飞牛 fnOS 上，推荐使用内置 <strong>Docker → Compose</strong> 通过 YAML 一键编排 Lux。根据媒体库规模，你可以选择<strong>内置 SQLite 轻量版</strong>（单容器零依赖，适合大多数个人用户）或<strong>外置 PostgreSQL 16 进阶版</strong>（更适合多用户高并发、万级以上媒体条目或深度自动化场景）。
+          在飞牛 fnOS 上，推荐使用内置 <strong>Docker → Compose</strong> 通过 YAML 一键编排 Lux。根据媒体库规模，你可以选择<strong>内置 SQLite 轻量版</strong>（单容器零依赖，适合大多数个人用户）或<strong>外置 PostgreSQL 18 进阶版</strong>（更适合多用户高并发、万级以上媒体条目或深度自动化场景）。
         </p>
 
         <h3 id="ch-02-compose">Docker Compose 完整配置（飞牛实操）</h3>
@@ -172,7 +172,7 @@
         <div class="wiki-tabs" data-tab-group="compose">
           <div class="wiki-tab-bar">
             <div class="wiki-tab-btns" role="tablist" aria-label="Compose 模板切换">
-              <button class="wiki-tab-btn" type="button" role="tab" aria-selected="true" data-target="compose-pg">PostgreSQL 16 进阶版（实机同款）</button>
+              <button class="wiki-tab-btn" type="button" role="tab" aria-selected="true" data-target="compose-pg">PostgreSQL 18 进阶版（实机同款）</button>
               <button class="wiki-tab-btn" type="button" role="tab" aria-selected="false" data-target="compose-sqlite">SQLite 轻量单容器版（新手首选）</button>
             </div>
             <button class="copy" type="button" data-copy-group="compose">复制 YAML</button>
@@ -206,7 +206,7 @@
         condition: service_healthy
 
   postgres:
-    image: postgres:16-alpine
+    image: postgres:18-alpine
     container_name: lux-postgres
     restart: unless-stopped
     shm_size: 512mb
@@ -223,7 +223,7 @@
       POSTGRES_USER: lux
       POSTGRES_PASSWORD: "请替换为你自己的强密码"
     volumes:
-      - ./postgres-data:/var/lib/postgresql/data
+      - ./postgres-data:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U lux -d lux"]
       interval: 5s
