@@ -1235,6 +1235,9 @@ pub(super) fn emby_user_policy_json(
                     .collect::<Vec<_>>(),
             )
         }
+        Some(snapshot) if snapshot.library_access_mode.eq_ignore_ascii_case("NONE") => {
+            (false, Vec::new())
+        }
         _ => (true, Vec::new()),
     };
     json!({

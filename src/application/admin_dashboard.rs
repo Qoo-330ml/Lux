@@ -12,7 +12,6 @@ use crate::{
         playback_progress::PlaybackProgressService,
     },
     auth::users::UserRecord,
-    domain::ids::UserId,
     observability::resources::ResourceMetrics,
     storage::{
         DashboardStats, Database, StoredActivityEvent, StoredPlaybackSession,
@@ -182,7 +181,7 @@ pub(crate) async fn dashboard_playback_data(
     if sessions.is_empty() {
         return Ok(Vec::new());
     }
-    let principal = crate::application::access::AccessPrincipal::new(UserId::new(), true);
+    let principal = crate::application::access::AccessPrincipal::server_admin(None);
     let web_play_session_ids = sessions
         .iter()
         .filter(|session| {

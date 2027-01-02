@@ -186,10 +186,7 @@ pub(in super::super) async fn emby_library_virtual_folders(
     let database = state.database();
     let access = state.access();
     let catalog = state.catalog();
-    let principal = match emby_access_principal(&auth_principal, None) {
-        Ok(principal) => principal,
-        Err(status) => return status.into_response(),
-    };
+    let principal = AccessPrincipal::server_admin(None);
     let (media_strategy, (resume_played_percent, resume_min_ticks), accessible_library_ids) = match tokio::try_join!(
         async {
             read_media_strategy_settings(database)
@@ -285,10 +282,7 @@ pub(in super::super) async fn emby_library_selectable_media_folders(
     }
     let libraries = state.libraries();
     let access = state.access();
-    let principal = match emby_access_principal(&auth_principal, None) {
-        Ok(principal) => principal,
-        Err(status) => return status.into_response(),
-    };
+    let principal = AccessPrincipal::server_admin(None);
     let accessible_library_ids = match access.accessible_library_ids(principal).await {
         Ok(ids) => ids,
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
@@ -320,10 +314,7 @@ pub(in super::super) async fn emby_library_media_folders(
     }
     let database = state.database();
     let access = state.access();
-    let principal = match emby_access_principal(&auth_principal, None) {
-        Ok(principal) => principal,
-        Err(status) => return status.into_response(),
-    };
+    let principal = AccessPrincipal::server_admin(None);
     let accessible_library_ids = match access.accessible_library_ids(principal).await {
         Ok(ids) => ids,
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),

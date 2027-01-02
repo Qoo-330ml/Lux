@@ -35,9 +35,13 @@ impl AuditActor {
     }
 
     pub(crate) fn access_principal(&self) -> AccessPrincipal {
-        match self.user_id {
-            Some(user_id) => AccessPrincipal::new(user_id, self.is_admin),
-            None => AccessPrincipal::server_admin(None),
+        if self.is_admin {
+            AccessPrincipal::server_admin(None)
+        } else {
+            match self.user_id {
+                Some(user_id) => AccessPrincipal::new(user_id, false),
+                None => AccessPrincipal::server_admin(None),
+            }
         }
     }
 }

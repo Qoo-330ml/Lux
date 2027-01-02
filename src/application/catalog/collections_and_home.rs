@@ -177,7 +177,7 @@ impl CatalogService {
                 .list_global_collection_member_ids_page_with_restrictions(
                     collection_item_id,
                     &principal.user_id_string(),
-                    principal.is_admin,
+                    principal.bypasses_library_access(),
                     offset,
                     limit,
                     content_restrictions.as_ref(),
@@ -212,7 +212,7 @@ impl CatalogService {
         {
             return Err(CatalogError::AccessDenied);
         }
-        let library_ids = if principal.is_admin {
+        let library_ids = if principal.bypasses_library_access() {
             None
         } else {
             Some(self.access.accessible_library_ids(principal).await?)
@@ -1178,7 +1178,7 @@ impl CatalogService {
                         .list_global_collection_member_ids_page_with_restrictions(
                             item_id,
                             &principal.user_id_string(),
-                            principal.is_admin,
+                            principal.bypasses_library_access(),
                             0,
                             1,
                             content_restrictions.as_ref(),
@@ -1208,7 +1208,7 @@ impl CatalogService {
             {
                 return Ok(None);
             }
-            let library_ids = if principal.is_admin {
+            let library_ids = if principal.bypasses_library_access() {
                 None
             } else {
                 Some(self.access.accessible_library_ids(principal).await?)
@@ -1365,7 +1365,7 @@ impl CatalogService {
         if item_ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let allowed_libraries = if principal.is_admin {
+        let allowed_libraries = if principal.bypasses_library_access() {
             None
         } else {
             Some(
@@ -1587,7 +1587,7 @@ impl CatalogService {
         self.apply_pending_search_reindex().await;
         let (library_ids, parent_item_id) = match scope {
             CatalogSearchScope::AllAccessible => {
-                let ids = if principal.is_admin {
+                let ids = if principal.bypasses_library_access() {
                     None
                 } else {
                     Some(self.access.accessible_library_ids(principal).await?)
@@ -1611,7 +1611,7 @@ impl CatalogService {
                     return Err(CatalogError::LibraryNotFound);
                 };
                 let ids = if parent.library_id == GLOBAL_COLLECTION_LIBRARY_ID {
-                    if principal.is_admin {
+                    if principal.bypasses_library_access() {
                         None
                     } else {
                         Some(self.access.accessible_library_ids(principal).await?)

@@ -18,7 +18,7 @@ use luxd::{
     },
     auth::sessions::WebAuthService,
     config::{Config, DatabaseConfiguration, PostgresConnection},
-    domain::ids::{LibraryId, UserId},
+    domain::ids::LibraryId,
     observability::logs::LogStore,
     storage::Database,
 };
@@ -1922,13 +1922,7 @@ async fn postgres_bootstrap_runs_migrations_and_persists_core_state()
 
     let catalog = CatalogService::new(database.clone(), MediaAccessService::new(database.clone()));
     let page = catalog
-        .search_items(
-            AccessPrincipal::new(UserId::new(), true),
-            "银河",
-            "%银河%",
-            0,
-            10,
-        )
+        .search_items(AccessPrincipal::server_admin(None), "银河", "%银河%", 0, 10)
         .await?;
     assert_eq!(page.total, 1);
     assert_eq!(page.items[0].id, item_id);
@@ -3451,7 +3445,7 @@ async fn postgres_resume_visibility_preserves_progress_and_recent_order()
 
     let catalog = CatalogService::new(database.clone(), MediaAccessService::new(database.clone()));
     let page = catalog
-        .list_continue_watching(AccessPrincipal::new(UserId::new(), true), &user_id, 0, 10)
+        .list_continue_watching(AccessPrincipal::server_admin(None), &user_id, 0, 10)
         .await?;
 
     assert_eq!(page.total, 11);

@@ -19,7 +19,6 @@ use luxd::{
         webhooks::WebhookService,
     },
     config::Config,
-    domain::ids::UserId,
     library::LibraryKind,
     observability::logs::{LogStore, ScanJobLogEvent},
     storage::Database,
@@ -7950,7 +7949,7 @@ async fn reconciliation_hides_items_after_their_last_file_is_deleted()
     assert_eq!(deleted_is_missing, 1);
 
     let catalog = CatalogService::new(database.clone(), MediaAccessService::new(database.clone()));
-    let principal = AccessPrincipal::new(UserId::new(), true);
+    let principal = AccessPrincipal::server_admin(None);
     let page = catalog
         .list_library_items_filtered(
             principal,

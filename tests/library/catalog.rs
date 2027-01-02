@@ -13,7 +13,6 @@ use luxd::{
     },
     auth::{emby::EmbyAuthService, sessions::WebAuthService, users::UserStore},
     config::Config,
-    domain::ids::UserId,
     library::LibraryKind,
     storage::Database,
 };
@@ -2424,7 +2423,7 @@ async fn continue_watching_orders_recent_progress_before_legacy_null_dates()
     let catalog = CatalogService::new(database.clone(), MediaAccessService::new(database.clone()));
     let page = catalog
         .list_continue_watching(
-            AccessPrincipal::new(UserId::new(), true),
+            AccessPrincipal::new(admin.id, true),
             &admin.id.to_string(),
             0,
             10,

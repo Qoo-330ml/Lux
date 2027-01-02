@@ -62,6 +62,16 @@ impl AccessPrincipal {
         }
     }
 
+    /// Returns `true` when this principal represents an unscoped server-level administrator
+    /// (such as a shared admin API key or internal server task with no user account) and
+    /// therefore bypasses per-user library access restrictions.
+    ///
+    /// User-scoped administrators (`user_id: Some(_)`, `is_admin: true`) follow their own stored
+    /// `library_access_mode` and `user_library_access` rows in client and frontend views.
+    pub const fn bypasses_library_access(self) -> bool {
+        self.is_admin && self.user_id.is_none()
+    }
+
     pub fn user_id_string(self) -> String {
         self.user_id.map_or_else(String::new, |id| id.to_string())
     }
@@ -177,7 +187,7 @@ impl MediaAccessService {
         if library_id == GLOBAL_COLLECTION_LIBRARY_ID {
             return Ok(false);
         }
-        if principal.is_admin {
+        if principal.bypasses_library_access() {
             return Ok(true);
         }
         let Some(user_id) = principal.user_id else {
@@ -217,7 +227,7 @@ impl MediaAccessService {
         if library_id == GLOBAL_COLLECTION_LIBRARY_ID {
             return Ok(false);
         }
-        if principal.is_admin {
+        if principal.bypasses_library_access() {
             return Ok(true);
         }
         if !self.can_view_library(principal, library_id).await? {
@@ -237,7 +247,7 @@ impl MediaAccessService {
         principal: AccessPrincipal,
         item_id: &str,
     ) -> Result<bool, AccessError> {
-        if principal.is_admin || principal.user_id.is_none() {
+        if principal.user_id.is_none() {
             return self.can_view_item(principal, item_id).await;
         }
         let library_id = self.database.find_item_library_id(item_id).await?;
@@ -249,8 +259,9 @@ impl MediaAccessService {
     ///
     /// Only the playback progress handlers may call this: a recent "allowed" answer for the same
     /// (user, item, library) may be reused for up to [`PLAYBACK_ACCESS_CACHE_TTL`], while a "denied"
-    /// answer is always re-checked. Administrators, the global collection library and an unresolved
-    /// library never enter the cache, because the uncached check answers them without a query.
+    /// answer is always re-checked. Unscoped server administrators, the global collection library
+    /// and an unresolved library never enter the cache, because the uncached check answers them
+    /// without a query.
     pub async fn can_view_item_in_library_cached(
         &self,
         principal: AccessPrincipal,
@@ -260,7 +271,7 @@ impl MediaAccessService {
         let Some(library_id) = library_id else {
             return Ok(false);
         };
-        if library_id == GLOBAL_COLLECTION_LIBRARY_ID || principal.is_admin {
+        if library_id == GLOBAL_COLLECTION_LIBRARY_ID || principal.bypasses_library_access() {
             return self
                 .can_view_item_in_library(principal, item_id, Some(library_id))
                 .await;
@@ -340,7 +351,7 @@ impl MediaAccessService {
         &self,
         principal: AccessPrincipal,
     ) -> Result<Vec<String>, AccessError> {
-        if principal.is_admin {
+        if principal.bypasses_library_access() {
             return Ok(self.database.list_enabled_media_library_ids().await?);
         }
         let Some(user_id) = principal.user_id else {
@@ -354,8 +365,8 @@ impl MediaAccessService {
 
     /// Resolves accessible library ids for several users with one bounded batch.
     ///
-    /// Administrators see every enabled media library, exactly like [`Self::accessible_library_ids`];
-    /// the remaining users are resolved in one batched query.
+    /// Every user account (including administrators) follows its stored `library_access_mode` and
+    /// `user_library_access` rows, matching [`Self::accessible_library_ids`].
     pub async fn accessible_library_ids_for_users(
         &self,
         users: &[(String, bool)],
@@ -363,34 +374,18 @@ impl MediaAccessService {
         if users.is_empty() {
             return Ok(std::collections::HashMap::new());
         }
-        let admin_ids = users
+        let user_ids = users
             .iter()
-            .filter(|(_, is_admin)| *is_admin)
             .map(|(user_id, _)| user_id.clone())
             .collect::<Vec<_>>();
-        let member_ids = users
-            .iter()
-            .filter(|(_, is_admin)| !*is_admin)
-            .map(|(user_id, _)| user_id.clone())
-            .collect::<Vec<_>>();
+        let resolved = self
+            .database
+            .list_accessible_library_ids_for_users(&user_ids)
+            .await?;
         let mut accessible = std::collections::HashMap::with_capacity(users.len());
-        if !admin_ids.is_empty() {
-            let enabled_library_ids = self.database.list_enabled_media_library_ids().await?;
-            for user_id in admin_ids {
-                accessible.insert(user_id, enabled_library_ids.clone());
-            }
-        }
-        if !member_ids.is_empty() {
-            let member_accessible = self
-                .database
-                .list_accessible_library_ids_for_users(&member_ids)
-                .await?;
-            for user_id in member_ids {
-                accessible.insert(
-                    user_id.clone(),
-                    member_accessible.get(&user_id).cloned().unwrap_or_default(),
-                );
-            }
+        for user_id in user_ids {
+            let library_ids = resolved.get(&user_id).cloned().unwrap_or_default();
+            accessible.insert(user_id, library_ids);
         }
         Ok(accessible)
     }
@@ -407,7 +402,7 @@ impl MediaAccessService {
                 item_id,
                 source_id,
                 &principal.user_id_string(),
-                principal.is_admin,
+                principal.bypasses_library_access(),
             )
             .await?
         else {
@@ -978,14 +973,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn administrators_and_collection_items_stay_uncached()
+    async fn server_admins_and_collection_items_stay_uncached()
     -> Result<(), Box<dyn std::error::Error>> {
         let fixture = playback_cache_fixture().await?;
-        let admin = AccessPrincipal::new(fixture.principal.user_id.expect("viewer id"), true);
+        let server_admin = AccessPrincipal::server_admin(None);
         assert!(
             fixture
                 .access
-                .can_view_item_in_library_cached(admin, "cached-movie", Some(&fixture.library_id))
+                .can_view_item_in_library_cached(
+                    server_admin,
+                    "cached-movie",
+                    Some(&fixture.library_id)
+                )
                 .await?
         );
         assert!(
@@ -1001,8 +1000,209 @@ mod tests {
         assert_eq!(
             fixture.access.cached_playback_access_entries(),
             0,
-            "administrators and the global collection library never need a cache entry"
+            "unscoped server admins and the global collection library never need a cache entry"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn user_scoped_admin_honors_library_access_scope()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let database = Database::connect(&Config {
+            http_addr: "127.0.0.1:8097".parse()?,
+            config_dir: directory.path().join("config"),
+        })
+        .await?;
+        let admin = UserStore::new(database.clone())?
+            .create_user("scoped-admin", "Scoped Admin", "test password", true)
+            .await?;
+        let libraries = LibraryService::new(database.clone());
+        let library_a = libraries
+            .create_library("Scoped A", LibraryKind::Movie, false)
+            .await?;
+        let library_b = libraries
+            .create_library("Scoped B", LibraryKind::Movie, false)
+            .await?;
+        let lib_a_id = library_a.id.to_string();
+        let lib_b_id = library_b.id.to_string();
+        for (item_id, root_id, entry_id, source_id, library_id) in [
+            (
+                "scoped-item-a",
+                "scoped-root-a",
+                "scoped-entry-a",
+                "scoped-source-a",
+                &lib_a_id,
+            ),
+            (
+                "scoped-item-b",
+                "scoped-root-b",
+                "scoped-entry-b",
+                "scoped-source-b",
+                &lib_b_id,
+            ),
+        ] {
+            sqlx::query(
+                "INSERT INTO library_roots (
+                     id, library_id, canonical_path, display_path, is_available, is_writable
+                 ) VALUES (?, ?, ?, ?, 1, 1)",
+            )
+            .bind(root_id)
+            .bind(library_id)
+            .bind(format!("/media/{root_id}"))
+            .bind(format!("/media/{root_id}"))
+            .execute(database.pool())
+            .await?;
+            sqlx::query(
+                "INSERT INTO filesystem_entries (
+                     id, library_root_id, relative_path, entry_kind, size, modified_at,
+                     last_seen_generation, is_missing
+                 ) VALUES (?, ?, ?, 'FILE', 100, 1, 'gen', 0)",
+            )
+            .bind(entry_id)
+            .bind(root_id)
+            .bind(format!("{item_id}.mp4"))
+            .execute(database.pool())
+            .await?;
+            sqlx::query(
+                "INSERT INTO media_items (
+                     id, library_id, item_type, title, sort_title,
+                     identification_status, has_available_source
+                 ) VALUES (?, ?, 'MOVIE', ?, ?, 'LOCAL_CONFIRMED', 1)",
+            )
+            .bind(item_id)
+            .bind(library_id)
+            .bind(item_id)
+            .bind(item_id)
+            .execute(database.pool())
+            .await?;
+            sqlx::query(
+                "INSERT INTO media_sources (
+                     id, item_id, source_kind, filesystem_entry_id, container, is_default, probe_status
+                 ) VALUES (?, ?, 'LOCAL_FILE', ?, 'mp4', 1, 'READY')",
+            )
+            .bind(source_id)
+            .bind(item_id)
+            .bind(entry_id)
+            .execute(database.pool())
+            .await?;
+        }
+        let service = MediaAccessService::new(database.clone());
+        let admin_id = admin.id.to_string();
+        let admin_principal = AccessPrincipal::new(admin.id, true);
+        let server_admin = AccessPrincipal::server_admin(None);
+
+        // Default admin mode is ALL: both libraries and items are visible.
+        assert_eq!(
+            service.accessible_library_ids(admin_principal).await?.len(),
+            2
+        );
+        assert!(service.can_view_library(admin_principal, &lib_b_id).await?);
+        assert!(
+            service
+                .can_view_item_in_library_cached(admin_principal, "scoped-item-b", Some(&lib_b_id))
+                .await?
+        );
+        assert!(
+            service
+                .authorized_playback_source(
+                    admin_principal,
+                    "scoped-item-b",
+                    Some("scoped-source-b"),
+                )
+                .await?
+                .is_some()
+        );
+
+        // Restrict the admin account to SELECTED (only library A).
+        database
+            .replace_user_library_access_mode(
+                &admin_id,
+                "SELECTED",
+                std::slice::from_ref(&lib_a_id),
+            )
+            .await?;
+        assert_eq!(
+            service.accessible_library_ids(admin_principal).await?,
+            vec![lib_a_id.clone()]
+        );
+        assert!(service.can_view_library(admin_principal, &lib_a_id).await?);
+        assert!(!service.can_view_library(admin_principal, &lib_b_id).await?);
+        assert!(
+            service
+                .can_view_item(admin_principal, "scoped-item-a")
+                .await?
+        );
+        assert!(
+            !service
+                .can_view_item(admin_principal, "scoped-item-b")
+                .await?
+        );
+        assert!(
+            !service
+                .can_view_item_in_library_cached(admin_principal, "scoped-item-b", Some(&lib_b_id))
+                .await?,
+            "cached playback access must invalidate immediately for restricted admins"
+        );
+        assert!(
+            service
+                .authorized_playback_source(
+                    admin_principal,
+                    "scoped-item-a",
+                    Some("scoped-source-a"),
+                )
+                .await?
+                .is_some()
+        );
+        assert!(
+            service
+                .authorized_playback_source(
+                    admin_principal,
+                    "scoped-item-b",
+                    Some("scoped-source-b"),
+                )
+                .await?
+                .is_none()
+        );
+
+        // Restrict the admin account to NONE.
+        database
+            .replace_user_library_access_mode(&admin_id, "NONE", &[])
+            .await?;
+        assert!(
+            service
+                .accessible_library_ids(admin_principal)
+                .await?
+                .is_empty()
+        );
+        assert!(!service.can_view_library(admin_principal, &lib_a_id).await?);
+        assert!(
+            !service
+                .can_view_item(admin_principal, "scoped-item-a")
+                .await?
+        );
+        assert!(
+            service
+                .authorized_playback_source(
+                    admin_principal,
+                    "scoped-item-a",
+                    Some("scoped-source-a"),
+                )
+                .await?
+                .is_none()
+        );
+
+        // Unscoped server admin (management / internal contexts) still sees every library.
+        assert_eq!(service.accessible_library_ids(server_admin).await?.len(), 2);
+        assert!(service.can_view_library(server_admin, &lib_b_id).await?);
+        assert!(
+            service
+                .authorized_playback_source(server_admin, "scoped-item-b", Some("scoped-source-b"))
+                .await?
+                .is_some()
+        );
+
+        database.close().await;
         Ok(())
     }
 
@@ -1019,6 +1219,22 @@ mod tests {
         let admin = users
             .create_user("batch-scope-admin", "Admin", "test password", true)
             .await?;
+        let restricted_admin = users
+            .create_user(
+                "batch-scope-restricted-admin",
+                "Restricted Admin",
+                "test password",
+                true,
+            )
+            .await?;
+        let none_admin = users
+            .create_user(
+                "batch-scope-none-admin",
+                "None Admin",
+                "test password",
+                true,
+            )
+            .await?;
         let all_user = users
             .create_user("batch-scope-all", "All", "test password", false)
             .await?;
@@ -1033,6 +1249,16 @@ mod tests {
             .create_library("Batch scope B", LibraryKind::Movie, false)
             .await?;
         database
+            .replace_user_library_access_mode(
+                &restricted_admin.id.to_string(),
+                "SELECTED",
+                &[library_b.id.to_string()],
+            )
+            .await?;
+        database
+            .replace_user_library_access_mode(&none_admin.id.to_string(), "NONE", &[])
+            .await?;
+        database
             .set_user_library_access(
                 &selected_user.id.to_string(),
                 &library_b.id.to_string(),
@@ -1042,6 +1268,8 @@ mod tests {
         let service = MediaAccessService::new(database.clone());
         let requests = vec![
             (admin.id.to_string(), true),
+            (restricted_admin.id.to_string(), true),
+            (none_admin.id.to_string(), true),
             (all_user.id.to_string(), false),
             (selected_user.id.to_string(), false),
         ];
@@ -1062,7 +1290,17 @@ mod tests {
         assert_eq!(
             batched.get(&admin.id.to_string()).map(Vec::len),
             Some(2),
-            "administrators see every enabled media library"
+            "ALL administrators see every enabled media library"
+        );
+        assert_eq!(
+            batched.get(&restricted_admin.id.to_string()).map(Vec::len),
+            Some(1),
+            "SELECTED administrators see only their granted libraries"
+        );
+        assert_eq!(
+            batched.get(&none_admin.id.to_string()).map(Vec::len),
+            Some(0),
+            "NONE administrators see no media libraries"
         );
         assert_eq!(
             batched.get(&selected_user.id.to_string()).map(Vec::len),

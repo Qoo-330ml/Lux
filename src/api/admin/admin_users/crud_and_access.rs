@@ -489,9 +489,13 @@ pub(crate) async fn admin_create_user(
     State(state): State<ReadyAppState>,
     Json(request): Json<CreateUserRequest>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let permissions = crate::application::settings::read_new_user_permissions(state.database())
+    let mut permissions = crate::application::settings::read_new_user_permissions(state.database())
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    if request.is_admin {
+        permissions.library_access_mode = "ALL".to_owned();
+        permissions.library_ids.clear();
+    }
     let user = state
         .user_store()
         .create_user_with_email_and_permission_snapshot(

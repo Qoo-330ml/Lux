@@ -1283,11 +1283,12 @@ impl Database {
         item_id: &str,
         source_id: Option<&str>,
         user_id: &str,
-        is_admin: bool,
+        bypass_library_access: bool,
     ) -> Result<Option<StoredPlaybackSource>, StorageError> {
-        // Administrators bypass per-user modes; other principals use the stored explicit mode.
-        let sql = authorized_playback_source_sql(is_admin, source_id.is_some());
-        let row = match (is_admin, source_id) {
+        // Unscoped server-admin principals bypass per-user modes; user-scoped principals
+        // (including administrators) use the stored explicit library access mode.
+        let sql = authorized_playback_source_sql(bypass_library_access, source_id.is_some());
+        let row = match (bypass_library_access, source_id) {
             (true, None) => {
                 self.query_as::<PlaybackSourceRow>(sql)
                     .bind(item_id)

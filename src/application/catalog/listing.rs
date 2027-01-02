@@ -101,7 +101,7 @@ impl CatalogService {
             .database
             .count_visible_global_collections_with_restrictions(
                 &principal.user_id_string(),
-                principal.is_admin,
+                principal.bypasses_library_access(),
                 None,
                 content_restrictions,
             )
@@ -130,7 +130,7 @@ impl CatalogService {
             self.database
                 .list_recent_global_collection_cards_page_with_restrictions(
                     &principal.user_id_string(),
-                    principal.is_admin,
+                    principal.bypasses_library_access(),
                     offset,
                     limit,
                     content_restrictions.as_ref(),
@@ -140,7 +140,7 @@ impl CatalogService {
             self.database
                 .list_global_collection_cards_page_with_restrictions(
                     &principal.user_id_string(),
-                    principal.is_admin,
+                    principal.bypasses_library_access(),
                     offset,
                     limit,
                     content_restrictions.as_ref(),
@@ -209,7 +209,7 @@ impl CatalogService {
             .list_global_collection_member_ids_page_with_restrictions(
                 collection_item_id,
                 &principal.user_id_string(),
-                principal.is_admin,
+                principal.bypasses_library_access(),
                 0,
                 1,
                 content_restrictions.as_ref(),
@@ -258,7 +258,7 @@ impl CatalogService {
             .list_global_collection_member_ids_page_with_restrictions(
                 collection_item_id,
                 &principal.user_id_string(),
-                principal.is_admin,
+                principal.bypasses_library_access(),
                 offset,
                 limit,
                 content_restrictions.as_ref(),
@@ -373,7 +373,7 @@ impl CatalogService {
             .set_global_collection_source_preference_with_restrictions(
                 crate::storage::GlobalCollectionSourcePreference {
                     user_id: &principal.user_id_string(),
-                    is_admin: principal.is_admin,
+                    is_admin: principal.bypasses_library_access(),
                     collection_item_id,
                     work_item_id,
                     source_item_id,
@@ -400,7 +400,7 @@ impl CatalogService {
             .list_global_collection_sources_for_works_with_restrictions(
                 work_item_ids,
                 &principal.user_id_string(),
-                principal.is_admin,
+                principal.bypasses_library_access(),
                 content_restrictions,
             )
             .await?;
@@ -479,7 +479,7 @@ impl CatalogService {
             self.database
                 .count_visible_global_collections_with_restrictions(
                     &principal_user_id,
-                    principal.is_admin,
+                    principal.bypasses_library_access(),
                     is_favorite,
                     content_restrictions.as_ref(),
                 ),

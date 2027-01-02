@@ -25,8 +25,8 @@ impl Database {
 
     /// Resolves the accessible media libraries of several users in one bounded batch.
     ///
-    /// Mirrors [`Self::list_accessible_library_ids`] per user but reads the whole page at once.
-    /// Administrators are resolved by the caller, which knows the administrator flag.
+    /// Mirrors [`Self::list_accessible_library_ids`] per user (including administrators) in one
+    /// query per chunk.
     pub(crate) async fn list_accessible_library_ids_for_users(
         &self,
         user_ids: &[String],

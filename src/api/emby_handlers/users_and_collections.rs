@@ -221,11 +221,15 @@ pub(in super::super) async fn emby_query_users(
         let mut order_requests = Vec::with_capacity(users.len());
         for (user, user_id) in users.iter().zip(&user_ids) {
             let snapshot = snapshots.get(user_id);
+            let effective_restrictions = (!user.is_admin)
+                .then(|| snapshot.and_then(|snapshot| snapshot.restrictions.as_ref()))
+                .flatten();
             let accessible = accessible_libraries
                 .get(user_id)
                 .cloned()
                 .unwrap_or_default();
-            let visibility_key = global_collection_visibility_key(user, user_id, snapshot);
+            let visibility_key =
+                global_collection_visibility_key(user_id, snapshot, effective_restrictions);
             let order_scope =
                 if let Some(&collection_count) = collection_counts.get(&visibility_key) {
                     let mut order_scope = accessible;
@@ -240,7 +244,7 @@ pub(in super::super) async fn emby_query_users(
                             &state,
                             principal,
                             accessible,
-                            snapshot.and_then(|snapshot| snapshot.restrictions.as_ref()),
+                            effective_restrictions,
                         )
                         .await
                     else {
@@ -313,32 +317,26 @@ struct GlobalCollectionVisibilityKey<'a> {
 }
 
 fn global_collection_visibility_key<'a>(
-    user: &UserRecord,
     user_id: &'a str,
     snapshot: Option<&'a crate::storage::UserAccessSnapshot>,
+    effective_restrictions: Option<&'a crate::storage::UserContentRestrictions>,
 ) -> GlobalCollectionVisibilityKey<'a> {
-    let access_scope = if user.is_admin {
-        GlobalCollectionAccessScope::AllLibraries
-    } else {
-        match snapshot {
-            Some(snapshot) if snapshot.library_access_mode == "ALL" => {
-                GlobalCollectionAccessScope::AllLibraries
-            }
-            Some(snapshot) if snapshot.library_access_mode == "SELECTED" => {
-                GlobalCollectionAccessScope::SelectedLibraries(&snapshot.library_ids)
-            }
-            _ => GlobalCollectionAccessScope::User(user_id),
+    let access_scope = match snapshot {
+        Some(snapshot) if snapshot.library_access_mode == "ALL" => {
+            GlobalCollectionAccessScope::AllLibraries
         }
+        Some(snapshot) if snapshot.library_access_mode == "SELECTED" => {
+            GlobalCollectionAccessScope::SelectedLibraries(&snapshot.library_ids)
+        }
+        _ => GlobalCollectionAccessScope::User(user_id),
     };
-    let restrictions = snapshot
-        .and_then(|snapshot| snapshot.restrictions.as_ref())
-        .map(|restrictions| ContentRestrictionKey {
-            rating_system: restrictions.rating_system.as_str(),
-            maximum_rating: restrictions.maximum_rating.as_deref(),
-            allow_unrated: restrictions.allow_unrated,
-            allowed_tags: restrictions.allowed_tags.as_slice(),
-            blocked_tags: restrictions.blocked_tags.as_slice(),
-        });
+    let restrictions = effective_restrictions.map(|restrictions| ContentRestrictionKey {
+        rating_system: restrictions.rating_system.as_str(),
+        maximum_rating: restrictions.maximum_rating.as_deref(),
+        allow_unrated: restrictions.allow_unrated,
+        allowed_tags: restrictions.allowed_tags.as_slice(),
+        blocked_tags: restrictions.blocked_tags.as_slice(),
+    });
     GlobalCollectionVisibilityKey {
         access_scope,
         restrictions,
@@ -628,16 +626,21 @@ pub(in super::super) async fn emby_create_user(
             .user_copy_options
             .as_deref()
             .is_some_and(|options| has_emby_copy_option(options, "UserConfiguration"));
-    let default_permissions =
+    let mut default_permissions =
         match crate::application::settings::read_new_user_permissions(database).await {
             Ok(permissions) => permissions,
             Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
         };
+    let is_admin = copy_policy && source.as_ref().is_some_and(|user| user.is_admin);
+    if is_admin {
+        default_permissions.library_access_mode = "ALL".to_owned();
+        default_permissions.library_ids.clear();
+    }
     let mut created = match users
         .create_user_without_password_with_permission_snapshot(
             name,
             name,
-            copy_policy && source.as_ref().is_some_and(|user| user.is_admin),
+            is_admin,
             default_permissions.stored_snapshot(),
         )
         .await

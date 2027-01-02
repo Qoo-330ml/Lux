@@ -8503,3 +8503,362 @@ async fn login_rejects_oversized_bodies_before_authentication()
     server.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn admin_library_access_scope_applies_to_clients_while_management_keeps_full_access()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = tempfile::tempdir()?;
+    let config = Config {
+        http_addr: "127.0.0.1:8097".parse()?,
+        config_dir: temp_dir.path().join("config"),
+    };
+    let database = Database::connect(&config).await?;
+    let setup = SetupService::new(database.clone())?;
+    let admin = setup
+        .complete("Admin", "Administrator", "admin password")
+        .await?;
+    let admin_id = admin.id.to_string();
+
+    let libraries = LibraryService::new(database.clone());
+    let lib_a = libraries
+        .create_library("Visible Movies", LibraryKind::Movie, false)
+        .await?;
+    let lib_b = libraries
+        .create_library("Hidden Movies", LibraryKind::Movie, false)
+        .await?;
+    let lib_a_id = lib_a.id.to_string();
+    let lib_b_id = lib_b.id.to_string();
+    for (item_id, library_id, title) in [
+        ("admin-scope-movie-a", &lib_a_id, "Alpha Visible Movie"),
+        ("admin-scope-movie-b", &lib_b_id, "Beta Hidden Movie"),
+    ] {
+        sqlx::query(
+            "INSERT INTO media_items (
+                 id, library_id, item_type, title, sort_title,
+                 identification_status, has_available_source
+             ) VALUES (?, ?, 'MOVIE', ?, ?, 'LOCAL_CONFIRMED', 1)",
+        )
+        .bind(item_id)
+        .bind(library_id)
+        .bind(title)
+        .bind(title)
+        .execute(database.pool())
+        .await?;
+    }
+
+    let app = app_with_state(AppState::ready(
+        config,
+        database.clone(),
+        setup,
+        WebAuthService::new(database.clone())?,
+        EmbyAuthService::new(database.clone())?,
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let base_url = format!("http://{address}");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("test client");
+
+    let login = client
+        .post(format!("{base_url}/api/v1/auth/login"))
+        .json(&json!({ "username": "admin", "password": "admin password" }))
+        .send()
+        .await?;
+    assert_eq!(login.status(), reqwest::StatusCode::OK);
+    let cookie = login
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .filter_map(|value| value.split(';').next())
+        .collect::<Vec<_>>()
+        .join("; ");
+    let csrf = login.json::<Value>().await?["csrfToken"]
+        .as_str()
+        .ok_or("missing csrf token")?
+        .to_owned();
+
+    // Newly created admin defaults to ALL even though new_user_permissions defaults to NONE.
+    let created_admin = client
+        .post(format!("{base_url}/api/v1/admin/users"))
+        .header(COOKIE, &cookie)
+        .header("x-csrf-token", &csrf)
+        .json(&json!({
+            "username": "second-admin",
+            "displayName": "Second Admin",
+            "password": "second password",
+            "isAdmin": true
+        }))
+        .send()
+        .await?;
+    assert_eq!(created_admin.status(), reqwest::StatusCode::CREATED);
+    let second_admin_id = created_admin.json::<Value>().await?["user"]["id"]
+        .as_str()
+        .ok_or("missing second admin id")?
+        .to_owned();
+    let second_admin_access = client
+        .get(format!(
+            "{base_url}/api/v1/admin/users/{second_admin_id}/libraries"
+        ))
+        .header(COOKIE, &cookie)
+        .send()
+        .await?;
+    assert_eq!(second_admin_access.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        second_admin_access.json::<Value>().await?["libraryAccessMode"],
+        "ALL"
+    );
+
+    // Restrict the primary admin account to only Visible Movies (SELECTED).
+    let set_selected = client
+        .put(format!(
+            "{base_url}/api/v1/admin/users/{admin_id}/libraries"
+        ))
+        .header(COOKIE, &cookie)
+        .header("x-csrf-token", &csrf)
+        .json(&json!({
+            "libraryAccessMode": "SELECTED",
+            "libraryIds": [&lib_a_id]
+        }))
+        .send()
+        .await?;
+    assert_eq!(set_selected.status(), reqwest::StatusCode::OK);
+
+    // Web client endpoints only show Visible Movies.
+    let web_libraries = client
+        .get(format!("{base_url}/api/v1/libraries"))
+        .header(COOKIE, &cookie)
+        .send()
+        .await?;
+    assert_eq!(web_libraries.status(), reqwest::StatusCode::OK);
+    let web_library_ids = web_libraries.json::<Value>().await?["libraries"]
+        .as_array()
+        .ok_or("missing libraries array")?
+        .iter()
+        .filter_map(|entry| entry["id"].as_str().map(str::to_owned))
+        .collect::<Vec<_>>();
+    assert_eq!(web_library_ids, vec![lib_a_id.clone()]);
+
+    let web_home = client
+        .get(format!("{base_url}/api/v1/home"))
+        .header(COOKIE, &cookie)
+        .send()
+        .await?;
+    assert_eq!(web_home.status(), reqwest::StatusCode::OK);
+    let home_library_ids = web_home.json::<Value>().await?["libraries"]
+        .as_array()
+        .ok_or("missing home libraries")?
+        .iter()
+        .filter_map(|entry| entry["id"].as_str().map(str::to_owned))
+        .collect::<Vec<_>>();
+    assert_eq!(home_library_ids, vec![lib_a_id.clone()]);
+
+    let web_search = client
+        .get(format!("{base_url}/api/v1/search?q=Movie"))
+        .header(COOKIE, &cookie)
+        .send()
+        .await?;
+    assert_eq!(web_search.status(), reqwest::StatusCode::OK);
+    let search_ids = web_search.json::<Value>().await?["items"]
+        .as_array()
+        .ok_or("missing search items")?
+        .iter()
+        .filter_map(|entry| entry["id"].as_str().map(str::to_owned))
+        .collect::<Vec<_>>();
+    assert_eq!(search_ids, vec!["admin-scope-movie-a".to_owned()]);
+
+    let allowed_item = client
+        .get(format!("{base_url}/api/v1/items/admin-scope-movie-a"))
+        .header(COOKIE, &cookie)
+        .send()
+        .await?;
+    assert_eq!(allowed_item.status(), reqwest::StatusCode::OK);
+
+    let hidden_item = client
+        .get(format!("{base_url}/api/v1/items/admin-scope-movie-b"))
+        .header(COOKIE, &cookie)
+        .send()
+        .await?;
+    assert_eq!(hidden_item.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // Admin management API still lists every server library.
+    let admin_libraries = client
+        .get(format!("{base_url}/api/v1/admin/libraries"))
+        .header(COOKIE, &cookie)
+        .send()
+        .await?;
+    assert_eq!(admin_libraries.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        admin_libraries.json::<Value>().await?["libraries"]
+            .as_array()
+            .map(Vec::len),
+        Some(2)
+    );
+
+    // Emby client login and catalog endpoints respect the admin's SELECTED scope.
+    let emby_login = client
+        .post(format!("{base_url}/Users/AuthenticateByName"))
+        .header(
+            reqwest::header::AUTHORIZATION,
+            r#"Emby Client="TestClient", Device="TestDevice", DeviceId="admin-scope-dev", Version="1.0""#,
+        )
+        .json(&json!({ "Username": "admin", "Pw": "admin password" }))
+        .send()
+        .await?;
+    assert_eq!(emby_login.status(), reqwest::StatusCode::OK);
+    let emby_login_body = emby_login.json::<Value>().await?;
+    let emby_token = emby_login_body["AccessToken"]
+        .as_str()
+        .ok_or("missing emby token")?
+        .to_owned();
+    assert_eq!(emby_login_body["User"]["Policy"]["EnableAllFolders"], false);
+    assert_eq!(
+        emby_login_body["User"]["Policy"]["EnabledFolders"]
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+
+    let emby_views = client
+        .get(format!("{base_url}/Users/{admin_id}/Views"))
+        .header("X-Emby-Token", &emby_token)
+        .send()
+        .await?;
+    assert_eq!(emby_views.status(), reqwest::StatusCode::OK);
+    let emby_view_names = emby_views.json::<Value>().await?["Items"]
+        .as_array()
+        .ok_or("missing emby views")?
+        .iter()
+        .filter_map(|entry| entry["Name"].as_str().map(str::to_owned))
+        .collect::<Vec<_>>();
+    assert_eq!(emby_view_names, vec!["Visible Movies".to_owned()]);
+
+    let emby_items = client
+        .get(format!(
+            "{base_url}/Users/{admin_id}/Items?Recursive=true&IncludeItemTypes=Movie"
+        ))
+        .header("X-Emby-Token", &emby_token)
+        .send()
+        .await?;
+    assert_eq!(emby_items.status(), reqwest::StatusCode::OK);
+    let emby_item_names = emby_items.json::<Value>().await?["Items"]
+        .as_array()
+        .ok_or("missing emby items")?
+        .iter()
+        .filter_map(|entry| entry["Name"].as_str().map(str::to_owned))
+        .collect::<Vec<_>>();
+    assert_eq!(emby_item_names, vec!["Alpha Visible Movie".to_owned()]);
+
+    let emby_counts = client
+        .get(format!("{base_url}/Items/Counts?UserId={admin_id}"))
+        .header("X-Emby-Token", &emby_token)
+        .send()
+        .await?;
+    assert_eq!(emby_counts.status(), reqwest::StatusCode::OK);
+    assert_eq!(emby_counts.json::<Value>().await?["MovieCount"], 1);
+
+    // Emby server-management endpoints still return all libraries.
+    let virtual_folders = client
+        .get(format!("{base_url}/Library/VirtualFolders"))
+        .header("X-Emby-Token", &emby_token)
+        .send()
+        .await?;
+    assert_eq!(virtual_folders.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        virtual_folders
+            .json::<Value>()
+            .await?
+            .as_array()
+            .map(Vec::len),
+        Some(2)
+    );
+
+    let selectable_folders = client
+        .get(format!("{base_url}/Library/SelectableMediaFolders"))
+        .header("X-Emby-Token", &emby_token)
+        .send()
+        .await?;
+    assert_eq!(selectable_folders.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        selectable_folders
+            .json::<Value>()
+            .await?
+            .as_array()
+            .map(Vec::len),
+        Some(2)
+    );
+
+    // Restrict the admin account to NONE and verify Emby Policy + views + management endpoints.
+    let set_none = client
+        .put(format!(
+            "{base_url}/api/v1/admin/users/{admin_id}/libraries"
+        ))
+        .header(COOKIE, &cookie)
+        .header("x-csrf-token", &csrf)
+        .json(&json!({ "libraryAccessMode": "NONE" }))
+        .send()
+        .await?;
+    assert_eq!(set_none.status(), reqwest::StatusCode::OK);
+
+    let web_libraries_none = client
+        .get(format!("{base_url}/api/v1/libraries"))
+        .header(COOKIE, &cookie)
+        .send()
+        .await?;
+    assert_eq!(web_libraries_none.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        web_libraries_none.json::<Value>().await?["libraries"]
+            .as_array()
+            .map(Vec::len),
+        Some(0)
+    );
+
+    let emby_user_none = client
+        .get(format!("{base_url}/Users/{admin_id}"))
+        .header("X-Emby-Token", &emby_token)
+        .send()
+        .await?;
+    assert_eq!(emby_user_none.status(), reqwest::StatusCode::OK);
+    let emby_user_none_body = emby_user_none.json::<Value>().await?;
+    assert_eq!(emby_user_none_body["Policy"]["EnableAllFolders"], false);
+    assert_eq!(
+        emby_user_none_body["Policy"]["EnabledFolders"]
+            .as_array()
+            .map(Vec::len),
+        Some(0)
+    );
+
+    let emby_views_none = client
+        .get(format!("{base_url}/Users/{admin_id}/Views"))
+        .header("X-Emby-Token", &emby_token)
+        .send()
+        .await?;
+    assert_eq!(emby_views_none.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        emby_views_none.json::<Value>().await?["Items"]
+            .as_array()
+            .map(Vec::len),
+        Some(0)
+    );
+
+    let virtual_folders_none = client
+        .get(format!("{base_url}/Library/VirtualFolders"))
+        .header("X-Emby-Token", &emby_token)
+        .send()
+        .await?;
+    assert_eq!(virtual_folders_none.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        virtual_folders_none
+            .json::<Value>()
+            .await?
+            .as_array()
+            .map(Vec::len),
+        Some(2)
+    );
+
+    server.abort();
+    Ok(())
+}

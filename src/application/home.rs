@@ -1087,7 +1087,7 @@ mod tests {
         );
         // The administrator principal reads no content restrictions, so a cache hit performs no
         // query at all: every rail comes from the cached snapshot.
-        let principal = AccessPrincipal::new(UserId::new(), true);
+        let principal = AccessPrincipal::server_admin(None);
 
         let first = home
             .snapshot(principal, Vec::new())

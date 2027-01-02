@@ -922,11 +922,23 @@ mod tests {
             .list_global_collection_cards(admin_principal, 0, 10)
             .await?;
         assert_eq!(admin_page.total, 2);
-        assert_eq!(admin_page.cards[0].member_count, 3);
+        assert_eq!(
+            admin_page.cards[0].member_count, 2,
+            "a user-scoped admin bypasses content restrictions but still honors library ACL"
+        );
         let admin_counts = catalog
             .count_item_types(admin_principal, &user.id.to_string(), None)
             .await?;
         assert_eq!(admin_counts.box_set_count, 2);
+
+        let server_admin_page = catalog
+            .list_global_collection_cards(AccessPrincipal::server_admin(None), 0, 10)
+            .await?;
+        assert_eq!(server_admin_page.total, 2);
+        assert_eq!(
+            server_admin_page.cards[0].member_count, 3,
+            "an unscoped server admin sees members across every enabled library"
+        );
 
         let unrestricted_user = UserStore::new(database.clone())?
             .create_user(
@@ -3622,10 +3634,20 @@ mod tests {
             catalog.list_tags(admin_principal, None, &[], 0, 10).await?;
         assert_eq!(
             tag_names(&admin_tags),
-            ["Elsewhere", "Gore", "Space"],
-            "an admin sees every enabled library and ignores content restrictions"
+            ["Gore", "Space"],
+            "a user-scoped admin ignores content restrictions while still honoring library ACL"
         );
-        assert_eq!(admin_total, 3);
+        assert_eq!(admin_total, 2);
+
+        let (server_admin_tags, server_admin_total) = catalog
+            .list_tags(AccessPrincipal::server_admin(None), None, &[], 0, 10)
+            .await?;
+        assert_eq!(
+            tag_names(&server_admin_tags),
+            ["Elsewhere", "Gore", "Space"],
+            "an unscoped server admin sees every enabled library and ignores content restrictions"
+        );
+        assert_eq!(server_admin_total, 3);
         Ok(())
     }
 
