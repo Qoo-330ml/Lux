@@ -19,10 +19,13 @@ use crate::{
         danmaku::{DanmakuWriteError, danmaku_sidecar_path, fingerprint, validate_danmaku_xml},
         fs_atomic::{AtomicWriteError, AtomicWriteOptions, write_file_atomically},
         plugin_protocol::{
-            ALLOWED_SUBTITLE_FORMATS, HOST_ITEM_GET_METHOD, HOST_ITEM_LIST_METHOD,
-            HOST_ITEM_UPSERT_CHAPTERS_METHOD, HOST_ITEM_UPSERT_RATINGS_METHOD,
-            HOST_KV_DELETE_METHOD, HOST_KV_GET_METHOD, HOST_KV_LIST_METHOD, HOST_KV_SET_METHOD,
-            HOST_LIBRARY_LIST_METHOD, HOST_METADATA_SEARCH_METHOD, HOST_NOTIFICATIONS_SEND_METHOD,
+            ALLOWED_SUBTITLE_FORMATS, HOST_HEXPOOL_PROBE_BATCH_LOOKUP_METHOD,
+            HOST_HEXPOOL_PROBE_LOOKUP_METHOD, HOST_HEXPOOL_PROBE_STATS_METHOD,
+            HOST_HEXPOOL_PROBE_STATUS_METHOD, HOST_HEXPOOL_PROBE_SUBMIT_METHOD,
+            HOST_ITEM_GET_METHOD, HOST_ITEM_LIST_METHOD, HOST_ITEM_UPSERT_CHAPTERS_METHOD,
+            HOST_ITEM_UPSERT_RATINGS_METHOD, HOST_KV_DELETE_METHOD, HOST_KV_GET_METHOD,
+            HOST_KV_LIST_METHOD, HOST_KV_SET_METHOD, HOST_LIBRARY_LIST_METHOD,
+            HOST_METADATA_SEARCH_METHOD, HOST_NOTIFICATIONS_SEND_METHOD,
             HOST_ORGANIZER_GET_NAMING_CONFIG_METHOD, HOST_P115_CLEAN_RECYCLE_BIN_METHOD,
             HOST_P115_CREATE_DIR_METHOD, HOST_P115_DELETE_FILES_METHOD,
             HOST_P115_GET_ACCOUNT_PROFILE_METHOD, HOST_P115_LIST_ACCOUNTS_METHOD,
@@ -38,7 +41,12 @@ use crate::{
             HOST_TASK_REPORT_PROGRESS_METHOD, HOST_USERS_CREATE_METHOD, HOST_USERS_GET_METHOD,
             HOST_USERS_LIST_METHOD, HOST_USERS_RESOLVE_BY_USERNAME_METHOD,
             HOST_USERS_SET_BAN_STATE_METHOD, HOST_USERS_SET_EXPIRATION_METHOD,
-            HOST_USERS_SET_GROUP_METHOD, HostItemGetRequest, HostItemGetResult,
+            HOST_USERS_SET_GROUP_METHOD, HostHexPoolProbeBatchLookupEntry,
+            HostHexPoolProbeBatchLookupRequest, HostHexPoolProbeBatchLookupResult,
+            HostHexPoolProbeLookupRequest, HostHexPoolProbeLookupResult,
+            HostHexPoolProbeStatsResult, HostHexPoolProbeStatusResult,
+            HostHexPoolProbeSubmitDetail, HostHexPoolProbeSubmitRequest,
+            HostHexPoolProbeSubmitResult, HostItemGetRequest, HostItemGetResult,
             HostItemListRequest, HostItemListResult, HostItemSummary,
             HostItemUpsertChaptersRequest, HostItemUpsertChaptersResult,
             HostItemUpsertRatingsRequest, HostItemUpsertRatingsResult, HostKvDeleteRequest,
@@ -70,7 +78,7 @@ use crate::{
             HostUsersSetBanStateRequest, HostUsersSetExpirationRequest, HostUsersSetGroupRequest,
             MAX_PLUGIN_KV_KEY_CHARS, MAX_PLUGIN_KV_TOTAL_BYTES, MAX_PLUGIN_KV_VALUE_BYTES,
             MAX_PLUGIN_STRM_CONTENT_BYTES, MAX_PLUGIN_STRM_SCAN_PATHS, MAX_SUBTITLE_BYTES,
-            METADATA_SEARCH_CAPABILITY, PLUGIN_TYPE_METADATA, PluginRpcError,
+            METADATA_SEARCH_CAPABILITY, MediaProbeRpcResult, PLUGIN_TYPE_METADATA, PluginRpcError,
             parse_plugin_strm_target, required_host_api_permission,
         },
         plugin_runtime::{HostPermissionsFuture, HostRpcFuture, HostRpcHandler, PluginCatalog},
@@ -1083,6 +1091,7 @@ pub(crate) struct PluginHostApiHandler {
     notification_dispatcher: Arc<std::sync::RwLock<Option<Arc<dyn HostNotificationDispatcher>>>>,
     runtime_config_reader: Arc<std::sync::RwLock<Option<Arc<dyn HostRuntimeConfigReader>>>>,
     hexgate: Arc<std::sync::RwLock<Option<crate::application::hexgate::EmbeddedHexgateHandle>>>,
+    hexpool_http: Option<reqwest::Client>,
 }
 
 impl PluginHostApiHandler {
@@ -1092,6 +1101,12 @@ impl PluginHostApiHandler {
         task_tracker: Arc<PluginTaskTracker>,
         runtime_cache: Arc<RwLock<super::PluginRuntimeCache>>,
     ) -> Self {
+        let hexpool_http = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(2))
+            .timeout(std::time::Duration::from_secs(5))
+            .user_agent("lux-hexpool-probe-proxy/1")
+            .build()
+            .ok();
         Self {
             database,
             catalog,
@@ -1104,6 +1119,7 @@ impl PluginHostApiHandler {
             notification_dispatcher: Arc::new(std::sync::RwLock::new(None)),
             runtime_config_reader: Arc::new(std::sync::RwLock::new(None)),
             hexgate: Arc::new(std::sync::RwLock::new(None)),
+            hexpool_http,
         }
     }
 
@@ -1314,6 +1330,11 @@ impl PluginHostApiHandler {
             HOST_P115_RESOLVE_DOWNLOAD_URL_METHOD => self.p115_resolve_download_url(params).await,
             HOST_P115_DELETE_FILES_METHOD => self.p115_delete_files(params).await,
             HOST_P115_CLEAN_RECYCLE_BIN_METHOD => self.p115_clean_recycle_bin(params).await,
+            HOST_HEXPOOL_PROBE_STATUS_METHOD => self.hexpool_probe_status().await,
+            HOST_HEXPOOL_PROBE_STATS_METHOD => self.hexpool_probe_stats().await,
+            HOST_HEXPOOL_PROBE_LOOKUP_METHOD => self.hexpool_probe_lookup(params).await,
+            HOST_HEXPOOL_PROBE_BATCH_LOOKUP_METHOD => self.hexpool_probe_batch_lookup(params).await,
+            HOST_HEXPOOL_PROBE_SUBMIT_METHOD => self.hexpool_probe_submit(params).await,
             _ => Err(rpc_error(
                 "METHOD_NOT_FOUND",
                 format!("unknown host RPC method: {method}"),
@@ -2972,6 +2993,588 @@ impl PluginHostApiHandler {
             ok: true,
             cleaned_count: target_rids.len(),
         })
+    }
+
+    fn require_hexpool_http(&self) -> Result<&reqwest::Client, PluginRpcError> {
+        self.hexpool_http.as_ref().ok_or_else(|| {
+            rpc_error(
+                "HEXPOOL_UPSTREAM_ERROR",
+                "host HexPool HTTP client is unavailable",
+            )
+        })
+    }
+
+    fn resolve_hexpool_endpoint(&self) -> Result<HexPoolProbeEndpoint, PluginRpcError> {
+        let hexgate = self.require_hexgate()?;
+        let cfg = hexgate.state().config_snapshot();
+        let hp = &cfg.hexpool;
+        let status = build_hexpool_probe_status(hp);
+        if !status.configured || !status.can_lookup {
+            return Err(rpc_error(
+                "HEXPOOL_NOT_CONFIGURED",
+                "HexPool pool URL or node token is not configured or node access is revoked",
+            ));
+        }
+        let base_url = hp.pool_url.trim().trim_end_matches('/').to_owned();
+        let token = hp.node_token.trim().to_owned();
+        Ok(HexPoolProbeEndpoint {
+            base_url,
+            token,
+            status,
+        })
+    }
+
+    async fn hexpool_probe_status(&self) -> Result<Value, PluginRpcError> {
+        let hexgate = self.hexgate.read().ok().and_then(|guard| guard.clone());
+        let Some(hexgate) = hexgate else {
+            return to_result_value(HostHexPoolProbeStatusResult {
+                available: false,
+                configured: false,
+                pool_url_masked: None,
+                node_id: None,
+                node_name: None,
+                approval_status: None,
+                can_lookup: false,
+                can_submit: false,
+            });
+        };
+        let cfg = hexgate.state().config_snapshot();
+        to_result_value(build_hexpool_probe_status(&cfg.hexpool))
+    }
+
+    async fn hexpool_probe_stats(&self) -> Result<Value, PluginRpcError> {
+        let endpoint = self.resolve_hexpool_endpoint()?;
+        let result = self
+            .hexpool_probe_stats_at(&endpoint.base_url, &endpoint.token)
+            .await?;
+        to_result_value(result)
+    }
+
+    async fn hexpool_probe_stats_at(
+        &self,
+        base_url: &str,
+        token: &str,
+    ) -> Result<HostHexPoolProbeStatsResult, PluginRpcError> {
+        let client = self.require_hexpool_http()?;
+        let url = format!(
+            "{}/hexpool/v1/ffprobe/stats",
+            base_url.trim_end_matches('/')
+        );
+        let started = std::time::Instant::now();
+        let response = client
+            .get(url)
+            .bearer_auth(token)
+            .timeout(std::time::Duration::from_secs(3))
+            .send()
+            .await
+            .map_err(|_| {
+                rpc_error(
+                    "HEXPOOL_UPSTREAM_ERROR",
+                    "failed to query HexPool ffprobe stats",
+                )
+            })?;
+        let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let status = response.status();
+        if !status.is_success() {
+            return Err(map_hexpool_http_error(status));
+        }
+        let wire: HexPoolWireStatsResponse = response.json().await.map_err(|_| {
+            rpc_error(
+                "HEXPOOL_UPSTREAM_ERROR",
+                "invalid HexPool ffprobe stats response payload",
+            )
+        })?;
+        Ok(HostHexPoolProbeStatsResult {
+            total_entries: wire.total_entries,
+            verified_entries: wire.verified_entries,
+            total_hits: wire.total_hits,
+            unique_contributors: wire.unique_contributors,
+            updated_at: wire.updated_at,
+            latency_ms: Some(latency_ms),
+        })
+    }
+
+    async fn hexpool_probe_lookup(&self, params: Value) -> Result<Value, PluginRpcError> {
+        let request: HostHexPoolProbeLookupRequest = parse_params(params)?;
+        let sha1 = normalize_hexpool_sha1(&request.sha1)?;
+        if request.file_size.is_some_and(|size| size <= 0) {
+            return Err(rpc_error(
+                "INVALID_PARAMS",
+                "fileSize must be a positive integer",
+            ));
+        }
+        let endpoint = self.resolve_hexpool_endpoint()?;
+        let result = self
+            .hexpool_probe_lookup_at(
+                &endpoint.base_url,
+                &endpoint.token,
+                &sha1,
+                request.file_size,
+            )
+            .await?;
+        to_result_value(result)
+    }
+
+    async fn hexpool_probe_lookup_at(
+        &self,
+        base_url: &str,
+        token: &str,
+        sha1: &str,
+        file_size: Option<i64>,
+    ) -> Result<HostHexPoolProbeLookupResult, PluginRpcError> {
+        let client = self.require_hexpool_http()?;
+        let mut url = format!(
+            "{}/hexpool/v1/ffprobe/lookup?sha1={sha1}",
+            base_url.trim_end_matches('/')
+        );
+        if let Some(size) = file_size {
+            url.push_str(&format!("&size={size}"));
+        }
+        let response = client
+            .get(url)
+            .bearer_auth(token)
+            .timeout(std::time::Duration::from_secs(2))
+            .send()
+            .await
+            .map_err(|_| {
+                rpc_error(
+                    "HEXPOOL_UPSTREAM_ERROR",
+                    "failed to query HexPool ffprobe cache",
+                )
+            })?;
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(HostHexPoolProbeLookupResult {
+                hit: false,
+                media: None,
+                file_size: None,
+                quality_score: None,
+                verified_count: None,
+                updated_at: None,
+            });
+        }
+        if !status.is_success() {
+            return Err(map_hexpool_http_error(status));
+        }
+        let mut wire: HexPoolWireLookupResponse = response.json().await.map_err(|_| {
+            rpc_error(
+                "HEXPOOL_UPSTREAM_ERROR",
+                "invalid HexPool ffprobe lookup response payload",
+            )
+        })?;
+        if let Some(media) = wire.media.as_mut() {
+            media.thumbnail_jpeg_base64 = None;
+        }
+        Ok(HostHexPoolProbeLookupResult {
+            hit: wire.hit && wire.media.is_some(),
+            media: wire.media,
+            file_size: wire.file_size,
+            quality_score: wire.quality_score,
+            verified_count: wire.verified_count,
+            updated_at: wire.updated_at,
+        })
+    }
+
+    async fn hexpool_probe_batch_lookup(&self, params: Value) -> Result<Value, PluginRpcError> {
+        let request: HostHexPoolProbeBatchLookupRequest = parse_params(params)?;
+        if request.items.is_empty() || request.items.len() > 100 {
+            return Err(rpc_error(
+                "INVALID_PARAMS",
+                "items must contain between 1 and 100 entries",
+            ));
+        }
+        let mut wire_items = Vec::with_capacity(request.items.len());
+        for item in request.items {
+            let sha1 = normalize_hexpool_sha1(&item.sha1)?;
+            if item.file_size.is_some_and(|size| size <= 0) {
+                return Err(rpc_error(
+                    "INVALID_PARAMS",
+                    "fileSize must be a positive integer",
+                ));
+            }
+            wire_items.push(HexPoolWireBatchLookupItem {
+                sha1,
+                file_size: item.file_size,
+            });
+        }
+        let endpoint = self.resolve_hexpool_endpoint()?;
+        let result = self
+            .hexpool_probe_batch_lookup_at(&endpoint.base_url, &endpoint.token, wire_items)
+            .await?;
+        to_result_value(result)
+    }
+
+    async fn hexpool_probe_batch_lookup_at(
+        &self,
+        base_url: &str,
+        token: &str,
+        items: Vec<HexPoolWireBatchLookupItem>,
+    ) -> Result<HostHexPoolProbeBatchLookupResult, PluginRpcError> {
+        let client = self.require_hexpool_http()?;
+        let url = format!(
+            "{}/hexpool/v1/ffprobe/batch-lookup",
+            base_url.trim_end_matches('/')
+        );
+        let response = client
+            .post(url)
+            .bearer_auth(token)
+            .timeout(std::time::Duration::from_secs(5))
+            .json(&HexPoolWireBatchLookupRequest { items })
+            .send()
+            .await
+            .map_err(|_| {
+                rpc_error(
+                    "HEXPOOL_UPSTREAM_ERROR",
+                    "failed to query HexPool ffprobe batch cache",
+                )
+            })?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(map_hexpool_http_error(status));
+        }
+        let wire: HexPoolWireBatchLookupResponse = response.json().await.map_err(|_| {
+            rpc_error(
+                "HEXPOOL_UPSTREAM_ERROR",
+                "invalid HexPool ffprobe batch-lookup response payload",
+            )
+        })?;
+        let results = wire
+            .results
+            .into_iter()
+            .map(|mut entry| {
+                if let Some(media) = entry.media.as_mut() {
+                    media.thumbnail_jpeg_base64 = None;
+                }
+                HostHexPoolProbeBatchLookupEntry {
+                    sha1: entry.sha1,
+                    hit: entry.hit && entry.media.is_some(),
+                    media: entry.media,
+                    file_size: entry.file_size,
+                    quality_score: entry.quality_score,
+                    verified_count: entry.verified_count,
+                }
+            })
+            .collect();
+        Ok(HostHexPoolProbeBatchLookupResult { results })
+    }
+
+    async fn hexpool_probe_submit(&self, params: Value) -> Result<Value, PluginRpcError> {
+        let request: HostHexPoolProbeSubmitRequest = parse_params(params)?;
+        if request.items.is_empty() || request.items.len() > 20 {
+            return Err(rpc_error(
+                "INVALID_PARAMS",
+                "items must contain between 1 and 20 entries",
+            ));
+        }
+        let mut wire_items = Vec::with_capacity(request.items.len());
+        for mut item in request.items {
+            let sha1 = normalize_hexpool_sha1(&item.sha1)?;
+            if item.file_size <= 0 {
+                return Err(rpc_error(
+                    "INVALID_PARAMS",
+                    "fileSize must be a positive integer",
+                ));
+            }
+            if item
+                .media
+                .thumbnail_jpeg_base64
+                .as_deref()
+                .is_some_and(|thumb| !thumb.trim().is_empty())
+            {
+                return Err(rpc_error(
+                    "INVALID_PARAMS",
+                    "thumbnailJpegBase64 is not allowed in HexPool probe submissions",
+                ));
+            }
+            item.media.thumbnail_jpeg_base64 = None;
+            if item.media.streams.is_empty() || item.media.streams.len() > 128 {
+                return Err(rpc_error(
+                    "INVALID_PARAMS",
+                    "media.streams must contain between 1 and 128 streams",
+                ));
+            }
+            if item.media.duration_ticks.is_none_or(|ticks| ticks <= 0) {
+                return Err(rpc_error(
+                    "INVALID_PARAMS",
+                    "media.durationTicks must be a positive integer",
+                ));
+            }
+            let probed_by = item
+                .probed_by
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| {
+                    !value.is_empty()
+                        && value.chars().count() <= 64
+                        && !value.chars().any(char::is_control)
+                })
+                .map(str::to_owned);
+            wire_items.push(HexPoolWireSubmitItem {
+                sha1,
+                file_size: item.file_size,
+                media: item.media,
+                probed_by,
+            });
+        }
+        let endpoint = self.resolve_hexpool_endpoint()?;
+        if !endpoint.status.can_submit {
+            return Err(rpc_error(
+                "HEXPOOL_AUTH_ERROR",
+                "HexPool node is not approved to submit ffprobe metadata",
+            ));
+        }
+        let result = self
+            .hexpool_probe_submit_at(&endpoint.base_url, &endpoint.token, wire_items)
+            .await?;
+        to_result_value(result)
+    }
+
+    async fn hexpool_probe_submit_at(
+        &self,
+        base_url: &str,
+        token: &str,
+        items: Vec<HexPoolWireSubmitItem>,
+    ) -> Result<HostHexPoolProbeSubmitResult, PluginRpcError> {
+        let client = self.require_hexpool_http()?;
+        let url = format!(
+            "{}/hexpool/v1/ffprobe/submit",
+            base_url.trim_end_matches('/')
+        );
+        let response = client
+            .post(url)
+            .bearer_auth(token)
+            .timeout(std::time::Duration::from_secs(5))
+            .json(&HexPoolWireSubmitRequest {
+                schema_version: 1,
+                items,
+            })
+            .send()
+            .await
+            .map_err(|_| {
+                rpc_error(
+                    "HEXPOOL_UPSTREAM_ERROR",
+                    "failed to submit ffprobe metadata to HexPool",
+                )
+            })?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(map_hexpool_http_error(status));
+        }
+        let wire: HexPoolWireSubmitResponse = response.json().await.map_err(|_| {
+            rpc_error(
+                "HEXPOOL_UPSTREAM_ERROR",
+                "invalid HexPool ffprobe submit response payload",
+            )
+        })?;
+        Ok(HostHexPoolProbeSubmitResult {
+            accepted: wire.accepted,
+            upgraded: wire.upgraded,
+            corroborated: wire.corroborated,
+            ignored: wire.ignored,
+            rejected: wire.rejected,
+            details: wire
+                .details
+                .into_iter()
+                .map(|detail| HostHexPoolProbeSubmitDetail {
+                    sha1: detail.sha1,
+                    status: detail.status,
+                    reason: detail.reason,
+                })
+                .collect(),
+        })
+    }
+}
+
+struct HexPoolProbeEndpoint {
+    base_url: String,
+    token: String,
+    status: HostHexPoolProbeStatusResult,
+}
+
+#[derive(serde::Deserialize)]
+struct HexPoolWireStatsResponse {
+    #[serde(default)]
+    total_entries: i64,
+    #[serde(default)]
+    verified_entries: i64,
+    #[serde(default)]
+    total_hits: i64,
+    #[serde(default)]
+    unique_contributors: i64,
+    #[serde(default)]
+    updated_at: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct HexPoolWireLookupResponse {
+    #[serde(default)]
+    hit: bool,
+    #[serde(default)]
+    file_size: Option<i64>,
+    #[serde(default)]
+    media: Option<MediaProbeRpcResult>,
+    #[serde(default)]
+    quality_score: Option<i32>,
+    #[serde(default)]
+    verified_count: Option<i32>,
+    #[serde(default)]
+    updated_at: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+struct HexPoolWireBatchLookupItem {
+    sha1: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file_size: Option<i64>,
+}
+
+#[derive(serde::Serialize)]
+struct HexPoolWireBatchLookupRequest {
+    items: Vec<HexPoolWireBatchLookupItem>,
+}
+
+#[derive(serde::Deserialize)]
+struct HexPoolWireBatchLookupEntry {
+    sha1: String,
+    #[serde(default)]
+    hit: bool,
+    #[serde(default)]
+    file_size: Option<i64>,
+    #[serde(default)]
+    media: Option<MediaProbeRpcResult>,
+    #[serde(default)]
+    quality_score: Option<i32>,
+    #[serde(default)]
+    verified_count: Option<i32>,
+}
+
+#[derive(serde::Deserialize)]
+struct HexPoolWireBatchLookupResponse {
+    #[serde(default)]
+    results: Vec<HexPoolWireBatchLookupEntry>,
+}
+
+#[derive(serde::Serialize)]
+struct HexPoolWireSubmitItem {
+    sha1: String,
+    file_size: i64,
+    media: MediaProbeRpcResult,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    probed_by: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+struct HexPoolWireSubmitRequest {
+    schema_version: i32,
+    items: Vec<HexPoolWireSubmitItem>,
+}
+
+#[derive(serde::Deserialize)]
+struct HexPoolWireSubmitDetail {
+    sha1: String,
+    status: String,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct HexPoolWireSubmitResponse {
+    #[serde(default)]
+    accepted: i64,
+    #[serde(default)]
+    upgraded: i64,
+    #[serde(default)]
+    corroborated: i64,
+    #[serde(default)]
+    ignored: i64,
+    #[serde(default)]
+    rejected: i64,
+    #[serde(default)]
+    details: Vec<HexPoolWireSubmitDetail>,
+}
+
+fn build_hexpool_probe_status(hp: &hexgate_core::HexPoolConfig) -> HostHexPoolProbeStatusResult {
+    let pool_url = hp.pool_url.trim().trim_end_matches('/');
+    let token = hp.node_token.trim();
+    let pool_url_masked = mask_hexpool_url(pool_url);
+    let configured = !pool_url.is_empty() && !token.is_empty() && pool_url_masked.is_some();
+    let approval_trimmed = hp.approval_status.trim();
+    let approval_status = (!approval_trimmed.is_empty()).then(|| approval_trimmed.to_owned());
+    let revoked_or_rejected = approval_trimmed.eq_ignore_ascii_case("rejected")
+        || approval_trimmed.eq_ignore_ascii_case("revoked");
+    let can_lookup = configured && !revoked_or_rejected;
+    let can_submit = can_lookup
+        && (approval_trimmed.is_empty() || approval_trimmed.eq_ignore_ascii_case("approved"));
+    let node_id = {
+        let trimmed = hp.node_id.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    };
+    let node_name = {
+        let trimmed = hp.node_name.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    };
+    HostHexPoolProbeStatusResult {
+        available: true,
+        configured,
+        pool_url_masked,
+        node_id,
+        node_name,
+        approval_status,
+        can_lookup,
+        can_submit,
+    }
+}
+
+fn mask_hexpool_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    let host_part = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    match parsed.port() {
+        Some(port) => Some(format!("{scheme}://{host_part}:{port}")),
+        None => Some(format!("{scheme}://{host_part}")),
+    }
+}
+
+fn normalize_hexpool_sha1(raw: &str) -> Result<String, PluginRpcError> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 40 || !trimmed.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(rpc_error(
+            "INVALID_PARAMS",
+            "sha1 must be a 40-character hexadecimal string",
+        ));
+    }
+    Ok(trimmed.to_ascii_uppercase())
+}
+
+fn map_hexpool_http_error(status: reqwest::StatusCode) -> PluginRpcError {
+    match status {
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => rpc_error(
+            "HEXPOOL_AUTH_ERROR",
+            "HexPool rejected node authentication or authorization",
+        ),
+        reqwest::StatusCode::TOO_MANY_REQUESTS => rpc_error(
+            "HEXPOOL_RATE_LIMITED",
+            "HexPool ffprobe cache rate limit exceeded",
+        ),
+        reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::UNPROCESSABLE_ENTITY => {
+            rpc_error("INVALID_PARAMS", "HexPool rejected ffprobe request payload")
+        }
+        other => rpc_error(
+            "HEXPOOL_UPSTREAM_ERROR",
+            format!("HexPool ffprobe upstream returned HTTP {}", other.as_u16()),
+        ),
     }
 }
 
@@ -4808,6 +5411,350 @@ mod strm_and_metadata_host_api_tests {
             .expect_err("more than 200 fileIds must be rejected");
         assert_eq!(oversized_delete.code, "INVALID_PARAMS");
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn adr062_hexpool_probe_proxy_enforces_permissions_validation_and_http_contract()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::application::plugin_protocol::{
+            HOST_API_HEXPOOL_PROBE_PROXY, HOST_HEXPOOL_PROBE_BATCH_LOOKUP_METHOD,
+            HOST_HEXPOOL_PROBE_LOOKUP_METHOD, HOST_HEXPOOL_PROBE_STATS_METHOD,
+            HOST_HEXPOOL_PROBE_STATUS_METHOD, HOST_HEXPOOL_PROBE_SUBMIT_METHOD,
+        };
+        use axum::{
+            Json, Router,
+            extract::Query,
+            http::{HeaderMap, StatusCode},
+            routing::{get, post},
+        };
+
+        // 1. Missing permission fails closed with HOST_PERMISSION_DENIED.
+        let denied_plugin = "org.lux.sha1-probe-cache.denied";
+        let (_tmp1, _, _, denied_handler, _, _) =
+            setup_host_api_fixture(denied_plugin, &[HOST_API_HEXPOOL_PROBE_PROXY], &[]).await?;
+        let denied_err = denied_handler
+            .dispatch(denied_plugin, HOST_HEXPOOL_PROBE_STATUS_METHOD, json!({}))
+            .await
+            .expect_err("unapproved hexpool.probe.proxy must be rejected");
+        assert_eq!(denied_err.code, HOST_PERMISSION_DENIED_CODE);
+
+        // 2. Approved plugin on pure Lux: probeStatus returns available=false, data RPCs return HOST_UNAVAILABLE,
+        //    and malformed inputs fail validation before touching upstream.
+        let plugin_id = "org.lux.sha1-probe-cache";
+        let (_tmp2, _, _, handler, _, _) = setup_host_api_fixture(
+            plugin_id,
+            &[HOST_API_HEXPOOL_PROBE_PROXY],
+            &[HOST_API_HEXPOOL_PROBE_PROXY],
+        )
+        .await?;
+
+        let status_val = handler
+            .dispatch(plugin_id, HOST_HEXPOOL_PROBE_STATUS_METHOD, json!({}))
+            .await
+            .map_err(|e| format!("{}: {}", e.code, e.message))?;
+        let status: HostHexPoolProbeStatusResult = serde_json::from_value(status_val)?;
+        assert!(!status.available);
+        assert!(!status.configured);
+        assert!(!status.can_lookup);
+        assert!(!status.can_submit);
+
+        let stats_err = handler
+            .dispatch(plugin_id, HOST_HEXPOOL_PROBE_STATS_METHOD, json!({}))
+            .await
+            .expect_err("pure Lux must return HOST_UNAVAILABLE for probeStats");
+        assert_eq!(stats_err.code, "HOST_UNAVAILABLE");
+
+        let bad_sha1_err = handler
+            .dispatch(
+                plugin_id,
+                HOST_HEXPOOL_PROBE_LOOKUP_METHOD,
+                json!({ "sha1": "not-a-sha1" }),
+            )
+            .await
+            .expect_err("invalid sha1 must be rejected");
+        assert_eq!(bad_sha1_err.code, "INVALID_PARAMS");
+
+        let empty_batch_err = handler
+            .dispatch(
+                plugin_id,
+                HOST_HEXPOOL_PROBE_BATCH_LOOKUP_METHOD,
+                json!({ "items": [] }),
+            )
+            .await
+            .expect_err("empty batch must be rejected");
+        assert_eq!(empty_batch_err.code, "INVALID_PARAMS");
+
+        let thumb_submit_err = handler
+            .dispatch(
+                plugin_id,
+                HOST_HEXPOOL_PROBE_SUBMIT_METHOD,
+                json!({
+                    "items": [{
+                        "sha1": "0123456789abcdef0123456789abcdef01234567",
+                        "fileSize": 1024,
+                        "media": {
+                            "container": "matroska",
+                            "sourceSize": 1024,
+                            "durationTicks": 10_000_000,
+                            "bitrate": 8000,
+                            "streams": [{
+                                "streamIndex": 0,
+                                "streamType": "VIDEO",
+                                "codec": "hevc",
+                                "language": null,
+                                "title": null,
+                                "isDefault": true,
+                                "isForced": false,
+                                "details": {}
+                            }],
+                            "thumbnailJpegBase64": "/9j/4AAQ"
+                        }
+                    }]
+                }),
+            )
+            .await
+            .expect_err("thumbnail in submit payload must be rejected");
+        assert_eq!(thumb_submit_err.code, "INVALID_PARAMS");
+
+        // 3. URL masking strips userinfo, path, and query parameters; status ignores assist_enabled=false.
+        let mut hp_cfg = hexgate_core::HexPoolConfig::default();
+        hp_cfg.pool_url =
+            "https://user:secret@pool.example.com:8443/custom/path?token=leak".to_owned();
+        hp_cfg.node_token = "hp_node_super_secret".to_owned();
+        hp_cfg.node_id = "node-42".to_owned();
+        hp_cfg.node_name = "nas-home".to_owned();
+        hp_cfg.approval_status = "approved".to_owned();
+        hp_cfg.assist_enabled = false;
+        let masked_status = build_hexpool_probe_status(&hp_cfg);
+        assert!(masked_status.available);
+        assert!(masked_status.configured);
+        assert!(masked_status.can_lookup);
+        assert!(masked_status.can_submit);
+        assert_eq!(
+            masked_status.pool_url_masked.as_deref(),
+            Some("https://pool.example.com:8443")
+        );
+
+        // 4. End-to-end HTTP proxy contract against local mock HexPool server.
+        let sha1_hit = "0123456789ABCDEF0123456789ABCDEF01234567";
+        let sha1_miss = "FEDCBA9876543210FEDCBA9876543210FEDCBA98";
+        let app = Router::new()
+            .route(
+                "/hexpool/v1/ffprobe/stats",
+                get(|headers: HeaderMap| async move {
+                    if headers.get("authorization").and_then(|v| v.to_str().ok())
+                        != Some("Bearer secret-token")
+                    {
+                        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"})));
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "total_entries": 120,
+                            "verified_entries": 45,
+                            "total_hits": 987,
+                            "unique_contributors": 9,
+                            "updated_at": "2026-01-01T00:00:00Z"
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/hexpool/v1/ffprobe/lookup",
+                get(move |headers: HeaderMap, Query(q): Query<HashMap<String, String>>| async move {
+                    if headers.get("authorization").and_then(|v| v.to_str().ok())
+                        != Some("Bearer secret-token")
+                    {
+                        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"})));
+                    }
+                    if q.get("sha1").map(String::as_str) == Some(sha1_hit) {
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "hit": true,
+                                "sha1": sha1_hit,
+                                "file_size": 4096,
+                                "quality_score": 820,
+                                "verified_count": 3,
+                                "media": {
+                                    "container": "matroska",
+                                    "sourceSize": 4096,
+                                    "durationTicks": 600_000_000,
+                                    "bitrate": 5_000_000,
+                                    "streams": [{
+                                        "streamIndex": 0,
+                                        "streamType": "VIDEO",
+                                        "codec": "hevc",
+                                        "language": null,
+                                        "title": null,
+                                        "isDefault": true,
+                                        "isForced": false,
+                                        "details": {"width": 3840, "height": 2160}
+                                    }]
+                                }
+                            })),
+                        )
+                    } else {
+                        (StatusCode::NOT_FOUND, Json(json!({"hit": false})))
+                    }
+                }),
+            )
+            .route(
+                "/hexpool/v1/ffprobe/batch-lookup",
+                post(move |headers: HeaderMap, Json(body): Json<Value>| async move {
+                    if headers.get("authorization").and_then(|v| v.to_str().ok())
+                        != Some("Bearer secret-token")
+                    {
+                        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"})));
+                    }
+                    let count = body["items"].as_array().map_or(0, Vec::len);
+                    assert_eq!(count, 2);
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "results": [
+                                {
+                                    "sha1": sha1_hit,
+                                    "hit": true,
+                                    "file_size": 4096,
+                                    "quality_score": 820,
+                                    "verified_count": 3,
+                                    "media": {
+                                        "container": "matroska",
+                                        "sourceSize": 4096,
+                                        "durationTicks": 600_000_000,
+                                        "bitrate": 5_000_000,
+                                        "streams": [{
+                                            "streamIndex": 0,
+                                            "streamType": "VIDEO",
+                                            "codec": "hevc",
+                                            "language": null,
+                                            "title": null,
+                                            "isDefault": true,
+                                            "isForced": false,
+                                            "details": {}
+                                        }]
+                                    }
+                                },
+                                {
+                                    "sha1": sha1_miss,
+                                    "hit": false
+                                }
+                            ]
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/hexpool/v1/ffprobe/submit",
+                post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                    if headers.get("authorization").and_then(|v| v.to_str().ok())
+                        == Some("Bearer rate-limited")
+                    {
+                        return (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            Json(json!({"error": "rate_limited"})),
+                        );
+                    }
+                    if headers.get("authorization").and_then(|v| v.to_str().ok())
+                        != Some("Bearer secret-token")
+                    {
+                        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"})));
+                    }
+                    assert_eq!(body["schema_version"], 1);
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "accepted": 1,
+                            "upgraded": 0,
+                            "corroborated": 0,
+                            "ignored": 0,
+                            "rejected": 0,
+                            "details": [{"sha1": "0123456789ABCDEF0123456789ABCDEF01234567", "status": "accepted"}]
+                        })),
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let base_url = format!("http://{addr}");
+
+        let stats = handler
+            .hexpool_probe_stats_at(&base_url, "secret-token")
+            .await
+            .map_err(|e| format!("{}: {}", e.code, e.message))?;
+        assert_eq!(stats.total_entries, 120);
+        assert_eq!(stats.verified_entries, 45);
+        assert!(stats.latency_ms.is_some());
+
+        let hit = handler
+            .hexpool_probe_lookup_at(&base_url, "secret-token", sha1_hit, Some(4096))
+            .await
+            .map_err(|e| format!("{}: {}", e.code, e.message))?;
+        assert!(hit.hit);
+        assert_eq!(hit.quality_score, Some(820));
+        assert_eq!(hit.media.as_ref().map(|m| m.streams.len()), Some(1));
+
+        let miss = handler
+            .hexpool_probe_lookup_at(&base_url, "secret-token", sha1_miss, None)
+            .await
+            .map_err(|e| format!("{}: {}", e.code, e.message))?;
+        assert!(!miss.hit);
+        assert!(miss.media.is_none());
+
+        let batch = handler
+            .hexpool_probe_batch_lookup_at(
+                &base_url,
+                "secret-token",
+                vec![
+                    HexPoolWireBatchLookupItem {
+                        sha1: sha1_hit.to_owned(),
+                        file_size: Some(4096),
+                    },
+                    HexPoolWireBatchLookupItem {
+                        sha1: sha1_miss.to_owned(),
+                        file_size: None,
+                    },
+                ],
+            )
+            .await
+            .map_err(|e| format!("{}: {}", e.code, e.message))?;
+        assert_eq!(batch.results.len(), 2);
+        assert!(batch.results[0].hit);
+        assert!(!batch.results[1].hit);
+
+        let submit = handler
+            .hexpool_probe_submit_at(
+                &base_url,
+                "secret-token",
+                vec![HexPoolWireSubmitItem {
+                    sha1: sha1_hit.to_owned(),
+                    file_size: 4096,
+                    media: hit.media.expect("media present"),
+                    probed_by: Some("lux-container-probe/1".to_owned()),
+                }],
+            )
+            .await
+            .map_err(|e| format!("{}: {}", e.code, e.message))?;
+        assert_eq!(submit.accepted, 1);
+
+        let auth_err = handler
+            .hexpool_probe_stats_at(&base_url, "wrong-token")
+            .await
+            .expect_err("401 must map to HEXPOOL_AUTH_ERROR");
+        assert_eq!(auth_err.code, "HEXPOOL_AUTH_ERROR");
+
+        let rl_err = handler
+            .hexpool_probe_submit_at(&base_url, "rate-limited", vec![])
+            .await
+            .expect_err("429 must map to HEXPOOL_RATE_LIMITED");
+        assert_eq!(rl_err.code, "HEXPOOL_RATE_LIMITED");
+
+        server_task.abort();
         Ok(())
     }
 

@@ -309,6 +309,11 @@ export const HOST_API_PERMISSION_META: Record<string, HostApiPermissionMeta> = {
     description: "通过宿主 115 账号池执行目录浏览、分享读取/接收/创建、直链解析与受限清理操作，不暴露 Cookie 或密码。",
     tier: "write",
   },
+  "hexpool.probe.proxy": {
+    label: "宿主 HexPool 媒体信息缓存受控代理",
+    description: "复用宿主已配置的 HexPool 连接与节点身份查询或上报 SHA1 媒体信息缓存，不暴露节点 Token 或密钥。",
+    tier: "write",
+  },
 };
 
 export function hostApiPermissionInfo(permission: string): HostApiPermissionMeta {

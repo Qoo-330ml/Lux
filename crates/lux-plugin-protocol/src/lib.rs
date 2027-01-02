@@ -93,7 +93,8 @@ pub const HOST_API_NOTIFICATIONS_SEND: &str = "notifications.send";
 pub const HOST_API_RUNTIME_PUBLIC_URL: &str = "runtime.public_url";
 pub const HOST_API_ORGANIZER_NAMING_READ: &str = "organizer.naming.read";
 pub const HOST_API_P115_PROXY: &str = "p115.proxy";
-pub const ALL_HOST_API_PERMISSIONS: [&str; 17] = [
+pub const HOST_API_HEXPOOL_PROBE_PROXY: &str = "hexpool.probe.proxy";
+pub const ALL_HOST_API_PERMISSIONS: [&str; 18] = [
     HOST_API_KV_SELF,
     HOST_API_CATALOG_READ,
     HOST_API_PLAYBACK_READ,
@@ -111,6 +112,7 @@ pub const ALL_HOST_API_PERMISSIONS: [&str; 17] = [
     HOST_API_RUNTIME_PUBLIC_URL,
     HOST_API_ORGANIZER_NAMING_READ,
     HOST_API_P115_PROXY,
+    HOST_API_HEXPOOL_PROBE_PROXY,
 ];
 pub const MAX_SUBTITLE_BYTES: usize = 10 * 1024 * 1024;
 pub const MAX_PLUGIN_STRM_CONTENT_BYTES: usize = 8 * 1024;
@@ -196,6 +198,11 @@ pub const HOST_P115_LIST_DIR_RECURSIVE_METHOD: &str = "host.p115.listDirRecursiv
 pub const HOST_P115_RESOLVE_DOWNLOAD_URL_METHOD: &str = "host.p115.resolveDownloadUrl";
 pub const HOST_P115_DELETE_FILES_METHOD: &str = "host.p115.deleteFiles";
 pub const HOST_P115_CLEAN_RECYCLE_BIN_METHOD: &str = "host.p115.cleanRecycleBin";
+pub const HOST_HEXPOOL_PROBE_STATUS_METHOD: &str = "host.hexpool.probeStatus";
+pub const HOST_HEXPOOL_PROBE_STATS_METHOD: &str = "host.hexpool.probeStats";
+pub const HOST_HEXPOOL_PROBE_LOOKUP_METHOD: &str = "host.hexpool.probeLookup";
+pub const HOST_HEXPOOL_PROBE_BATCH_LOOKUP_METHOD: &str = "host.hexpool.probeBatchLookup";
+pub const HOST_HEXPOOL_PROBE_SUBMIT_METHOD: &str = "host.hexpool.probeSubmit";
 pub const QUOTA_RESERVE_METHOD: &str = "quota.reserve";
 pub const QUOTA_COMMIT_METHOD: &str = "quota.commit";
 pub const QUOTA_REFUND_METHOD: &str = "quota.refund";
@@ -207,6 +214,11 @@ pub const HOST_QUOTA_EXCEEDED_CODE: &str = "HOST_QUOTA_EXCEEDED";
 pub const HOST_RPC_NOT_ENABLED_CODE: &str = "HOST_RPC_NOT_ENABLED";
 pub const HOST_RPC_BUSY_CODE: &str = "HOST_RPC_BUSY";
 pub const MEDIA_PROBE_CAPABILITY: &str = "media.probe";
+/// Optional capability declared by a cache-backed `media_probe` plugin to receive asynchronous
+/// fire-and-forget `media.probe.report` callbacks after Lux falls back to its built-in container
+/// probe (ADR-062).
+pub const MEDIA_PROBE_REPORT_CAPABILITY: &str = "media.probe.report";
+pub const MEDIA_PROBE_REPORT_METHOD: &str = "media.probe.report";
 /// Standard RPC error code returned by a `media_probe` plugin (such as a remote metadata cache
 /// lookup plugin) to indicate a cache miss so Lux falls back to its built-in container probe.
 pub const MEDIA_PROBE_CACHE_MISS_ERROR_CODE: &str = "MEDIA_PROBE_CACHE_MISS";
@@ -1560,6 +1572,11 @@ pub fn required_host_api_permission(method: &str) -> Option<&'static str> {
         | HOST_P115_RESOLVE_DOWNLOAD_URL_METHOD
         | HOST_P115_DELETE_FILES_METHOD
         | HOST_P115_CLEAN_RECYCLE_BIN_METHOD => Some(HOST_API_P115_PROXY),
+        HOST_HEXPOOL_PROBE_STATUS_METHOD
+        | HOST_HEXPOOL_PROBE_STATS_METHOD
+        | HOST_HEXPOOL_PROBE_LOOKUP_METHOD
+        | HOST_HEXPOOL_PROBE_BATCH_LOOKUP_METHOD
+        | HOST_HEXPOOL_PROBE_SUBMIT_METHOD => Some(HOST_API_HEXPOOL_PROBE_PROXY),
         _ => None,
     }
 }
@@ -4319,6 +4336,147 @@ pub enum MediaProbeRpcStreamType {
     Audio,
     Subtitle,
 }
+
+/// Asynchronous write-back payload sent by Lux to a `media_probe` plugin that declares
+/// `media.probe.report` after a cache miss falls back to Lux's built-in probe (ADR-062).
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MediaProbeReportRpcRequest {
+    pub sha1: String,
+    pub file_size: i64,
+    pub media: MediaProbeRpcResult,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probed_by: Option<String>,
+}
+
+/// Masked HexPool FFProbe cache connectivity status returned by `host.hexpool.probeStatus`
+/// (ADR-062). Never exposes node tokens or secrets.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostHexPoolProbeStatusResult {
+    pub available: bool,
+    pub configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_url_masked: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_status: Option<String>,
+    pub can_lookup: bool,
+    pub can_submit: bool,
+}
+
+/// Aggregate pool statistics returned by `host.hexpool.probeStats` (ADR-062).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostHexPoolProbeStatsResult {
+    pub total_entries: i64,
+    pub verified_entries: i64,
+    pub total_hits: i64,
+    pub unique_contributors: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostHexPoolProbeLookupRequest {
+    pub sha1: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_size: Option<i64>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostHexPoolProbeLookupResult {
+    pub hit: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<MediaProbeRpcResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_size: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality_score: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_count: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostHexPoolProbeBatchLookupItem {
+    pub sha1: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_size: Option<i64>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostHexPoolProbeBatchLookupRequest {
+    pub items: Vec<HostHexPoolProbeBatchLookupItem>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostHexPoolProbeBatchLookupEntry {
+    pub sha1: String,
+    pub hit: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<MediaProbeRpcResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_size: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality_score: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_count: Option<i32>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostHexPoolProbeBatchLookupResult {
+    pub results: Vec<HostHexPoolProbeBatchLookupEntry>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostHexPoolProbeSubmitItem {
+    pub sha1: String,
+    pub file_size: i64,
+    pub media: MediaProbeRpcResult,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probed_by: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostHexPoolProbeSubmitRequest {
+    pub items: Vec<HostHexPoolProbeSubmitItem>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostHexPoolProbeSubmitDetail {
+    pub sha1: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostHexPoolProbeSubmitResult {
+    pub accepted: i64,
+    pub upgraded: i64,
+    pub corroborated: i64,
+    pub ignored: i64,
+    pub rejected: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub details: Vec<HostHexPoolProbeSubmitDetail>,
+}
 #[derive(Debug)]
 pub enum PluginManifestError {
     Invalid(String),
@@ -4609,14 +4767,19 @@ fn is_sha256(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        HOST_API_KV_SELF, HOST_API_METADATA_CHAPTERS_WRITE, HOST_API_METADATA_RATINGS_WRITE,
-        HOST_API_PLAYBACK_WRITE, HOST_API_SIDECAR_DANMAKU_WRITE, HOST_API_SIDECAR_SUBTITLE_WRITE,
-        HOST_ITEM_UPSERT_CHAPTERS_METHOD, HOST_ITEM_UPSERT_RATINGS_METHOD, HOST_KV_GET_METHOD,
-        HOST_PLAYBACK_MARK_PLAYED_METHOD, HOST_PLAYBACK_UPDATE_PROGRESS_METHOD,
-        HOST_SIDECAR_WRITE_DANMAKU_METHOD, HOST_SIDECAR_WRITE_SUBTITLE_METHOD, LUX_EDITION_HEXGATE,
-        LUX_EDITION_STANDARD, NotificationSendRpcRequest, NotificationSendRpcResult,
-        NotificationSendStatus, PLUGIN_TYPE_GENERAL, PLUGIN_TYPE_SUBTITLE, PluginManifest,
-        PluginWireMessage, path_matches_prefix, required_host_api_permission,
+        ALL_HOST_API_PERMISSIONS, HOST_API_HEXPOOL_PROBE_PROXY, HOST_API_KV_SELF,
+        HOST_API_METADATA_CHAPTERS_WRITE, HOST_API_METADATA_RATINGS_WRITE, HOST_API_PLAYBACK_WRITE,
+        HOST_API_SIDECAR_DANMAKU_WRITE, HOST_API_SIDECAR_SUBTITLE_WRITE,
+        HOST_HEXPOOL_PROBE_BATCH_LOOKUP_METHOD, HOST_HEXPOOL_PROBE_LOOKUP_METHOD,
+        HOST_HEXPOOL_PROBE_STATS_METHOD, HOST_HEXPOOL_PROBE_STATUS_METHOD,
+        HOST_HEXPOOL_PROBE_SUBMIT_METHOD, HOST_ITEM_UPSERT_CHAPTERS_METHOD,
+        HOST_ITEM_UPSERT_RATINGS_METHOD, HOST_KV_GET_METHOD, HOST_PLAYBACK_MARK_PLAYED_METHOD,
+        HOST_PLAYBACK_UPDATE_PROGRESS_METHOD, HOST_SIDECAR_WRITE_DANMAKU_METHOD,
+        HOST_SIDECAR_WRITE_SUBTITLE_METHOD, HostHexPoolProbeSubmitRequest, LUX_EDITION_HEXGATE,
+        LUX_EDITION_STANDARD, MediaProbeReportRpcRequest, NotificationSendRpcRequest,
+        NotificationSendRpcResult, NotificationSendStatus, PLUGIN_TYPE_GENERAL,
+        PLUGIN_TYPE_SUBTITLE, PluginManifest, PluginWireMessage, path_matches_prefix,
+        required_host_api_permission,
     };
     use serde_json::json;
 
@@ -5766,6 +5929,102 @@ mod tests {
         assert_eq!(tree_req.cid, "288811");
         assert_eq!(tree_req.max_depth, Some(4));
         assert_eq!(tree_req.max_files, Some(2000));
+    }
+
+    #[test]
+    fn adr062_hexpool_probe_proxy_permissions_and_dtos_validate() {
+        assert_eq!(
+            required_host_api_permission(HOST_HEXPOOL_PROBE_STATUS_METHOD),
+            Some(HOST_API_HEXPOOL_PROBE_PROXY)
+        );
+        assert_eq!(
+            required_host_api_permission(HOST_HEXPOOL_PROBE_STATS_METHOD),
+            Some(HOST_API_HEXPOOL_PROBE_PROXY)
+        );
+        assert_eq!(
+            required_host_api_permission(HOST_HEXPOOL_PROBE_LOOKUP_METHOD),
+            Some(HOST_API_HEXPOOL_PROBE_PROXY)
+        );
+        assert_eq!(
+            required_host_api_permission(HOST_HEXPOOL_PROBE_BATCH_LOOKUP_METHOD),
+            Some(HOST_API_HEXPOOL_PROBE_PROXY)
+        );
+        assert_eq!(
+            required_host_api_permission(HOST_HEXPOOL_PROBE_SUBMIT_METHOD),
+            Some(HOST_API_HEXPOOL_PROBE_PROXY)
+        );
+        assert!(ALL_HOST_API_PERMISSIONS.contains(&HOST_API_HEXPOOL_PROBE_PROXY));
+
+        let manifest: PluginManifest = serde_json::from_value(json!({
+            "formatVersion": 1,
+            "apiVersion": 3,
+            "id": "org.lux.sha1-probe-cache",
+            "name": "SHA1 Probe Cache",
+            "version": "0.1.0",
+            "type": "media_probe",
+            "category": "MEDIA",
+            "compatibleEditions": ["lux", "lux-hexgate"],
+            "capabilities": ["media.probe", "media.probe.report", "ui.panel"],
+            "runtime": {
+                "kind": "process",
+                "entrypoint": "bin/lux-plugin-sha1-probe-cache",
+                "transport": "uds-http"
+            },
+            "uiPanel": {
+                "title": "SHA1 Cache",
+                "entryPath": "/"
+            },
+            "permissions": {
+                "network": ["*"],
+                "filesystem": [],
+                "hostApi": ["kv.self", "catalog.read", "hexpool.probe.proxy"]
+            }
+        }))
+        .expect("manifest should deserialize");
+        manifest
+            .validate()
+            .expect("media_probe v3 manifest with media.probe.report and hexpool.probe.proxy should validate");
+
+        let report_req: MediaProbeReportRpcRequest = serde_json::from_value(json!({
+            "sha1": "0123456789abcdef0123456789abcdef01234567",
+            "fileSize": 1024,
+            "media": {
+                "container": "matroska",
+                "sourceSize": 1024,
+                "durationTicks": 10_000_000,
+                "bitrate": 8000,
+                "streams": [{
+                    "streamIndex": 0,
+                    "streamType": "VIDEO",
+                    "codec": "hevc",
+                    "language": null,
+                    "title": null,
+                    "isDefault": true,
+                    "isForced": false,
+                    "details": {}
+                }]
+            },
+            "probedBy": "lux-container-probe/1"
+        }))
+        .expect("MediaProbeReportRpcRequest should deserialize");
+        assert_eq!(report_req.file_size, 1024);
+        assert_eq!(report_req.media.streams.len(), 1);
+
+        let submit_req: HostHexPoolProbeSubmitRequest = serde_json::from_value(json!({
+            "items": [{
+                "sha1": "0123456789ABCDEF0123456789ABCDEF01234567",
+                "fileSize": 2048,
+                "media": {
+                    "container": "mp4",
+                    "sourceSize": 2048,
+                    "durationTicks": 5_000_000,
+                    "bitrate": 4000,
+                    "streams": []
+                }
+            }]
+        }))
+        .expect("HostHexPoolProbeSubmitRequest should deserialize");
+        assert_eq!(submit_req.items.len(), 1);
     }
 
     #[test]

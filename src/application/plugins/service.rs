@@ -159,6 +159,7 @@ impl PluginService {
             task_tracker,
             host_api_handler,
             event_dispatch_semaphore: Arc::new(Semaphore::new(8)),
+            probe_report_semaphore: Arc::new(Semaphore::new(16)),
             hexgate: Arc::new(std::sync::RwLock::new(None)),
         }
     }

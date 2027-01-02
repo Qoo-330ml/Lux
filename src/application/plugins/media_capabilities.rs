@@ -813,11 +813,143 @@ impl PluginService {
                     plugin_id = %plugin_id,
                     "external media_probe plugin reported cache miss; falling back to built-in range probe"
                 );
-                self.probe_media_builtin(MEDIA_INFO_PLUGIN_ID, url, user_agent)
-                    .await
+                let output = self
+                    .probe_media_builtin(MEDIA_INFO_PLUGIN_ID, url, user_agent)
+                    .await?;
+                self.maybe_report_builtin_probe_result(
+                    &plugin,
+                    content_sha1,
+                    source_size,
+                    &output.media,
+                );
+                Ok(output)
             }
             Err(error) => Err(PluginServiceError::Runtime(error)),
         }
+    }
+
+    /// Queries the active external `media_probe` plugin strictly in cache-only mode (`cacheOnly: true`)
+    /// without ever falling back to Lux's built-in network range probe (ADR-062).
+    ///
+    /// Returns `Ok(None)` when only the built-in probe is active, when `content_sha1` is not a valid
+    /// 40-character hexadecimal SHA-1, or when the plugin returns `MEDIA_PROBE_CACHE_MISS`.
+    pub async fn probe_media_cache_only(
+        &self,
+        content_sha1: &str,
+        source_size: Option<i64>,
+    ) -> Result<Option<MediaProbeOutput>, PluginServiceError> {
+        let Some(sha1) = valid_media_probe_sha1_40(content_sha1) else {
+            return Ok(None);
+        };
+        let catalog = self.catalog_snapshot().await;
+        let Some((plugin, installed, enabled)) = self
+            .resolve_capability_candidate(&catalog, MEDIA_INFO_PLUGIN_ID, is_media_probe_plugin)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if !installed || !enabled || plugin.is_builtin() {
+            return Ok(None);
+        }
+        let plugin_id = &plugin.manifest.id;
+        let call_result = self
+            .supervisor
+            .call_with_timeout(
+                plugin_id,
+                "media.probe",
+                media_probe_params_with_mode(
+                    "",
+                    true,
+                    false,
+                    10,
+                    None,
+                    Some(&sha1),
+                    source_size,
+                    true,
+                ),
+                Duration::from_secs(5),
+            )
+            .await;
+        match call_result {
+            Ok(value) => {
+                let response: MediaProbeRpcResult = serde_json::from_value(value)
+                    .map_err(|_| PluginServiceError::InvalidResponse)?;
+                media_probe_output(response)
+                    .map(Some)
+                    .ok_or(PluginServiceError::InvalidResponse)
+            }
+            Err(PluginRuntimeError::Plugin { code, .. })
+                if code == MEDIA_PROBE_CACHE_MISS_ERROR_CODE =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(PluginServiceError::Runtime(error)),
+        }
+    }
+
+    fn maybe_report_builtin_probe_result(
+        &self,
+        plugin: &DiscoveredPlugin,
+        content_sha1: Option<&str>,
+        source_size: Option<i64>,
+        media: &MediaProbeResult,
+    ) {
+        if !plugin
+            .manifest
+            .capabilities
+            .iter()
+            .any(|capability| capability == MEDIA_PROBE_REPORT_CAPABILITY)
+        {
+            return;
+        }
+        let Some(sha1) = content_sha1.and_then(valid_media_probe_sha1_40) else {
+            return;
+        };
+        let Some(file_size) = source_size
+            .filter(|&size| size > 0)
+            .or_else(|| media.source_size.filter(|&size| size > 0))
+        else {
+            return;
+        };
+        if media.duration_ticks.is_none_or(|ticks| ticks <= 0) || media.streams.is_empty() {
+            return;
+        }
+        let Ok(permit) = self.probe_report_semaphore.clone().try_acquire_owned() else {
+            tracing::debug!(
+                plugin_id = %plugin.manifest.id,
+                "dropping media.probe.report write-back because report concurrency limit is saturated"
+            );
+            return;
+        };
+        let request = MediaProbeReportRpcRequest {
+            sha1,
+            file_size,
+            media: media_probe_result_to_rpc(media),
+            probed_by: Some("lux-container-probe/1".to_owned()),
+        };
+        let Ok(params) = serde_json::to_value(request) else {
+            return;
+        };
+        let supervisor = self.supervisor.clone();
+        let plugin_id = plugin.manifest.id.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            if let Err(error) = supervisor
+                .call_with_timeout(
+                    &plugin_id,
+                    MEDIA_PROBE_REPORT_METHOD,
+                    params,
+                    Duration::from_secs(3),
+                )
+                .await
+            {
+                tracing::debug!(
+                    plugin_id = %plugin_id,
+                    %error,
+                    "asynchronous media.probe.report callback failed"
+                );
+            }
+        });
     }
 
     async fn probe_media_builtin(

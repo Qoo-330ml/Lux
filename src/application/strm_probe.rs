@@ -1070,6 +1070,31 @@ impl StrmProbeService {
                 "STRM file has no stored target; rescan the library to read it again".to_owned(),
             );
         };
+        if classify_strm_target(&url).kind == StrmTargetKind::Plugin {
+            if media_info_needed && let Some(sha1) = source.content_sha1.as_deref() {
+                let _op_permit = semaphore.clone().acquire_owned().await;
+                let _global_permit = self.global.clone().acquire_owned().await;
+                if let Ok(Some(result)) = self
+                    .plugins
+                    .probe_media_cache_only(sha1, source.source_size)
+                    .await
+                {
+                    self.clear_playback_cooldown(&source.source_id);
+                    let mut outcome = SourceOutcome::ready(
+                        source.source_id,
+                        source.item_id,
+                        source.root_path,
+                        path,
+                        result,
+                        media_info_needed,
+                        false,
+                    );
+                    outcome.sidecar_context = Some(sidecar_context_for_target(&url));
+                    return outcome;
+                }
+            }
+            return SourceOutcome::skipped(source.source_id, source.has_media_info);
+        }
         let url = match probe_target(&url, &source.root_path, &source.relative_path).await {
             Ok(target) => target,
             Err(message) => {
@@ -2431,6 +2456,11 @@ fn sidecar_context_for_target(target: &str) -> MediaInfoSidecarContext {
             protocol: "Http",
             is_remote: true,
             supports_transcoding: true,
+        },
+        StrmTargetKind::Plugin => MediaInfoSidecarContext {
+            protocol: "Http",
+            is_remote: true,
+            supports_transcoding: false,
         },
         StrmTargetKind::Path => MediaInfoSidecarContext {
             protocol: "File",

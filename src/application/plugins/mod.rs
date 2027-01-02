@@ -45,28 +45,30 @@ use crate::{
             IpLocationRpcResult, LOGIN_BACKGROUND_GET_CAPABILITY, LOGIN_BACKGROUND_GET_METHOD,
             LUX_EDITION_HEXGATE, LUX_EDITION_STANDARD, LoginBackgroundRpcResult,
             MAX_SUBTITLE_BYTES, MEDIA_PROBE_CACHE_MISS_ERROR_CODE, MEDIA_PROBE_CAPABILITY,
-            METADATA_SEARCH_CAPABILITY, MediaProbeRpcResult, MediaProbeRpcStreamType,
-            NOTIFICATION_SEND_CAPABILITY, NOTIFICATION_SEND_METHOD, NotificationSendRpcResult,
-            PLUGIN_API_VERSION, PLUGIN_API_VERSION_V2, PLUGIN_API_VERSION_V3,
-            PLUGIN_CATEGORY_MEDIA, PLUGIN_CATEGORY_MIGRATION, PLUGIN_CATEGORY_NETWORK,
-            PLUGIN_CATEGORY_NOTIFICATION, PLUGIN_CATEGORY_SCRAPER, PLUGIN_CATEGORY_UTILITY,
-            PLUGIN_TYPE_CHAPTER_DETECTOR, PLUGIN_TYPE_DANMAKU, PLUGIN_TYPE_DATA_MIGRATION,
-            PLUGIN_TYPE_GENERAL, PLUGIN_TYPE_IP_LOCATION, PLUGIN_TYPE_LOGIN_BACKGROUND,
-            PLUGIN_TYPE_MEDIA_PROBE, PLUGIN_TYPE_NOTIFICATION, PLUGIN_TYPE_STRM_RESOLVER,
-            PLUGIN_TYPE_SUBTITLE, PLUGIN_UI_MOUNT_ADMIN_NAV, PLUGIN_UI_MOUNT_ADMIN_USER_DETAIL,
-            PLUGIN_UI_MOUNT_PUBLIC_PAGE, PLUGIN_UI_MOUNT_USER_PORTAL_NAV, PluginConfigField,
-            PluginConfigOption, PluginEmbyRouteRequest, PluginEmbyRouteResponse,
-            PluginPublicWebhook, PluginUiMount, PluginUiPanelConfig, QUOTA_BALANCE_METHOD,
-            QUOTA_CHARGE_HOOK_CAPABILITY, QUOTA_COMMIT_METHOD, QUOTA_REFUND_METHOD,
-            QUOTA_RESERVE_METHOD, QuotaBalanceRpcRequest, QuotaBalanceRpcResult,
-            QuotaCommitRpcRequest, QuotaCommitRpcResult, QuotaRefundRpcRequest,
-            QuotaRefundRpcResult, QuotaReserveRpcRequest, QuotaReserveRpcResult,
-            SECRET_CONFIG_FIELD_KEY, STRM_RESOLVE_CAPABILITY, STRM_RESOLVE_METHOD,
-            SUBTITLE_DOWNLOAD_CAPABILITY, SUBTITLE_DOWNLOAD_METHOD, SUBTITLE_SEARCH_CAPABILITY,
-            SUBTITLE_SEARCH_METHOD, StrmResolveRpcRequest, StrmResolveRpcResult, StrmResolveStatus,
-            SubtitleDownloadRpcRequest, SubtitleDownloadRpcResult, SubtitleSearchRpcRequest,
-            SubtitleSearchRpcResult, TASK_CANCEL_METHOD, TASK_RUN_METHOD, TASKS_RUN_CAPABILITY,
-            TaskCancelRpcRequest, TaskCancelRpcResult, TaskRunRpcRequest, UI_PANEL_CAPABILITY,
+            MEDIA_PROBE_REPORT_CAPABILITY, MEDIA_PROBE_REPORT_METHOD, METADATA_SEARCH_CAPABILITY,
+            MediaProbeReportRpcRequest, MediaProbeRpcResult, MediaProbeRpcStream,
+            MediaProbeRpcStreamType, NOTIFICATION_SEND_CAPABILITY, NOTIFICATION_SEND_METHOD,
+            NotificationSendRpcResult, PLUGIN_API_VERSION, PLUGIN_API_VERSION_V2,
+            PLUGIN_API_VERSION_V3, PLUGIN_CATEGORY_MEDIA, PLUGIN_CATEGORY_MIGRATION,
+            PLUGIN_CATEGORY_NETWORK, PLUGIN_CATEGORY_NOTIFICATION, PLUGIN_CATEGORY_SCRAPER,
+            PLUGIN_CATEGORY_UTILITY, PLUGIN_TYPE_CHAPTER_DETECTOR, PLUGIN_TYPE_DANMAKU,
+            PLUGIN_TYPE_DATA_MIGRATION, PLUGIN_TYPE_GENERAL, PLUGIN_TYPE_IP_LOCATION,
+            PLUGIN_TYPE_LOGIN_BACKGROUND, PLUGIN_TYPE_MEDIA_PROBE, PLUGIN_TYPE_NOTIFICATION,
+            PLUGIN_TYPE_STRM_RESOLVER, PLUGIN_TYPE_SUBTITLE, PLUGIN_UI_MOUNT_ADMIN_NAV,
+            PLUGIN_UI_MOUNT_ADMIN_USER_DETAIL, PLUGIN_UI_MOUNT_PUBLIC_PAGE,
+            PLUGIN_UI_MOUNT_USER_PORTAL_NAV, PluginConfigField, PluginConfigOption,
+            PluginEmbyRouteRequest, PluginEmbyRouteResponse, PluginPublicWebhook, PluginUiMount,
+            PluginUiPanelConfig, QUOTA_BALANCE_METHOD, QUOTA_CHARGE_HOOK_CAPABILITY,
+            QUOTA_COMMIT_METHOD, QUOTA_REFUND_METHOD, QUOTA_RESERVE_METHOD, QuotaBalanceRpcRequest,
+            QuotaBalanceRpcResult, QuotaCommitRpcRequest, QuotaCommitRpcResult,
+            QuotaRefundRpcRequest, QuotaRefundRpcResult, QuotaReserveRpcRequest,
+            QuotaReserveRpcResult, SECRET_CONFIG_FIELD_KEY, STRM_RESOLVE_CAPABILITY,
+            STRM_RESOLVE_METHOD, SUBTITLE_DOWNLOAD_CAPABILITY, SUBTITLE_DOWNLOAD_METHOD,
+            SUBTITLE_SEARCH_CAPABILITY, SUBTITLE_SEARCH_METHOD, StrmResolveRpcRequest,
+            StrmResolveRpcResult, StrmResolveStatus, SubtitleDownloadRpcRequest,
+            SubtitleDownloadRpcResult, SubtitleSearchRpcRequest, SubtitleSearchRpcResult,
+            TASK_CANCEL_METHOD, TASK_RUN_METHOD, TASKS_RUN_CAPABILITY, TaskCancelRpcRequest,
+            TaskCancelRpcResult, TaskRunRpcRequest, UI_PANEL_CAPABILITY,
             declares_danmaku_manual_match, is_plugin_custom_task_type,
             is_valid_login_background_asset_id,
         },
@@ -621,6 +623,7 @@ pub struct PluginService {
     task_tracker: Arc<host_api::PluginTaskTracker>,
     host_api_handler: Arc<host_api::PluginHostApiHandler>,
     event_dispatch_semaphore: Arc<Semaphore>,
+    probe_report_semaphore: Arc<Semaphore>,
     hexgate: Arc<std::sync::RwLock<Option<crate::application::hexgate::EmbeddedHexgateHandle>>>,
 }
 
@@ -862,6 +865,14 @@ fn valid_media_probe_content_sha1(raw: &str) -> Option<String> {
     Some(trimmed.to_ascii_lowercase())
 }
 
+fn valid_media_probe_sha1_40(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 40 || !trimmed.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(trimmed.to_ascii_uppercase())
+}
+
 fn media_probe_params(
     url: &str,
     include_media_info: bool,
@@ -871,6 +882,29 @@ fn media_probe_params(
     content_sha1: Option<&str>,
     source_size: Option<i64>,
 ) -> serde_json::Value {
+    media_probe_params_with_mode(
+        url,
+        include_media_info,
+        include_thumbnail,
+        thumbnail_position_percent,
+        user_agent,
+        content_sha1,
+        source_size,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn media_probe_params_with_mode(
+    url: &str,
+    include_media_info: bool,
+    include_thumbnail: bool,
+    thumbnail_position_percent: i64,
+    user_agent: Option<&str>,
+    content_sha1: Option<&str>,
+    source_size: Option<i64>,
+    cache_only: bool,
+) -> serde_json::Value {
     let mut params = serde_json::json!({
         "url": url,
         "includeMediaInfo": include_media_info,
@@ -878,6 +912,9 @@ fn media_probe_params(
         "thumbnailPositionPercent": thumbnail_position_percent,
     });
     if let Some(object) = params.as_object_mut() {
+        if cache_only {
+            object.insert("cacheOnly".to_owned(), serde_json::Value::Bool(true));
+        }
         if let Some(user_agent) = user_agent.filter(|value| valid_media_probe_user_agent(value)) {
             object.insert(
                 "userAgent".to_owned(),
@@ -892,6 +929,34 @@ fn media_probe_params(
         }
     }
     params
+}
+
+fn media_probe_result_to_rpc(media: &MediaProbeResult) -> MediaProbeRpcResult {
+    MediaProbeRpcResult {
+        container: media.container.clone(),
+        source_size: media.source_size,
+        duration_ticks: media.duration_ticks,
+        bitrate: media.bitrate,
+        streams: media
+            .streams
+            .iter()
+            .map(|stream| MediaProbeRpcStream {
+                stream_index: stream.stream_index,
+                stream_type: match stream.stream_type {
+                    StreamType::Video => MediaProbeRpcStreamType::Video,
+                    StreamType::Audio => MediaProbeRpcStreamType::Audio,
+                    StreamType::Subtitle => MediaProbeRpcStreamType::Subtitle,
+                },
+                codec: stream.codec.clone(),
+                language: stream.language.clone(),
+                title: stream.title.clone(),
+                is_default: stream.is_default,
+                is_forced: stream.is_forced,
+                details: stream.details.clone(),
+            })
+            .collect(),
+        thumbnail_jpeg_base64: None,
+    }
 }
 
 fn media_probe_output(response: MediaProbeRpcResult) -> Option<MediaProbeOutput> {
@@ -1520,5 +1585,55 @@ mod availability_cache_tests {
         assert_eq!(cache.get_availability(IP138_PLUGIN_ID, None), Ok(expected));
         cache.invalidate_installation_and_grants(Some(IP_HIOFD_PLUGIN_ID));
         assert!(cache.get_availability(IP138_PLUGIN_ID, None).is_err());
+    }
+
+    #[test]
+    fn adr062_media_probe_cache_only_params_and_report_conversion() {
+        let normal = media_probe_params(
+            "https://example.com/a.mkv",
+            true,
+            false,
+            10,
+            None,
+            Some("0123456789abcdef0123456789abcdef01234567"),
+            Some(4096),
+        );
+        assert!(normal.get("cacheOnly").is_none());
+
+        let cache_only = media_probe_params_with_mode(
+            "",
+            true,
+            false,
+            10,
+            None,
+            Some("0123456789abcdef0123456789abcdef01234567"),
+            Some(4096),
+            true,
+        );
+        assert_eq!(cache_only["cacheOnly"], Value::Bool(true));
+        assert_eq!(
+            valid_media_probe_sha1_40("0123456789abcdef0123456789abcdef01234567").as_deref(),
+            Some("0123456789ABCDEF0123456789ABCDEF01234567")
+        );
+        assert!(valid_media_probe_sha1_40("too-short").is_none());
+
+        let rpc = media_probe_result_to_rpc(&MediaProbeResult {
+            container: Some("matroska".to_owned()),
+            source_size: Some(4096),
+            duration_ticks: Some(600_000_000),
+            bitrate: Some(5_000_000),
+            streams: vec![MediaStreamResult {
+                stream_index: 0,
+                stream_type: StreamType::Video,
+                codec: Some("hevc".to_owned()),
+                language: None,
+                title: None,
+                is_default: true,
+                is_forced: false,
+                details: std::collections::BTreeMap::new(),
+            }],
+        });
+        assert!(rpc.thumbnail_jpeg_base64.is_none());
+        assert_eq!(rpc.streams.len(), 1);
     }
 }
